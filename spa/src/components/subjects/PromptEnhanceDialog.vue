@@ -177,6 +177,8 @@ defineExpose({ open });
     width="640px"
     append-to-body
     destroy-on-close
+    :close-on-click-modal="false"
+    :close-on-press-escape="false"
   >
     <div class="mrd-pe-dialog">
       <!-- 技能区 -->
@@ -206,6 +208,8 @@ defineExpose({ open });
             <div class="mrd-pe-item-body">
               <div class="mrd-pe-item-name">
                 {{ s.name }}
+                <el-tag v-if="s.hasDoc" size="small" type="primary" effect="dark">md</el-tag>
+                <el-tag v-if="s.hasContext" size="small" type="success" effect="dark">检索</el-tag>
                 <el-tag v-if="s.hasScript" size="small" type="warning" effect="dark">script</el-tag>
                 <el-tag v-for="t in s.tags" :key="t" size="small" effect="plain">{{ t }}</el-tag>
               </div>

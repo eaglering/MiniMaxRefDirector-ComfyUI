@@ -305,21 +305,23 @@ async function generateH3(lang) {
                 用户提示词
                 <span class="mrd-col-hint">输入 @ 可引用主体</span>
               </div>
-              <el-button
-                  size="small"
-                  type="success"
-                  plain
-                  title="选择增强技能优化本镜提示词"
-                  @click="openEnhance"
-                >提示词增强</el-button>
-              <el-button
-                  size="small"
-                  type="primary"
-                  :loading="translating === 'zh'"
-                  :disabled="!!translating && translating !== 'zh'"
-                  :icon="'MagicStick'"
-                  @click="generateH3('zh')"
-                >转H3提示词</el-button>
+              <el-button-group>
+                <el-button
+                    size="small"
+                    type="success"
+                    plain
+                    title="选择增强技能优化本镜提示词"
+                    @click="openEnhance"
+                  >提示词增强</el-button>
+                <el-button
+                    size="small"
+                    type="primary"
+                    :loading="translating === 'zh'"
+                    :disabled="!!translating && translating !== 'zh'"
+                    :icon="'MagicStick'"
+                    @click="generateH3('zh')"
+                  >转H3提示词</el-button>
+              </el-button-group>
             </div>
             <!-- 输入框下边框：左低右高，中间曲线连接（fill 与编辑器背景同色，视觉上是下边框本身） -->
             <el-scrollbar class="mrd-curve-shell">

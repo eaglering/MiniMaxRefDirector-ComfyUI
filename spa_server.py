@@ -410,6 +410,7 @@ def _skill_enhances_manifest() -> list[dict]:
             continue
         doc_full = _enhance_rel_path(it.get("doc")) if it.get("doc") else None
         script_full = _enhance_rel_path(it.get("script")) if it.get("script") else None
+        context_full = _enhance_rel_path(it.get("context_script")) if it.get("context_script") else None
         out.append({
             "id": sid,
             "name": str(it.get("name") or sid),
@@ -417,8 +418,10 @@ def _skill_enhances_manifest() -> list[dict]:
             "tags": [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()],
             "hasDoc": bool(doc_full) and os.path.isfile(doc_full),
             "hasScript": bool(script_full) and os.path.isfile(script_full),
+            "hasContext": bool(context_full) and os.path.isfile(context_full),
             "_doc": doc_full or "",      # 内部字段：doc 全路径（列表路由剥离）
             "_script": script_full or "",  # 内部字段：script 全路径（列表路由剥离）
+            "_context": context_full or "",  # 内部字段：context_script 全路径（列表路由剥离）
         })
     return out
 
@@ -472,15 +475,50 @@ def _load_enhance_script_fn(full_path: str):
     return fn
 
 
+def _enhance_checked_full(item: dict, key: str, label: str) -> str:
+    """取清单条目的内部全路径字段，并复核确实位于 skill_enhances 目录内。"""
+    full = str(item.get(key) or "")
+    if not full or not os.path.isfile(full) \
+            or not os.path.realpath(full).startswith(os.path.realpath(_SKILL_ENHANCES_DIR)):
+        raise RuntimeError(f"技能「{item['name']}」{label} 路径非法")
+    return full
+
+
+def _run_enhance_context(item: dict, description: str, ctx: dict) -> str:
+    """执行技能的 context_script（build_context(description, ctx) -> str），超时/异常即抛错。
+
+    检索型技能（如 fight-video-create-skill）在 LLM 调用前运行，返回值拼接进
+    system 指令，让单轮增强也能使用需要预检索的技能资料。
+    """
+    import concurrent.futures
+    import importlib.util
+
+    full = _enhance_checked_full(item, "_context", "context_script")
+    spec = importlib.util.spec_from_file_location(
+        f"mrd_skill_enhance_ctx_{abs(hash(full))}", full)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"context_script 加载失败：{full}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "build_context", None)
+    if not callable(fn):
+        raise ValueError("context_script 缺少 build_context(description, ctx) 函数")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(fn, description, ctx)
+        try:
+            return str(future.result(timeout=_ENHANCE_SCRIPT_TIMEOUT * 2))
+        except concurrent.futures.TimeoutError as exc:
+            raise RuntimeError(
+                f"技能「{item['name']}」检索超时（>{_ENHANCE_SCRIPT_TIMEOUT * 2:.0f}s）") from exc
+
+
 def _run_enhance_scripts(scripts: list[dict], text: str, ctx: dict) -> tuple[str, list[str]]:
     """按选择顺序链式执行脚本技能；单个超时/异常即中断并抛错（消息透传前端）。"""
     import concurrent.futures
 
     applied: list[str] = []
     for item in scripts:
-        full = _enhance_rel_path(item["_script"])
-        if not full:
-            raise RuntimeError(f"脚本技能「{item['name']}」路径非法")
+        full = _enhance_checked_full(item, "_script", "script")
         fn = _load_enhance_script_fn(full)
         call_ctx = {**ctx, "skill_id": item["id"], "skill_name": item["name"]}
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -516,6 +554,7 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
         manifest = {s["id"]: s for s in _skill_enhances_manifest()}
         doc_parts: list[str] = []
         scripts: list[dict] = []
+        contexts: list[dict] = []
         for sid in skill_ids:
             sid = str(sid or "").strip()
             item = manifest.get(sid)
@@ -528,6 +567,8 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                 doc_parts.append(f"### 技能：{item['name']}\n{content}")
             if item["hasScript"]:
                 scripts.append(item)
+            if item.get("hasContext"):
+                contexts.append(item)
 
         # system：所选 md 技能全文拼接（空则不注入，纯描述生成）
         system = "\n\n---\n\n".join(doc_parts) if doc_parts else ""
@@ -556,8 +597,21 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
         def _work() -> tuple[str, list[str]]:
             from .lib.prompt import generate_text
 
+            base_ctx = {
+                "description": description,
+                "subject_type": str(data.get("subject_type") or ""),
+                "subject_name": str(data.get("subject_name") or ""),
+                "mode": mode,
+            }
+            # 检索型技能：LLM 调用前运行 context_script，结果拼接进 system
+            system_full = system
+            for item in contexts:
+                extra = _run_enhance_context(item, description, base_ctx)
+                head = f"### 检索资料：{item['name']}\n{extra}"
+                system_full = f"{system_full}\n\n---\n\n{head}" if system_full else head
+
             text = generate_text(
-                prompt=user_prompt, system=system, seed=seed,
+                prompt=user_prompt, system=system_full, seed=seed,
                 vlm_mode=vlm_mode, options=options,
             )
             if scripts:

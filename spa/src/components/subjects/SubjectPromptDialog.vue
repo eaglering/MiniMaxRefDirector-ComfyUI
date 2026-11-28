@@ -128,7 +128,14 @@ defineExpose({ open });
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="`生成提示词 · ${subject.name || SUBJECT_TYPE_LABELS[subject.type] || subject.type}`" width="640px" append-to-body>
+  <el-dialog
+    v-model="visible"
+    :title="`生成提示词 · ${subject.name || SUBJECT_TYPE_LABELS[subject.type] || subject.type}`"
+    width="640px"
+    append-to-body
+    :close-on-click-modal="false"
+    :close-on-press-escape="false"
+  >
     <div class="mrd-sp-dialog">
       <div class="mrd-sp-row">
         <label>技能文档（{{ { Subject: "主体设计", Picture: "图片设计", Audio: "音频设计" }[subject.type] || "" }}）</label>

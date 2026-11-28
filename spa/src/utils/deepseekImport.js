@@ -31,7 +31,7 @@ import {
 // 导入步骤（与 DeepseekImportDialog 的步骤卡片一一对应）
 export const IMPORT_STEPS = [
   { key: "outline", label: "故事大纲", hint: "在所选会话内提取故事大纲（仅缓存，作为后续步骤输入）" },
-  { key: "storyboard", label: "分镜设计", hint: "新建会话生成分镜列表（不含技能清单）" },
+  { key: "storyboard", label: "分镜设计", hint: "新建会话生成分镜列表与全片全局提示词（不含技能清单）" },
   { key: "subjects", label: "主体设计", hint: "生成角色 / 场景主体条目" },
   { key: "firstframe", label: "首帧图提示词", hint: "补齐缺失镜头的首/尾帧提示词（需先执行分镜设计）" },
   { key: "audio", label: "音频设计", hint: "生成音频条目" },
@@ -169,6 +169,7 @@ export function createImportState(opts = {}) {
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
     outline: null,
     shots: [],
+    globalPrompt: "",     // 分镜设计产出的全片级正向提示词（场景环境/风格设计等）
     characters: [],
     audios: [],
   };
@@ -278,6 +279,7 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     onLog("warn", "故事已重新导入到新会话：原分镜会话已失效，分镜 / 主体 / 音频等后续步骤需重新执行");
     state.storyboardChatId = "";
     state.shots = [];
+    state.globalPrompt = "";
     state.characters = [];
     state.audios = [];
   }
@@ -382,6 +384,10 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
       : (Array.isArray(sb) ? sb : null);
     if (!shots) throw new Error("分镜提取失败：返回 JSON 缺少 segments 数组");
     state.shots = shots;
+    state.globalPrompt = String(sb.global_prompt || "").trim();
+    if (state.globalPrompt) {
+      onLog("success", `全局提示词已生成（${state.globalPrompt.length} 字，写入导演台时自动带入）`);
+    }
     onLog("success", `分镜设计完成：${shots.length} 个镜头（后续步骤在故事会话内继续）`);
     return shots;
   }
@@ -417,6 +423,10 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
     : (Array.isArray(sb) ? sb : null);
   if (!shots) throw new Error("分镜提取失败：返回 JSON 缺少 segments 数组");
   state.shots = shots;
+  state.globalPrompt = String(sb.global_prompt || "").trim();
+  if (state.globalPrompt) {
+    onLog("success", `全局提示词已生成（${state.globalPrompt.length} 字，写入导演台时自动带入）`);
+  }
   onLog("success", `分镜设计完成：${shots.length} 个镜头`);
   return shots;
 }
@@ -763,6 +773,7 @@ export function buildSyncPayload(state, stepKey) {
       return {
         type: "storyboard",
         segments: state.shots.map((s) => ({ ...s })),
+        global_prompt: String(state.globalPrompt || ""),
       };
     case "subjects":
       return {

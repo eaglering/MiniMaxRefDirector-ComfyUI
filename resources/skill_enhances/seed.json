@@ -1,5 +1,5 @@
 {
-  "note": "提示词增强技能池清单（主体卡片「提示词增强」弹窗数据源）。id 全局唯一；doc=同目录 md 文档（注入 system 指令），script=同目录 py 脚本（LLM 生成后按选择顺序链式执行 run(text, ctx) -> str）。增删技能：改本清单 + 放对应文件即可，无需重启。",
+  "note": "提示词增强技能池清单（主体卡片/分镜「提示词增强」弹窗数据源）。id 全局唯一；路径相对本目录，支持子目录技能包。doc=md 文档（注入 system 指令）；script=py 脚本（LLM 生成后链式执行 run(text, ctx) -> str）；context_script=py 脚本（LLM 生成前执行 build_context(description, ctx) -> str，返回值拼入 system，用于需要预检索的技能包）。增删技能：改本清单 + 放对应文件即可，无需重启。",
   "skills": [
     {
       "id": "general-enhance",
@@ -14,6 +14,14 @@
       "description": "脚本技能示例：把生成结果整段转大写，演示 script 协议 run(text, ctx) -> str",
       "tags": ["示例", "脚本"],
       "script": "upper_case_demo.py"
+    },
+    {
+      "id": "fight-video-create",
+      "name": "战斗设计与动作分镜",
+      "description": "打斗构想 → 战斗剧情、动作链、空间路线与动作分镜（招式库/技能库/场景等资料由检索脚本自动预取注入）",
+      "tags": ["打斗", "分镜", "招式"],
+      "doc": "fight-video-create-skill/SKILL.md",
+      "context_script": "fight-video-create-skill/scripts/enhance_context.py"
     }
   ]
 }
