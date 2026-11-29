@@ -1,7 +1,10 @@
+import hashlib
 import json
 import os
 import logging
 import re
+import threading
+import time
 from comfy_api.latest import io
 
 from .lib.audio import fill_audio_gaps
@@ -127,6 +130,72 @@ def _resolve_vlm_opts(opts: dict) -> dict:
     return merged
 
 
+# ---------------- 中→英翻译磁盘缓存 ----------------
+# 每次运行都要把含中文的段提示词翻译为英文，代价是一次 LLM 调用。源提示词
+# （含全局提示词/技能块拼装后的完整文本）未变化时结果可复用：以
+# （源文 + LLM 模式/模型标识）的 md5 为键，持久化到 install/en_translate_cache.json。
+# 缓存上限 800 条（按写入时间淘汰最旧）；翻译失败回退原文的路径不写入缓存。
+_TRANSLATE_CACHE_PATH = os.path.join(_PROJECT_ROOT, "install", "en_translate_cache.json")
+_TRANSLATE_CACHE_MAX = 800
+_translate_cache: dict[str, dict] = {}
+_translate_cache_loaded = False
+_translate_cache_lock = threading.Lock()
+
+
+def _translate_cache_load() -> dict[str, dict]:
+    global _translate_cache_loaded, _translate_cache
+    if _translate_cache_loaded:
+        return _translate_cache
+    try:
+        with open(_TRANSLATE_CACHE_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("items"), dict):
+            _translate_cache = data["items"]
+    except Exception:
+        _translate_cache = {}
+    _translate_cache_loaded = True
+    return _translate_cache
+
+
+def _translate_cache_save() -> None:
+    try:
+        os.makedirs(os.path.dirname(_TRANSLATE_CACHE_PATH), exist_ok=True)
+        tmp = f"{_TRANSLATE_CACHE_PATH}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "items": _translate_cache}, f, ensure_ascii=False)
+        os.replace(tmp, _TRANSLATE_CACHE_PATH)
+    except Exception:
+        log.warning("[MiniMaxRefDirector] 翻译缓存写入失败", exc_info=True)
+
+
+def _translate_cache_key(prompt: str, opts: dict) -> str:
+    """缓存键：源提示词 md5 + 翻译所用 LLM 模式与模型标识（换模型不串缓存）。"""
+    identity = "\x00".join([
+        prompt,
+        str(opts.get("vlm_mode") or ""),
+        str(opts.get("provider") or ""),
+        str(opts.get("ollama_model") or ""),
+        str(opts.get("gguf_path") or ""),
+    ])
+    return hashlib.md5(identity.encode("utf-8")).hexdigest()
+
+
+def _translate_cache_get(key: str) -> str:
+    with _translate_cache_lock:
+        hit = _translate_cache_load().get(key)
+    return str(hit.get("en") or "") if isinstance(hit, dict) else ""
+
+
+def _translate_cache_put(key: str, value: str) -> None:
+    with _translate_cache_lock:
+        cache = _translate_cache_load()
+        cache[key] = {"en": value, "at": int(time.time())}
+        while len(cache) > _TRANSLATE_CACHE_MAX:
+            oldest = min(cache, key=lambda k: cache[k].get("at") or 0)
+            cache.pop(oldest, None)
+        _translate_cache_save()
+
+
 def _translate_prompt_to_en(prompt: str, opts: dict, glossary: dict | None = None) -> str:
     """段提示词含中文时，将保护片段替换为英文占位符后整段翻译为英文，再还原占位符。
 
@@ -135,7 +204,17 @@ def _translate_prompt_to_en(prompt: str, opts: dict, glossary: dict | None = Non
     若模型破坏/丢失了占位符，则整体回退原文，保证对白/角色名不被污染。
     glossary: 术语型技能中英对照，注入翻译指令；None 时按源文自动提取。
     翻译失败时 _translate_text_to_en 内部回退原文，不抛异常。
+    命中 md5 翻译缓存时直接复用上次英文结果，不调用模型。
     """
+    # 0. 缓存命中：源提示词未变化 → 直接复用之前的英文翻译
+    cache_key = _translate_cache_key(prompt, opts)
+    cached = _translate_cache_get(cache_key)
+    if cached:
+        log.info(
+            "[MiniMaxRefDirector] translate cache hit (md5=%s…), skip LLM translation",
+            cache_key[:12],
+        )
+        return cached
     # 1. 保护片段 → 英文占位符
     placeholders: dict[str, str] = {}
 
@@ -165,6 +244,10 @@ def _translate_prompt_to_en(prompt: str, opts: dict, glossary: dict | None = Non
         return prompt
     for token, original in placeholders.items():
         translated = translated.replace(token, original)
+    # 5. 翻译成功（无中文残留）才写缓存；失败回退原文的路径不缓存，
+    #    下次运行会再次尝试真实翻译
+    if not _needs_translate(translated):
+        _translate_cache_put(cache_key, translated)
     return translated
 
 

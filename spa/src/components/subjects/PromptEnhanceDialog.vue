@@ -7,7 +7,7 @@
 import { computed, onUnmounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
-import { fetchSkillEnhances, enhancePrompt } from "../../api/client.js";
+import { fetchSkillEnhances, enhancePrompt, enhanceSampleUrl } from "../../api/client.js";
 import { SUBJECT_TYPE_LABELS } from "../../constants/subject.js";
 
 const props = defineProps({
@@ -163,6 +163,19 @@ function applyToDescription() {
   visible.value = false;
 }
 
+// 结果文本里的展示样本路径 → 结果区渲染为可预览图片（替代「无法推送文件」的降级文案）
+const SAMPLE_PATH_RE = /(?:[A-Za-z]:[\\/][^\s"'<>（()）]+?|Skill根目录[\\/][^\s"'<>（()）]+?)\.(?:gif|png|jpe?g|webp)/gi;
+const resultSamples = computed(() => {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(state.result || "").matchAll(SAMPLE_PATH_RE)) {
+    const p = m[0].trim();
+    const k = p.toLowerCase();
+    if (!seen.has(k)) { seen.add(k); out.push(p); }
+  }
+  return out;
+});
+
 onUnmounted(() => {
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
 });
@@ -257,6 +270,24 @@ defineExpose({ open });
       <div v-if="state.result" class="mrd-pe-row">
         <label>生成结果</label>
         <div class="mrd-pe-result">{{ state.result }}</div>
+        <div v-if="resultSamples.length" class="mrd-pe-samples">
+          <div class="mrd-pe-samples-tip">展示样本预览（点击放大）</div>
+          <el-image
+            v-for="p in resultSamples"
+            :key="p"
+            class="mrd-pe-sample"
+            :src="enhanceSampleUrl(p)"
+            :preview-src-list="[enhanceSampleUrl(p)]"
+            :initial-index="0"
+            fit="cover"
+            preview-teleported
+            hide-on-click-modal
+          >
+            <template #error>
+              <div class="mrd-pe-sample-err">样本缺失</div>
+            </template>
+          </el-image>
+        </div>
         <div class="mrd-pe-actions">
           <el-button size="small" :icon="'CopyDocument'" @click="copyResult">复制</el-button>
           <el-button size="small" type="primary" :icon="'Download'" @click="applyToDescription">填入描述</el-button>
@@ -324,4 +355,20 @@ defineExpose({ open });
   max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word;
 }
 .mrd-pe-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.mrd-pe-samples { margin-top: 8px; }
+.mrd-pe-samples-tip {
+  font-size: 11px; color: #8b93a7; margin-bottom: 6px;
+}
+.mrd-pe-samples {
+  display: flex; flex-wrap: wrap; gap: 8px;
+}
+.mrd-pe-sample {
+  width: 104px; height: 72px; border-radius: 6px;
+  border: 1px solid #2c3143; background: rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+}
+.mrd-pe-sample-err {
+  width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+  font-size: 10.5px; color: #6b7280;
+}
 </style>

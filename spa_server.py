@@ -9,7 +9,8 @@
 - POST /spa/skill_docs/add|update|delete  技能文档增删改
 - GET  /spa/skill_enhances        提示词增强技能列表（resources/skill_enhances）
 - GET  /spa/skill_enhance/content 单个增强技能 md 全文
-- POST /spa/prompt_enhance        提示词增强（md 注入 + script 链式后处理）
+- GET  /spa/skill_enhance/sample  增强结果展示样本图片预览（受限端点）
+- POST /spa/prompt_enhance        提示词增强（md/context 注入 + script 链式后处理）
 - POST /spa/skill_notes   技能选择 → skill_notes 渲染（服务端与桥接共用）
 - GET  /spa/llm_files     models/llm 下 GGUF / mmproj 文件列表
 - GET  /spa/records       视频生成记录列表
@@ -408,9 +409,9 @@ def _skill_enhances_manifest() -> list[dict]:
         sid = str(it.get("id") or "").strip()
         if not sid:
             continue
-        doc_full = _enhance_rel_path(it.get("doc")) if it.get("doc") else None
-        script_full = _enhance_rel_path(it.get("script")) if it.get("script") else None
-        context_full = _enhance_rel_path(it.get("context_script")) if it.get("context_script") else None
+        doc_full = _enhance_rel_path(str(it.get("doc") or "")) if it.get("doc") else None
+        script_full = _enhance_rel_path(str(it.get("script") or "")) if it.get("script") else None
+        context_full = _enhance_rel_path(str(it.get("context_script") or "")) if it.get("context_script") else None
         out.append({
             "id": sid,
             "name": str(it.get("name") or sid),
@@ -457,6 +458,49 @@ async def spa_skill_enhance_content(request: web.Request) -> web.Response:
         "success": True, "skill": _enhance_public(item), "content": content,
         "truncated": len(content) >= _ENHANCE_DOC_MAX,
     })
+
+
+# 增强技能结果中的展示样本（GIF 等）允许预览的后缀白名单
+_SAMPLE_IMAGE_EXTS = (".gif", ".png", ".jpg", ".jpeg", ".webp")
+
+
+@_routes.get(f"{API_PREFIX}/spa/skill_enhance/sample")
+async def spa_skill_enhance_sample(request: web.Request) -> web.StreamResponse:
+    """增强结果里的展示样本图片（受限端点，供弹窗结果区渲染预览）。
+
+    ?path= 支持三种写法：skill_enhances 目录内绝对路径；相对本目录路径；
+    SKILL.md 约定的「Skill根目录/...」占位（解析到各技能包子目录）。
+    仅放行白名单后缀 + realpath 必须位于 skill_enhances 目录内（防穿越）。
+    """
+    raw = str(request.query.get("path") or "").strip()
+    if not raw:
+        return web.json_response({"success": False, "error": "缺少 path"}, status=400)
+    base = os.path.realpath(_SKILL_ENHANCES_DIR)
+    norm = raw.replace("\\", "/")
+    candidates = [raw]
+    if norm.lower().startswith("skill根目录/"):
+        rest = norm[len("skill根目录/"):].lstrip("/")
+        candidates.append(os.path.join(_SKILL_ENHANCES_DIR, rest))
+        try:
+            for pkg in os.listdir(_SKILL_ENHANCES_DIR):
+                cand = os.path.join(_SKILL_ENHANCES_DIR, pkg, rest)
+                if os.path.isfile(cand):
+                    candidates.append(cand)
+                    break
+        except OSError:
+            pass
+    elif not os.path.isabs(raw):
+        candidates.append(os.path.join(_SKILL_ENHANCES_DIR, norm))
+    for cand in candidates:
+        if not cand:
+            continue
+        full = os.path.realpath(cand)
+        ext = os.path.splitext(full)[1].lower()
+        if (full.startswith(base + os.sep) and ext in _SAMPLE_IMAGE_EXTS
+                and os.path.isfile(full)):
+            return web.FileResponse(full)
+    return web.json_response(
+        {"success": False, "error": f"样本不可用：{raw}"}, status=404)
 
 
 def _load_enhance_script_fn(full_path: str):
