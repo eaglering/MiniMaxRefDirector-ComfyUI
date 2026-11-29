@@ -1,7 +1,7 @@
 # MiniMaxRefDirector-ComfyUI
 
 
-**v4.0.0** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
+**v4.0.1** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
 
 ComfyUI 自定义节点包：在时间线上编排多段镜头，用 VLM 自动撰写分镜提示词，绑定参考图 / 参考视频 / 参考音频，逐段生成视频并跨段衔接（motion context），最终按顺序合并输出。
 
@@ -145,6 +145,14 @@ MiniMaxRefDirector-ComfyUI/
 
 ## 更新日志
 
+### v4.0.1
+
+- **技能系统资源目录重构**：技能流程模板 `resources/skills/` → `resources/skill_flows/`（成员与文件格式不变）；技能文档 `install/skill_docs/` → `resources/skill_docs/`；词典种子由 `install/skill_seed.py`（Python 硬编码）改为 `resources/skill_words/seed.json`（纯 JSON 数据），`lib/skill_db.py` 种子装载同步调整——首次安装只读 JSON，不再执行代码。
+- **主体「提示词增强」**：新增增强技能池 `resources/skill_enhances/`（`seed.json` 登记 md 提示词与 script 后处理技能，含 general-enhance 通用增强与示例脚本 `upper_case_demo.py`）；SPA 主体卡片新增「提示词增强」弹窗（`PromptEnhanceDialog.vue`，与「生成提示词」互不影响）；服务端新增端点：`GET /spa/skill_enhances`（技能列表）、`GET /spa/skill_enhance/content`（md 全文）、`GET /spa/skill_enhance/sample`（结果样本图预览，路径受限）、`POST /spa/prompt_enhance`（md 注入 system → LLM 全模式生成 → script 技能 `run(text, ctx)` 链式后处理，脚本 30 秒超时、目录路径校验防穿越）；增强结果支持复制或直接填入主体描述。
+- **中→英翻译磁盘缓存**：以源提示词 + LLM 配置的 md5 为键，持久化到 `install/en_translate_cache.json`（上限 800 条按时间淘汰，原子写 + 线程锁）。同提示词重复运行直接复用上次翻译结果，跳过 LLM 翻译调用；中文内容变化或切换翻译模型自动失效重翻。
+- **修复 SPA 启动器目标节点被重置**：目标节点下拉框重新获得焦点（如切走浏览器标签页再切回）时不再强制重置为本节点，仅已选目标被删除时回落；SPA 页面右上角「运行」改为先强制落盘暂存再入队工作流，避免编辑后立刻运行读到旧数据。
+- 其他：`install/` 运行时产物全部不入库（仅保留 `.gitignore` 与 `__init__.py`）；storyboard-design 技能提示词微调；网页会话 CDP 通道与 DeepSeek 分镜导入适配调整。
+
 ### v4.0.0
 
 - **全新 SPA 导演台（Vue3 + Element Plus 单页应用）**：新增 `MiniMaxRefDirectorSPA` 节点，新标签页打开独立导演台，编辑结果经服务端落盘（`user/default/MiniMaxRefDirector/spa/state/{node_id}.json`）并通过 WebSocket 回写目标节点 `timeline_data`，刷新/重开不丢数据：
@@ -154,7 +162,7 @@ MiniMaxRefDirector-ComfyUI/
   - 前端源码在 `spa/`（Vite 构建，产物 `js/spa/index.html` 已入仓），支持 dev server 热更新联调。
 - **网页会话 LLM 代理（DeepSeek / 豆包 / 千问）**：新增 CDP 网页会话通道（`lib/webchat_cdp.py` + `webchat_cdp_driver/`），通过 Playwright 附加用户真实 Chrome（`--remote-debugging-port=9222`）完成网页会话自动化，无需浏览器扩展，也无需 `playwright install` 下载浏览器；LLM 设置面板可一键启动浏览器，未安装 playwright 时其余 LLM 模式不受影响。
 - **DeepSeek 分镜导入**：SPA 分镜页新增导入对话框，可从 DeepSeek 网页会话导入分镜脚本并解析为时间线片段（`spa/src/utils/deepseekImport.js` 导入管线，支持回读校验与调试）。
-- **技能系统（Skill）**：提示词模板迁移为技能库（`resources/skill_flows/`，含 audio-design / character-design / firstframe-design / h3-prompt-builder / story-design / storyboard-design 等，`prompt.md` + `skill.json`）；新增 SQLite 技能词典存储与 CRUD（`lib/skill_db.py`）、技能备注（`lib/skill_notes.py`），首次安装种子数据为 `resources/skill_words/seed.json`（词典）与 `resources/skill_docs/`（技能文档）；分镜生成可按技能注入写作规范；主体卡片支持「提示词增强」（`resources/skill_enhances/`，md + script 技能池）。
+- **技能系统（Skill）**：提示词模板迁移为技能库（`resources/skills/`，含 audio-design / character-design / firstframe-design / h3-prompt-builder / story-design / storyboard-design 等，`prompt.md` + `skill.json`）；新增 SQLite 技能词典存储与 CRUD（`lib/skill_db.py`）、技能备注（`lib/skill_notes.py`）与首次安装种子数据（`install/skill_seed.py`）；分镜生成可按技能注入写作规范。
 - **llama-server 配置页与 SPA LLM 全局默认**：新增本地 llama-server 配置页（`lib/llama_server.py`），SPA 的 LLM 全局默认配置支持多级回退。
 - **master_audio 落盘登记**：主音频文件登记到生成记录，配合视频记录的无损合并后台任务使用。
 - **移除 director 节点 `video_mode` 选项**及相关的自动翻译开关逻辑，提示词写作统一由技能与 LLM 链路承担。
