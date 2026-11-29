@@ -132,6 +132,22 @@ export function fetchSkillDoc({ id = 0, key = "" } = {}) {
 export function addSkillDoc(payload) {
   return postJSON("/spa/skill_docs/add", payload);
 }
+// ===== 提示词增强（resources/skill_enhances，md + script 技能池） =====
+export function fetchSkillEnhances() {
+  return getJSON("/spa/skill_enhances");
+}
+export function fetchSkillEnhanceContent(id) {
+  return getJSON(`/spa/skill_enhance/content?id=${encodeURIComponent(id)}`);
+}
+// 展示样本图片预览（受限端点：仅 skill_enhances 目录内图片；
+// path 支持绝对路径 / 「Skill根目录/...」占位，与 SKILL.md 降级规则一致）
+export function enhanceSampleUrl(path) {
+  return url(`/spa/skill_enhance/sample?path=${encodeURIComponent(path)}`);
+}
+// skills: [id]（按选择顺序）；llm: workspace 的 llm 配置（mode/provider/api_key/...）
+export function enhancePrompt(payload) {
+  return postJSON("/spa/prompt_enhance", payload);
+}
 export function updateSkillDoc(payload) {
   return postJSON("/spa/skill_docs/update", payload);
 }

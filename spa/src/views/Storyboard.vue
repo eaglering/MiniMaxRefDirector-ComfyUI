@@ -288,6 +288,13 @@ function onDeepseekSync(payload) {
       if (!firstNewId) firstNewId = seg.id;
       added++;
     }
+    // 分镜设计同时产出全片级全局提示词（场景环境/风格设计等正向约束）→ 写入
+    // 全局参数（为空则保留用户已填内容）
+    const gp = String(payload.global_prompt || "").trim();
+    if (gp && ws.globalPrompt !== gp) {
+      ws.globalPrompt = gp;
+      ElMessage.success("全局提示词已写入（全局参数 → 全局提示词）");
+    }
     afterSyncWrites(firstNewId);
     if (added) ElMessage.success(`已同步 ${added} 个分镜`);
   } else if (type === "subjects") {
