@@ -355,6 +355,7 @@ function addSpaLauncher(node) {
 
   function rescan() {
     const directors = directorNodes();
+    const prev = select.value; // 保留用户已选目标，避免焦点恢复等场景下被重置
     select.innerHTML = "";
     // 选项：本节点（SPA 数据直接落在本节点 widget）+ 遗留超级导演节点
     const options = [
@@ -370,8 +371,8 @@ function addSpaLauncher(node) {
       opt.textContent = opt0.label;
       select.appendChild(opt);
     }
-    // 不做任何智能判断：默认选中本节点，数据一律写入用户在下拉中选择的节点
-    select.value = String(node.id);
+    // 仅在已选目标不存在（被删除等）时回落本节点；其余场景维持用户选择
+    select.value = options.some((o) => o.id === prev) ? prev : String(node.id);
     btn.disabled = false;
   }
 

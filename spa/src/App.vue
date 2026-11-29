@@ -56,6 +56,8 @@ async function onExec(action) {
   if (execBusy.value) return;
   execBusy.value = true;
   try {
+    // 运行前强制落盘：防抖保存尚未完成时入队，节点会读到旧状态（主体/分镜改动丢失）
+    if (action === "run") await ws.saveNow();
     const res = await execWorkflow(action);
     if (!res.success) throw new Error(res.error || "指令发送失败");
     ElMessage.success(action === "run" ? "已提交运行" : "已发送取消指令");
