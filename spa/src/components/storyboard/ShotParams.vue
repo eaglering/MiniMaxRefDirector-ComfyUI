@@ -5,9 +5,14 @@
 // 尾帧图 + 尾帧参考视频（同理）/ 首尾分镜参考（视频，拖拽上传）
 // 保存时由 workspace 序列化：firstFrameVideo/lastFrameVideo 优先物化为
 // imageFile / lastFrameFile（后端只消费这两个文件名字段）。
-import { computed } from "vue";
+import { computed, ref } from "vue";
+import { ElMessage } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
+import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import MediaDropSlot from "./MediaDropSlot.vue";
+import PromptEditor from "../common/PromptEditor.vue";
+import PromptEnhanceDialog from "../subjects/PromptEnhanceDialog.vue";
+import SubjectPromptDialog from "../subjects/SubjectPromptDialog.vue";
 
 const props = defineProps({
   segment: { type: Object, required: true },
@@ -91,6 +96,60 @@ function setLastFrameVideo(v) {
 function setVideoFile(v) {
   props.segment.videoFile = v;
   if (v) props.segment.type = "video";
+  dirty();
+}
+
+// ---- 首帧/尾帧图：图 / 提示词 Tab + 提示词增强/生成 ----
+// 提示词 Tab 内编辑 seg.firstFramePrompt / seg.lastFramePrompt（支持 <@主体> 引用）。
+// 增强：复用 PromptEnhanceDialog（首/尾各一实例：open() 读取打开时刻的
+// initialDescription，单实例切换目标会读到过期 prop）。
+// 生成：复用通用 SubjectPromptDialog（title/category/字段文案由外部传入；
+// open({ description }) 按次覆盖初始描述——优先现有帧提示词，否则本镜提示词）。
+const FRAME_FIELD = { first: "firstFramePrompt", last: "lastFramePrompt" };
+const FRAME_LABEL = { first: "首帧图", last: "尾帧图" };
+const firstFrameTab = ref("image");
+const lastFrameTab = ref("image");
+const firstEnhanceDlgRef = ref(null);
+const lastEnhanceDlgRef = ref(null);
+const firstGenDlgRef = ref(null);
+const lastGenDlgRef = ref(null);
+const frameEnhanceRefs = { first: firstEnhanceDlgRef, last: lastEnhanceDlgRef };
+const frameGenRefs = { first: firstGenDlgRef, last: lastGenDlgRef };
+
+// 提示词编辑器的主体引用候选（与 PromptPanel 同语义）
+const mentionCandidates = computed(() =>
+  mergeSegmentSubjects(ws.subjects.subjects, props.segment.subjectsOverride)
+);
+const mentionTypes = computed(() => {
+  const all = new Set();
+  for (const arr of Object.values(REF_MENTION_TYPES)) arr.forEach((t) => all.add(t));
+  return [...all];
+});
+
+function openFrameEnhance(which) {
+  if (!(props.segment[FRAME_FIELD[which]] || "").trim()) {
+    ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
+    return;
+  }
+  frameEnhanceRefs[which].value?.open();
+}
+function applyFrameEnhanced(which, text) {
+  props.segment[FRAME_FIELD[which]] = text;
+  dirty();
+}
+
+function openFrameGen(which) {
+  if (!(props.segment[FRAME_FIELD[which]] || "").trim()) {
+    ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
+    return;
+  }
+  // 按次覆盖初始描述（open({ description }) 优先于 props），带入现有帧提示词
+  frameGenRefs[which].value?.open({
+    description: (props.segment[FRAME_FIELD[which]] || "").trim(),
+  });
+}
+function applyFrameGen(which, text) {
+  props.segment[FRAME_FIELD[which]] = text;
   dirty();
 }
 </script>
@@ -243,15 +302,33 @@ function setVideoFile(v) {
       </template>
     </div>
 
-    <!-- 首帧图 / 首帧参考视频：两个独立拖拽上传组件，互不关联 -->
+    <!-- 首帧图 / 首帧提示词：Tab 切换；提示词 Tab 内编辑与增强/生成 -->
     <div class="mrd-param-col">
-      <div class="mrd-param-label">首帧图</div>
-      <MediaDropSlot
-        :model-value="segment.imageFile || ''"
-        type="image"
-        label="拖入首帧参考图，或点击上传"
-        @update:model-value="setImageFile"
-      />
+      <div v-if="firstFrameTab==='prompt'" class="mrd-frame-btns">
+        <el-button size="small" link type="success" title="查看/编辑并优化首帧图提示词" @click="openFrameEnhance('first')">提示词增强</el-button>
+        <el-button size="small" link type="primary" title="依据本镜用户提示词生成首帧图提示词" @click="openFrameGen('first')">生成提示词</el-button>
+      </div>
+      <el-tabs v-model="firstFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
+        <el-tab-pane label="首帧图" name="image">
+          <MediaDropSlot
+            :model-value="segment.imageFile || ''"
+            type="image"
+            label="拖入首帧参考图，或点击上传"
+            @update:model-value="setImageFile"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="首帧提示词" name="prompt">
+          <PromptEditor
+            :model-value="segment.firstFramePrompt || ''"
+            :min-height="96"
+            placeholder="首帧图提示词（本镜开始瞬间的画面，图片生成用；支持 <@主体> 标签）"
+            :candidates="mentionCandidates"
+            :allowed-types="mentionTypes"
+            only-referencable
+            @update:model-value="v => { segment.firstFramePrompt = v; dirty(); }"
+          />
+        </el-tab-pane>
+      </el-tabs>
     </div>
     <div class="mrd-param-col">
       <div class="mrd-param-label">
@@ -268,15 +345,33 @@ function setVideoFile(v) {
       />
     </div>
 
-    <!-- 尾帧图 / 尾帧参考视频：同理独立 -->
+    <!-- 尾帧图 / 尾帧提示词：同理双 Tab -->
     <div class="mrd-param-col">
-      <div class="mrd-param-label">尾帧图</div>
-      <MediaDropSlot
-        :model-value="segment.lastFrameFile || ''"
-        type="image"
-        label="拖入尾帧参考图，或点击上传"
-        @update:model-value="setLastFrameFile"
-      />
+      <div v-if="lastFrameTab==='prompt'" class="mrd-frame-btns">
+        <el-button size="small" link type="success" title="查看/编辑并优化尾帧图提示词" @click="openFrameEnhance('last')">提示词增强</el-button>
+        <el-button size="small" link type="primary" title="依据本镜用户提示词生成尾帧图提示词" @click="openFrameGen('last')">生成提示词</el-button>
+      </div>
+      <el-tabs v-model="lastFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
+        <el-tab-pane label="尾帧图" name="image">
+          <MediaDropSlot
+            :model-value="segment.lastFrameFile || ''"
+            type="image"
+            label="拖入尾帧参考图，或点击上传"
+            @update:model-value="setLastFrameFile"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="尾帧提示词" name="prompt">
+          <PromptEditor
+            :model-value="segment.lastFramePrompt || ''"
+            :min-height="96"
+            placeholder="尾帧图提示词（本镜结束瞬间的画面，图片生成用；支持 <@主体> 标签）"
+            :candidates="mentionCandidates"
+            :allowed-types="mentionTypes"
+            only-referencable
+            @update:model-value="v => { segment.lastFramePrompt = v; dirty(); }"
+          />
+        </el-tab-pane>
+      </el-tabs>
     </div>
     <div class="mrd-param-col">
       <div class="mrd-param-label">
@@ -309,17 +404,67 @@ function setVideoFile(v) {
       />
     </div>
   </div>
+
+  <!-- 首帧/尾帧图提示词弹窗（提示词只在弹窗内展示，不占用参数面板空间） -->
+  <PromptEnhanceDialog
+    ref="firstEnhanceDlgRef"
+    :initial-description="segment.firstFramePrompt"
+    title="提示词增强 · 首帧图提示词"
+    @apply="t => applyFrameEnhanced('first', t)"
+  />
+  <PromptEnhanceDialog
+    ref="lastEnhanceDlgRef"
+    :initial-description="segment.lastFramePrompt"
+    title="提示词增强 · 尾帧图提示词"
+    @apply="t => applyFrameEnhanced('last', t)"
+  />
+  <SubjectPromptDialog
+    ref="firstGenDlgRef"
+    title="生成提示词 · 首帧图"
+    category="图片设计"
+    description-label="首帧图提示词（可编辑；基于技能文档按此内容生成）"
+    description-placeholder="本镜提示词或已有首帧图提示词"
+    @apply="t => applyFrameGen('first', t)"
+  />
+  <SubjectPromptDialog
+    ref="lastGenDlgRef"
+    title="生成提示词 · 尾帧图"
+    category="图片设计"
+    description-label="尾帧图提示词（可编辑；基于技能文档按此内容生成）"
+    description-placeholder="本镜提示词或已有尾帧图提示词"
+    @apply="t => applyFrameGen('last', t)"
+  />
 </template>
 
 <style scoped>
 .mrd-params { display: flex; flex-direction: column; gap: 14px; padding-right: 8px; }
 .mrd-param-row { display: flex; align-items: center; justify-content: space-between; }
-.mrd-param-col { display: flex; flex-direction: column; gap: 6px; }
+.mrd-param-col { display: flex; flex-direction: column; gap: 6px; position: relative; }
 .mrd-param-label {
   font-size: 12px; color: #a9b1c3;
   display: flex; align-items: center; gap: 5px;
 }
 .mrd-param-help { color: #4b5266; cursor: help; }
+.mrd-frame-tabs { flex: none; }
+.mrd-frame-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
+.mrd-frame-tabs :deep(.el-tabs__nav-wrap::after) { background-color: #222736; }
+.mrd-frame-tabs :deep(.el-tabs__item) { color: #6b7488; }
+.mrd-frame-tabs :deep(.el-tabs__item.is-active) { color: #8f7ff0; }
+.mrd-frame-tabs :deep(.el-tabs__active-bar) { background-color: #6c5ce7; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__header) { background-color: transparent; border-bottom: none; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__nav-wrap::after) { background-color: transparent; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__header .el-tabs__item:nth-child(2)) { padding-right: 0; }
+.mrd-frame-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+  position: absolute;
+  right: 0;
+  top: 15px;
+  z-index: 99;
+}
+.mrd-frame-btns :deep(.el-button) { padding: 0 2px; height: auto; }
 .mrd-params :deep(.el-select) { width: 100%; }
 .mrd-denoise-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .mrd-denoise-cell { display: flex; flex-direction: column; gap: 3px; }

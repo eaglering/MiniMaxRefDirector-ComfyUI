@@ -461,8 +461,8 @@ async def _complete(
                 reply = {"ok": False, "error": str(e), "text": "", "chat_id": ""}
             last_err = str(reply.get("error") or "")
             if reply.get("ok"):
-                # 回复直接返回；本次新建会话的删除由 complete() 落到后台线程
-                # （_bg_delete_session），不阻塞节点线程。
+                # 回复直接返回；本次新建会话的删除由 complete() 同步执行，
+                # 完成后才返回给调用方（保证返回时 chat_id 的存亡状态确定）。
                 return _result(
                     True,
                     "",
@@ -544,33 +544,6 @@ async def _diag(cdp_endpoint: str) -> dict:
 
 # ---------------- 对外同步 API（任意线程可调） ----------------
 
-def _bg_delete_session(site_id: str, chat_id: str, endpoint: str, attempts: int = 40) -> None:
-    """后台线程删除本次新建的代理站点会话。
-
-    与节点线程解耦：complete 的回复先行返回，删除在此异步执行。仅当失败原因
-    是「op_lock 被后续生成占用」时重试（每 3s 一次，约 2 分钟窗口，批量执行
-    时会话删除会落在两次生成的采样间隙）；其他失败（会话不存在/风控页等）
-    直接告警放弃，保留现场。
-    """
-    for i in range(attempts):
-        try:
-            r = delete_session(site=site_id, chat_id=chat_id, cdp_endpoint=endpoint)
-        except Exception as e:
-            r = {"ok": False, "error": str(e)}
-        if r.get("ok"):
-            log.info("[WebChatCDP] 后台已删除本次代理会话（chat_id=%s）", chat_id)
-            return
-        err = str(r.get("error") or "")
-        if "已有网页会话任务进行中" not in err:
-            log.warning(
-                "[WebChatCDP] 后台删除代理会话失败（chat_id=%s）：%s，保留现场",
-                chat_id, err or "未知原因",
-            )
-            return
-        time.sleep(3.0)
-    log.warning("[WebChatCDP] 后台删除代理会话超时放弃（chat_id=%s），会话仍保留在代理页侧栏", chat_id)
-
-
 def complete(
     system: str = "",
     prompt: str = "",
@@ -580,6 +553,7 @@ def complete(
     session_mode: str = "new",
     chat_id: str = "",
     cdp_endpoint: str = "",
+    keep_session: bool = False,
 ) -> dict:
     """在指定站点网页会话内完成一次生成（同步阻塞，节点线程可调）。
 
@@ -599,21 +573,33 @@ def complete(
         return {"ok": False, "text": "", "error": f"网页会话调用异常：{e}"}
     finally:
         mgr.op_lock.release()
-    # 回复先行返回：新建会话的删除不阻塞节点线程（原实现内联 await 会给
-    # 每次生成额外增加侧栏删除的几秒）。删除由后台线程执行，与下一次生成
-    # 的 op_lock 竞争由锁自然串行化，落在采样间隙执行。
+    # 新建会话的删除改回**同步执行**：此前为省几秒改成后台线程异步删除，
+    # 但删除完成时机对调用方不可见——导入流程拿到 chat_id 后几秒内会话就被
+    # 删掉，下一次 reuse 调用打在已删除的会话上（"收到回复后会被话被关闭"）。
+    # 同步删除完成后才返回，返回的 chat_id 此刻的状态是确定的；删除失败的
+    # 场景（会话不存在/风控页等）仅告警，不影响已成功的生成结果。
     if (
         isinstance(result, dict)
         and result.get("ok")
         and session_mode == "new"
         and result.get("chat_id")
+        and not keep_session
     ):
-        threading.Thread(
-            target=_bg_delete_session,
-            args=(site_id, str(result.get("chat_id")), cdp_endpoint or DEFAULT_CDP_ENDPOINT),
-            name="mrd-webchat-del",
-            daemon=True,
-        ).start()
+        try:
+            delete_session(
+                site=site_id,
+                chat_id=str(result.get("chat_id")),
+                cdp_endpoint=cdp_endpoint or DEFAULT_CDP_ENDPOINT,
+            )
+            log.info(
+                "[WebChatCDP] 已删除本次代理新建会话（chat_id=%s）",
+                result.get("chat_id"),
+            )
+        except Exception as e:
+            log.warning(
+                "[WebChatCDP] 删除本次代理新建会话失败（chat_id=%s）：%s，保留现场",
+                result.get("chat_id"), e,
+            )
     return result
 
 

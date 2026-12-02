@@ -34,6 +34,7 @@ async function webchatComplete({
   chatId = "",
   cdpEndpoint = "",
   timeoutMs = 300_000,
+  keepSession = false,
 }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -46,6 +47,7 @@ async function webchatComplete({
       session_mode: sessionMode,
       chat_id: chatId,
       cdp_endpoint: cdpEndpoint || _cdpEndpoint,
+      keep_session: keepSession,
     });
     return {
       ok: !!data.ok,
@@ -463,10 +465,10 @@ export async function deepseekCompleteInSession(
 // 返回 { text, chatId }：chatId 从发送后的页面 URL 解析，供后续步骤复用该会话。
 export async function deepseekCompleteNewSession(
   _extensionId,
-  { system = "", prompt = "", expectJson = false, site = "deepseek", cdpEndpoint = "", timeoutMs = 300_000 } = {}
+  { system = "", prompt = "", expectJson = false, site = "deepseek", cdpEndpoint = "", timeoutMs = 300_000, keepSession = false } = {}
 ) {
   const resp = await webchatComplete({
-    site, system, prompt, expectJson, sessionMode: "new", cdpEndpoint, timeoutMs,
+    site, system, prompt, expectJson, sessionMode: "new", cdpEndpoint, timeoutMs, keepSession,
   });
   if (!resp.ok) throwCompleteError(resp, site);
   return { text: resp.text, chatId: resp.chat_id };

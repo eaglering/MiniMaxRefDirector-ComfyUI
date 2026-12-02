@@ -724,6 +724,9 @@ async def spa_webchat_complete(request: web.Request) -> web.Response:
         expect_json = bool(data.get("expect_json") or data.get("expectJson"))
         session_mode = str(data.get("session_mode") or data.get("sessionMode") or "new")
         chat_id = str(data.get("chat_id") or data.get("chatId") or "")
+        # keepSession：调用方要求保留本次新建的会话（导入流程需要长上下文，
+        # 后续步骤都在该会话内继续），此时 complete() 跳过"用完即删"清理。
+        keep_session = bool(data.get("keep_session") or data.get("keepSession"))
         timeout_s = float(data.get("timeout_ms") or data.get("timeoutMs") or 300_000) / 1000.0
         # complete() 是同步阻塞实现（内部等待分钟级网页生成，含风控冷却重试）。
         # 必须放进线程执行器：直接在 async 处理器里调用会把 ComfyUI 事件循环
@@ -737,6 +740,7 @@ async def spa_webchat_complete(request: web.Request) -> web.Response:
                 timeout_s=min(max(timeout_s, 30.0), 600.0), site=site,
                 session_mode="reuse" if session_mode == "reuse" else "new",
                 chat_id=chat_id, cdp_endpoint=_cdp_endpoint_from(data),
+                keep_session=keep_session,
             ),
         )
         return web.json_response({

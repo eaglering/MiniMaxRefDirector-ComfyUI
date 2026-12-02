@@ -482,12 +482,12 @@ function openEnhanceDialog() {
           @update:model-value="v => { subject.description = v; changed(); }"
         />
         <div class="mrd-subj-desc-right">
-          <el-button-group>
+          <span class="mrd-button-group">
             <el-button
               v-if="canRemove"
               size="small"
               type="success"
-              plain
+              link
               title="选择增强技能优化描述（md 指令 + 脚本后处理）"
               @click="openEnhanceDialog"
             >提示词增强</el-button>
@@ -499,7 +499,7 @@ function openEnhanceDialog() {
               :icon="'MagicStick'"
               @click="openPromptDialog"
             >生成提示词</el-button>
-          </el-button-group>
+          </span>
         </div>
       </div>
     </div>

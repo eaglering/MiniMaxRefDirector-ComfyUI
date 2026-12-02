@@ -228,6 +228,7 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     site: state.site,
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
+    keepSession: true,
   });
   if (!firstResp.chatId) {
     throw new Error("已发送第 1 条正文，但未能取得新会话 id（无法继续导入，请重试）");
@@ -318,6 +319,7 @@ export async function runOutlineStep(state, { token = null, onLog = () => {} } =
       site: state.site,
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
+      keepSession: true,
     });
     if (!resp.chatId) {
       throw new Error("大纲已生成，但未能从页面取得新会话 id（无法继续后续步骤，请重试）");
@@ -407,6 +409,7 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
     site: state.site,
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
+    keepSession: true,
   });
   const chatId = sbResp.chatId;
   if (!chatId) {
@@ -531,7 +534,7 @@ export async function runAudioStep(state, { token = null, onLog = () => {} } = {
 
 /**
  * 步骤 6：批量分镜转 H3 提示词（不注入 skills guide / skill_notes）。
- * 会话轮换策略：新开会话 → 随机咨询 1-3 个分镜 → 关闭该会话 → 再开新会话，
+ * 会话轮换策略：新开会话 → 随机咨询 1-2 个分镜 → 关闭该会话 → 再开新会话，
  * 循环直到全部转换（降低单会话高频连发触发站点风控的概率）。
  * 解析失败 / 缺字段 / 疑似串轮时**不自动追问**，弹出对话框展示原始提示词与
  * 最后回复，由用户决定「采纳 / 重试 / 跳过」；重试必须用户逐次确认。
@@ -547,18 +550,18 @@ export async function runH3Step(
   const total = state.shots.length;
   // 写作指南整批只拉取一次（60s 缓存），注入每镜的 system
   const system = await buildWebChatH3System();
-  onLog("info", `批量转换 ${total} 个镜头为 H3 提示词（新开会话 → 随机 1-3 镜 → 关闭会话 → 轮换）…`);
+  onLog("info", `批量转换 ${total} 个镜头为 H3 提示词（始终新开会话，不复用分镜/故事会话 → 随机 1-2 镜 → 关闭会话 → 轮换）…`);
   // 会话轮换状态：chatId 为空表示下次发送要开新会话
   let chatId = "";
   let usedInSession = 0;
-  let sessionQuota = 1 + Math.floor(Math.random() * 3); // 本会话计划 1-3 镜
+  let sessionQuota = 1 + Math.floor(Math.random() * 2); // 本会话计划 1-2 镜
   // 关闭当前会话；删除失败则保留 id 到 createdSessions，供「清理会话」重试
   const closeSession = async () => {
     if (!chatId) return;
     const cid = chatId;
     chatId = "";
     usedInSession = 0;
-    sessionQuota = 1 + Math.floor(Math.random() * 3);
+    sessionQuota = 1 + Math.floor(Math.random() * 2);
     try {
       await deepseekDeleteSession("", cid, state.site, state.cdp);
       onLog("info", `已关闭会话 ${cid.slice(0, 8)}…`);
@@ -590,6 +593,7 @@ export async function runH3Step(
       expectJson: true,
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
+      keepSession: true,
     });
     if (!resp.chatId) {
       throw new Error("已发送但未能取得新会话 id（无法继续会话轮换）");
@@ -620,7 +624,7 @@ export async function runH3Step(
   const failed = [];
   for (let i = 0; i < total; i++) {
     checkCancelled(token);
-    // 会话轮换：上一镜已用满本会话配额（随机 1-3 镜）→ 关闭当前会话，本镜开新会话。
+    // 会话轮换：上一镜已用满本会话配额（随机 1-2 镜）→ 关闭当前会话，本镜开新会话。
     // 放在循环开头，覆盖成功 / 跳过 / 失败等所有 continue 路径
     if (chatId && usedInSession >= sessionQuota) {
       const gap = 3 + Math.floor(Math.random() * 4);

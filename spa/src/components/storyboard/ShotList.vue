@@ -516,29 +516,31 @@ function setDuration(seg, val) {
       </TransitionGroup>
     </el-scrollbar>
 
-    <!-- 多选底部工具条（全选/全不选合并为切换按钮；不联动全局参数） -->
-    <div v-if="multiMode" class="mrd-shotlist-bulk">
-      <el-button size="small" :type="allChecked ? 'primary' : 'default'" plain @click="toggleAll">
-        {{ allChecked ? "全不选" : "全选" }}
-      </el-button>
-      <el-button size="small" type="danger" plain :disabled="!checked.length" @click="removeChecked">删除</el-button>
-    </div>
+    <div class="mrd-shotlist-bulk-container">
+      <!-- 多选底部工具条（全选/全不选合并为切换按钮；不联动全局参数） -->
+      <div v-if="multiMode" class="mrd-shotlist-bulk">
+        <el-button size="small" :type="allChecked ? 'primary' : 'default'" plain @click="toggleAll">
+          {{ allChecked ? "全不选" : "全选" }}
+        </el-button>
+        <el-button size="small" type="danger" plain :disabled="!checked.length" @click="removeChecked">删除</el-button>
+      </div>
 
-    <!-- Ctrl 多选底部操作条：选择即更新全局范围，仅提供退出 -->
-    <div v-if="!multiMode && ctxSel.length" class="mrd-shotlist-bulk">
-      <el-button size="small" @click="exitCtxMulti()">退出多选</el-button>
-    </div>
+      <!-- Ctrl 多选底部操作条：选择即更新全局范围，仅提供退出 -->
+      <div v-if="!multiMode && ctxSel.length" class="mrd-shotlist-bulk">
+        <el-button size="small" @click="exitCtxMulti()">退出多选</el-button>
+      </div>
 
-    <!-- 操作提示 -->
-    <el-alert
-      class="mrd-shotlist-tip"
-      type="info"
-      :closable="false"
-    >
-      <template #title>
-        多选分镜：按住 Ctrl 左键点击或拖动框选分镜，选中即按选中范围更新全局开始/结束/时长，点击「退出多选」恢复全部分镜范围；右键菜单「多选」用于勾选分镜后批量删除。
-      </template>
-    </el-alert>
+      <!-- 操作提示 -->
+      <el-alert
+        class="mrd-shotlist-tip"
+        type="info"
+        :closable="false"
+      >
+        <template #title>
+          多选分镜：按住 Ctrl 左键点击或拖动框选分镜，选中即按选中范围更新全局开始/结束/时长，点击「退出多选」恢复全部分镜范围；右键菜单「多选」用于勾选分镜后批量删除。
+        </template>
+      </el-alert>
+    </div>
 
     <!-- 右键菜单 -->
     <Teleport to="body">
@@ -671,13 +673,13 @@ function setDuration(seg, val) {
   min-height: 20px;
 }
 .mrd-shot-checkrow :deep(.el-checkbox__label) { font-size: 11px; color: #a9b1c3; }
+.mrd-shotlist-bulk-container { padding: 8px 8px 0; border-top: 1px solid #222736; }
 /* 多选底部工具条 */
 .mrd-shotlist-bulk {
   flex: none;
   display: flex;
   gap: 8px;
-  padding: 6px 0 2px;
-  border-top: 1px solid #222736;
+  padding: 0 0 6px;
 }
 .mrd-shotlist-bulk .el-button { flex: 1; margin-left: 0; }
 /* 操作提示（紧凑小号） */
