@@ -29,8 +29,8 @@
 5. `relationship`：**参考方式**——从 fully_preserved（默认，完全保留）/
    partially_preserved（部分保留）/ attribute_transfer（属性迁移）/
    weak_reference（弱参考）中选一个；不确定时用 fully_preserved。
-6. `audioRef`：**参考音频描述**——该角色的声音特质（音色、语速、情绪基调），
-   供配音/参考音频使用；无特殊要求可留空字符串。
+6. `voicePrompt`：**参考音频提示词**——该角色的声音特质（音色、语速、情绪基调），
+   写入主体的参考音频提示词字段；无特殊要求可留空字符串。
 7. 不要输出 type / mediaPrompt / uid / imageFile 等字段——类型由应用固定为
    Subject，参考图由用户在主体管理页上传或生成。
 8. 输出语言跟随用户输入语言。
@@ -46,7 +46,7 @@
       "description": "27 岁男性，清瘦，黑色短发，深灰色风衣，左眉有一道旧疤，沉默寡言……",
       "retention": "黑色短发、深灰色风衣、左眉疤痕……",
       "relationship": "fully_preserved",
-      "audioRef": "低沉冷静的男声，语速偏慢……"
+      "voicePrompt": "低沉冷静的男声，语速偏慢……"
     }
   ]
 }

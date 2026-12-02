@@ -149,6 +149,34 @@ function stopRefAudio() {
   if (refAudioEl.value) refAudioEl.value.pause();
 }
 
+// ---- 参考音频双 Tab（音频文件 / 参考音频提示词）----
+// 提示词字段 voicePrompt：音色/语速/情绪描述，运行时作为音色说明进入提示词
+// （与 audioRef——Audio 主体名引用——语义严格分离）。
+// 增强：PromptEnhanceDialog 独立实例（open() 读取打开时刻的 initialDescription）；
+// 生成：通用 SubjectPromptDialog（音频设计分类，初始描述优先已有提示词，
+// 回退主体描述），open({ description }) 按次覆盖避免 prop 时序问题。
+const audioTab = ref("audio");
+const voiceEnhanceDlgRef = ref(null);
+const voiceGenDlgRef = ref(null);
+
+function openVoiceEnhance() {
+  if (!(props.subject.voicePrompt || "").trim()) {
+    ElMessage.warning("请先输入参考音频提示词（可先「生成提示词」）");
+    return;
+  }
+  voiceEnhanceDlgRef.value?.open();
+}
+function applyVoicePrompt(text) {
+  props.subject.voicePrompt = text;
+  changed();
+}
+function openVoiceGen() {
+  voiceGenDlgRef.value?.open({
+    description:
+      (props.subject.voicePrompt || "").trim(),
+  });
+}
+
 // ---- 引用子主体上传条 ----
 function pickChild(type) {
   const accept = type === "Picture" ? "image/*" : type === "Video" ? "video/*" : "audio/*";
@@ -442,26 +470,49 @@ function openEnhanceDialog() {
       </div>
     </div>
 
-    <!-- Subject 参考音频行（上传后点击按钮播放/暂停） -->
+    <!-- Subject 参考音频：双 Tab（音频文件上传/播放；参考音频提示词编辑/增强/生成） -->
     <div v-if="subject.type === 'Subject'" class="mrd-subj-row">
       <label class="mrd-subj-label">参考音频</label>
-      <div class="mrd-subj-media">
-        <template v-if="audioRefSubject">
-          <el-button size="small" circle @click="toggleRefAudio" :title="refPlaying ? '暂停播放' : '播放参考音频'">
-            <el-icon><component :is="refPlaying ? 'VideoPause' : 'VideoPlay'" /></el-icon>
-          </el-button>
-          <span class="mrd-subj-file">{{ audioRefSubject.name }}<template v-if="audioRefSubject.audioFile"> · {{ audioRefSubject.audioFile.split("/").pop() }}</template></span>
-          <el-button size="small" text type="danger" @click="removeChild(audioRefSubject)">移除</el-button>
-          <audio
-            ref="refAudioEl"
-            :src="childMediaUrl(audioRefSubject)"
-            @ended="refPlaying = false"
-            @pause="refPlaying = false"
-            @play="refPlaying = true"
-            hidden
-          />
-        </template>
-        <el-button v-else size="small" :loading="uploading" @click="pickChild('Audio')">上传参考音频</el-button>
+      <div class="mrd-subj-tabs">
+        <div v-if="audioTab==='prompt'" class="mrd-audio-btns">
+          <el-button size="small" link type="success" title="查看/编辑并优化参考音频提示词" @click="openVoiceEnhance">提示词增强</el-button>
+          <el-button size="small" link type="primary" title="依据主体描述生成参考音频提示词（音频设计技能文档）" @click="openVoiceGen">生成提示词</el-button>
+        </div>
+        <el-tabs v-model="audioTab" class="mrd-audio-tabs mrd-audio-transparent">
+          <el-tab-pane label="上传音频" name="audio">
+            <div class="mrd-subj-media">
+              <template v-if="audioRefSubject">
+                <el-button size="small" circle @click="toggleRefAudio" :title="refPlaying ? '暂停播放' : '播放参考音频'">
+                  <el-icon><component :is="refPlaying ? 'VideoPause' : 'VideoPlay'" /></el-icon>
+                </el-button>
+                <span class="mrd-subj-file">{{ audioRefSubject.name }}<template v-if="audioRefSubject.audioFile"> · {{ audioRefSubject.audioFile.split("/").pop() }}</template></span>
+                <el-button size="small" text type="danger" @click="removeChild(audioRefSubject)">移除</el-button>
+                <audio
+                  ref="refAudioEl"
+                  :src="childMediaUrl(audioRefSubject)"
+                  @ended="refPlaying = false"
+                  @pause="refPlaying = false"
+                  @play="refPlaying = true"
+                  hidden
+                />
+              </template>
+              <el-button v-else size="small" :loading="uploading" @click="pickChild('Audio')">上传参考音频</el-button>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="音频提示词" name="prompt">
+            <PromptEditor
+              :model-value="subject.voicePrompt || ''"
+              :min-height="56"
+              placeholder="参考音频提示词（音色 / 语速 / 情绪基调；生成配音与 H3 提示词时作为音色说明；支持 <@主体> 标签）"
+              :candidates="children"
+              :allowed-types="mentionTypes"
+              :exclude-uid="subject.uid"
+              :allow-hash="false"
+              fill
+              @update:model-value="v => { subject.voicePrompt = v; changed(); }"
+            />
+          </el-tab-pane>
+        </el-tabs>
       </div>
     </div>
 
@@ -585,6 +636,20 @@ function openEnhanceDialog() {
     </el-dialog>
     <SubjectPromptDialog ref="promptDialogRef" :subject="subject" @apply="applyPromptToDescription" />
     <PromptEnhanceDialog ref="enhanceDialogRef" :subject="subject" @apply="applyPromptToDescription" />
+    <PromptEnhanceDialog
+      ref="voiceEnhanceDlgRef"
+      :initial-description="subject.voicePrompt"
+      title="提示词增强 · 参考音频提示词"
+      @apply="applyVoicePrompt"
+    />
+    <SubjectPromptDialog
+      ref="voiceGenDlgRef"
+      title="生成提示词 · 参考音频"
+      category="音频设计"
+      description-label="参考音频提示词（可编辑；基于技能文档按此内容生成）"
+      description-placeholder="音色 / 语速 / 情绪基调描述"
+      @apply="applyVoicePrompt"
+    />
   </div>
 </template>
 
@@ -637,6 +702,18 @@ function openEnhanceDialog() {
   outline: none;
 }
 .mrd-subj-media { flex: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 30px; }
+
+.mrd-subj-tabs { position: relative; display: flex; flex: 1; }
+/* 参考音频双 Tab（样式对齐分镜参数首/尾帧 Tab） */
+.mrd-audio-transparent.mrd-audio-tabs { flex: 1; min-width: 0; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__nav-wrap::after) { background-color: transparent; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__item) { color: #6b7488; height: 26px; font-size: 11px; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__item.is-active) { color: #8f7ff0; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__active-bar) { background-color: #6c5ce7; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__header .el-tabs__item:nth-child(2)) { padding-right: 0; }
+.mrd-audio-btns { position: absolute; right: 0; top: 8px; z-index: 99; display: flex; justify-content: flex-end; gap: 6px; margin-bottom: 4px; }
+.mrd-audio-btns :deep(.el-button) { height: auto; font-size: 11px; }
 .mrd-subj-file { font-size: 12px; color: #a9b1c3; word-break: break-all; }
 .mrd-subj-thumb { position: relative; width: 120px; }
 .mrd-subj-thumb img, .mrd-subj-thumb video { width: 120px; height: 84px; object-fit: cover; border-radius: 6px; border: 1px solid #2a3042; display: block; cursor: pointer; }

@@ -1,7 +1,7 @@
 # MiniMaxRefDirector-ComfyUI
 
 
-**v4.0.1** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
+**v4.0.2** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
 
 ComfyUI 自定义节点包：在时间线上编排多段镜头，用 VLM 自动撰写分镜提示词，绑定参考图 / 参考视频 / 参考音频，逐段生成视频并跨段衔接（motion context），最终按顺序合并输出。
 
@@ -144,6 +144,13 @@ MiniMaxRefDirector-ComfyUI/
 ```
 
 ## 更新日志
+
+### v4.0.2
+
+- **主体卡「参考音频」Tab 化**：Subject 卡参考音频行改为双页签——「参考音频」（上传/播放/移除，行为不变）与「参考音频提示词」（编辑 `voicePrompt`，支持 `<@主体>` 引用高亮；新增「提示词增强」（PromptEnhanceDialog）与「生成提示词」（通用 SubjectPromptDialog，音频设计分类，初始描述优先已有提示词、回退主体描述）），样式对齐分镜参数首/尾帧 Tab。
+- **分镜参数首/尾帧图 Tab 化**：分镜参数中首帧图/尾帧图改为「图 / 提示词」双页签——提示词页签内编辑 `firstFramePrompt` / `lastFramePrompt`（支持 `<@主体>` 引用高亮），并提供「提示词增强」与「生成提示词」按钮（复用 PromptEnhanceDialog 与通用 SubjectPromptDialog，`open({ description })` 按次覆盖初始描述）。
+- **SubjectPromptDialog 通用化**：「生成提示词」弹窗支持外部传入标题 / 技能分类 / 字段文案 / 初始描述，`open({ description })` 按次覆盖；主体卡片旧用法（只传 subject）零改动兼容。
+- **网页会话代理会话管理**：`complete()` 新建会话的删除由后台异步线程改回**同步执行**（返回时 chat_id 存亡状态确定）；新增 `keep_session` 参数全链路透传（`webchat_cdp.complete` → `/spa/webchat/complete` → `llm.js` → `deepseekImport.js`）——导入流程的长上下文会话（故事正文、大纲、分镜设计、H3 批量转换）传 `keepSession: true` 跳过"用完即删"，由「清理会话/结束会话」按钮统一清理；一次性生成/翻译维持同步删除不变。
 
 ### v4.0.1
 

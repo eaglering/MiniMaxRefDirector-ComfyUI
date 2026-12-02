@@ -253,7 +253,19 @@ function upsertSubject(entry, type) {
   if (entry.description) target.description = String(entry.description);
   if (entry.retention) target.retention = String(entry.retention);
   if (entry.relationship) target.relationship = String(entry.relationship);
-  if (entry.audioRef) target.audioRef = String(entry.audioRef);
+  // audioRef 仅接受 Audio 主体名引用（运行时按名绑定音频文件进 audios）；
+  // 音色描述文本（character-design / audio-design 模板的演绎说明）归入新字段
+  // voicePrompt（参考音频提示词，进入提示词作音色说明，不绑定音频文件）。
+  if (entry.voicePrompt) {
+    target.voicePrompt = String(entry.voicePrompt);
+  } else if (entry.audioRef) {
+    const v = String(entry.audioRef).trim();
+    const isAudioName = list.some(
+      (s) => s.type === "Audio" && String(s.name || "").trim() === v
+    );
+    if (isAudioName) target.audioRef = v;
+    else if (!target.voicePrompt) target.voicePrompt = v;
+  }
   return true;
 }
 

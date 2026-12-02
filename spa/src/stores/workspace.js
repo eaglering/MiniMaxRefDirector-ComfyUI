@@ -272,7 +272,21 @@ export const useWorkspace = defineStore("workspace", () => {
     if (state.widgets) Object.assign(widgets, state.widgets);
     globalPrompt.value = state.global_prompt || "";
     if (state.subjects && Array.isArray(state.subjects.subjects)) {
-      subjects.subjects = state.subjects.subjects;
+      const subs = state.subjects.subjects;
+      // audioRef/voicePrompt 一次性迁移：audioRef 仅允许 Audio 主体名引用；
+      // 历史存档中同步写入的音色描述文本（非任何 Audio 主体名）迁入
+      // voicePrompt（参考音频提示词），并清空 audioRef
+      const audioNames = new Set(
+        subs.filter((s) => s.type === "Audio").map((s) => String(s.name || "").trim())
+      );
+      for (const s of subs) {
+        const ar = String(s.audioRef || "").trim();
+        if (ar && !audioNames.has(ar)) {
+          if (!String(s.voicePrompt || "").trim()) s.voicePrompt = s.audioRef;
+          s.audioRef = "";
+        }
+      }
+      subjects.subjects = subs;
     }
     if (state.llm) Object.assign(llm, state.llm);
     if (!llm.mode) llm.mode = "deepseek-proxy";
