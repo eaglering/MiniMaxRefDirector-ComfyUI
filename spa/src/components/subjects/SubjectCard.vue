@@ -25,7 +25,7 @@ const props = defineProps({
   // （分镜预览自定义主体场景；主体管理页保持可编辑，不传该 prop 即可）
   lockNoRelationship: { type: Boolean, default: false },
 });
-const emit = defineEmits(["change", "remove"]);
+const emit = defineEmits(["change", "remove", "child-removed"]);
 
 const uploading = ref(false);
 const uploadRef = ref(null); // el-upload 实例（失败项清除用）
@@ -232,10 +232,15 @@ function pickChild(type) {
 
 function removeChild(child) {
   if (child === audioRefSubject.value) stopRefAudio();
-  const idx = props.subjects.indexOf(child);
-  if (idx >= 0) props.subjects.splice(idx, 1);
-  if (props.subject.audioRef === child.name) props.subject.audioRef = "";
-  changed();
+  // Audio 子主体（参考音频）：无条件清 audioRef（不再要求同名，防改名/脏数据残留）
+  if (child.type === "Audio" && props.subject.type === "Subject") {
+    props.subject.audioRef = "";
+  }
+  // 删除交给父级落地（emit child-removed）：
+  // - 主体管理页：删全局子主体，并级联清理各分镜 override 副本；
+  // - 分镜预览弹窗：props.subjects 是合并临时数组，内部 splice 落不到真实
+  //   数据（旧实现删除参考音频失效的根因），由父级从 seg.subjectsOverride 移除
+  emit("child-removed", child);
 }
 
 // 点击子主体缩略图 → 在描述光标处插入 <@名>（childMentionInto 语义）

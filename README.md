@@ -115,6 +115,29 @@ DeepSeek / 豆包 / 千问代理模式通过 CDP 附加用户真实浏览器（`
 
 模板为纯文本，可在不改代码的前提下调整提示词策略（**输出语言跟随用户输入**、标点跟随输出语言等规则已内建）。
 
+## 主体绑定语义（前后端契约）
+
+主体引用的**权威实现**是后端 `lib/prompt.py` 的 `build_h3_subject_bindings()`（运行时生成
+`subject_definitions` / `retention_analysis` / `images` / `audios` / `videos`，亦由
+`POST /minimax_ref/api/h3/build_subject_bindings` 暴露给旧导演台）。SPA 分镜预览
+（`spa/src/components/storyboard/ShotPreview.vue`）用 JS 复刻同一语义以保持实时响应，
+**两侧必须一致**；修改任一侧的绑定规则时，务必按下表逐条核对另一侧。
+
+| # | 规则 | 权威实现（Python） | SPA 预览（JS） |
+| --- | --- | --- | --- |
+| 1 | 扫描字段仅限 H3 四字段（`summary` / `detailed_description` / `overall_soundscape` / `non_diegetic_music`），**不含段提示词原文**（运行时只解析 `prompt_json`） | `prompt.py` `build_h3_subject_bindings`（`_extract_h3_name_mentions` 调用处） | `mentionedNames` computed 的 `roots` |
+| 2 | 标签语义：`<@名字>` 为引用；`<#名字:对白>` 为对白（该主体即"说话者"） | `_H3_NAME_RE` / `_H3_DIALOGUE_RE` | `NAME_TAGS_RE` / `dialogueSpeakers` |
+| 3 | 递归展开：被引用主体 `description` 内的提及递归绑定（已见集合防自引用死循环） | `_extract_h3_subject_mentions` | `mentionedNames` 的递归处理 |
+| 4 | `additionSubject` 手动添加的主体追加绑定 | 对应循环 | `mentionedNames` 规则 3 |
+| 5 | **audioRef 仅对对白说话者绑定**：纯 `<@名字>` 引用（无对白）的主体不绑音频——`audios` 不会收录其参考音频 | `prompt.py` dialogues 循环内的音频绑定分支 | 参考音频卡仅对 `dialogueSpeakers` 名下的 Audio 子主体展示 |
+| 6 | audioRef 绑定前置条件：指向的 Audio 主体 `audioFile` 非空，否则记入 `unmatched_mentions` | `prompt.py` `if not audio_file` 分支 | 参考音频卡要求 `audioFile` 非空 |
+| 7 | **音频轨抑制（suppress_audio）**：音轨启用且本段帧范围内存在音频片段时，audioRef 不绑 `audios`（音频经 `master_audio` / `clip_audio` 直传），仅保留 mapping 供前端展示 | `prompt.py` `suppress_audio = len(seg_audio) > 0`；`lib/audio.py` `fill_audio_gaps`（范围内无真实音频段时返回 `[]`，静音填充段不算） | `segHasAudioTrack()`（音轨启用 + 本段 `startFrames`/`durationFrames` 与 `ws.timeline.audioSegments` 的 `start`/`length` 有重叠） |
+| 8 | 段级主体合并：全局 `subject_data` 为底，`seg.subjectsOverride` 副本按 `name` 替换、新主体追加 | `director.py` 段级 override 合并 | `mergeSegmentSubjects`（override 副本优先） |
+
+> 一致性快速验证方法：对同一段分镜，对比 SPA 分镜预览展示的引用卡集合与 `preview as text`
+> 节点输出的 `guide_data.timeline_data[i].subjects` / `audios`——两者应完全一致。
+> 段 1 有对白（`<#薇菈:...>`）→ `audios` 收录其参考音频；段 0/2/3 无对白 → `audios` 为空。
+
 ## API 配置
 
 进入 ComfyUI **Settings** → 打开「API Manager / API 配置」面板：

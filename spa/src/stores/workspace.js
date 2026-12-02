@@ -371,10 +371,33 @@ export const useWorkspace = defineStore("workspace", () => {
     await load();
   }
 
+  // 主体/子主体删除后的分镜联动清理：遍历各分镜 subjectsOverride——
+  // 1) 移除 uid 命中（被删主体本体）或 ownerUid 命中（其子主体）的副本；
+  // 2) 其余顶层副本的 audioRef 指向被删 Audio 子主体名 → 置空（否则运行时
+  //    按名查找失败进 unmatched）
+  function cleanupOverrideForRemoved(uids, audioNames = []) {
+    const uidSet = new Set(uids.filter(Boolean));
+    const nameSet = new Set(audioNames.filter(Boolean));
+    if (!uidSet.size && !nameSet.size) return;
+    for (const seg of timeline.segments) {
+      const ov = seg.subjectsOverride;
+      if (!Array.isArray(ov) || !ov.length) continue;
+      const next = ov.filter(
+        (o) => !uidSet.has(o.uid) && !(o.ownerUid && uidSet.has(o.ownerUid))
+      );
+      for (const o of next) {
+        if (nameSet.has(String(o.audioRef || "").trim())) o.audioRef = "";
+      }
+      if (next.length) seg.subjectsOverride = next;
+      else delete seg.subjectsOverride;
+    }
+  }
+
   return {
     nodeId, nodeTitle, loaded, loadError, saveStatus, lastSavedAt, updatedAt,
     timeline, widgets, globalPrompt, subjects, subjectNodeId, llm,
     skillDict, skillGroups, loadSkillDict, segmentSelections,
+    cleanupOverrideForRemoved,
     load, reload, markDirty, saveNow, buildState,
   };
 });
