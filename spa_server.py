@@ -11,6 +11,11 @@
 - GET  /spa/skill_enhance/content 单个增强技能 md 全文
 - GET  /spa/skill_enhance/sample  增强结果展示样本图片预览（受限端点）
 - POST /spa/prompt_enhance        提示词增强（md/context 注入 + script 链式后处理）
+- GET  /spa/market                技能市场清单（market.json + installed 状态 + 自定义条目）
+- POST /spa/market/install        技能包 zip 上传安装（解压 + seed.json 注入）
+- POST /spa/market/uninstall      卸载技能包（删目录 + seed.json 移除）
+- POST /spa/proxy/v1/chat/completions  OpenAI 兼容中间代理（四后端调度 + 多轮 + 传图）
+- GET  /spa/proxy/v1/models       代理伪模型列表
 - POST /spa/skill_notes   技能选择 → skill_notes 渲染（服务端与桥接共用）
 - GET  /spa/llm_files     models/llm 下 GGUF / mmproj 文件列表
 - GET  /spa/records       视频生成记录列表
@@ -40,6 +45,9 @@ from .lib import skill_notes
 from .lib import spa_store
 from .lib import skill_db
 from .lib import webchat_cdp
+from .lib import enhance_exec
+from .lib import skill_market  # 技能市场（market.json + zip 安装）
+from .lib import proxy_api     # OpenAI 兼容中间代理（/spa/proxy/v1/*）
 from .lib.llm import list_llm_gguf_files
 
 log = logging.getLogger(__name__)
@@ -375,61 +383,27 @@ async def spa_skill_doc_delete(request: web.Request) -> web.Response:
 # 技能由 seed.json 登记（id/name/description/tags/doc/script），文件式管理：
 # 增删技能改清单 + 放文件即可，无需重启。md 技能注入 system 指令；script 技能
 # 在 LLM 生成后按选择顺序链式执行 run(text, ctx) -> str（全部 vlm_mode 生效）。
+# 清单读取 / 路径校验 / 脚本执行实现已下沉 lib/enhance_exec.py（与技能市场
+# 安装、中间代理共用）。
 
-_SKILL_ENHANCES_DIR = os.path.join(_PROJECT_ROOT, "resources", "skill_enhances")
-_ENHANCE_DOC_MAX = 200_000          # md 全文上限（字符）
-_ENHANCE_SCRIPT_TIMEOUT = 30.0      # 单个脚本执行超时（秒）
+_SKILL_ENHANCES_DIR = enhance_exec.skill_enhances_dir()
+_ENHANCE_DOC_MAX = enhance_exec.ENHANCE_DOC_MAX
+_ENHANCE_SCRIPT_TIMEOUT = enhance_exec.ENHANCE_SCRIPT_TIMEOUT
 
 
 def _enhance_rel_path(rel: str) -> str | None:
     """校验 seed.json 里的相对路径（仅允许本目录内、非绝对、无 .. 穿越）。"""
-    rel = str(rel or "").strip().replace("\\", "/")
-    if not rel or os.path.isabs(rel) or ".." in rel.split("/"):
-        return None
-    full = os.path.join(_SKILL_ENHANCES_DIR, *rel.split("/"))
-    if not os.path.realpath(full).startswith(os.path.realpath(_SKILL_ENHANCES_DIR)):
-        return None
-    return full
+    return enhance_exec.enhance_rel_path(rel)
 
 
 def _skill_enhances_manifest() -> list[dict]:
     """读取 seed.json 技能清单（校验 doc/script 文件存在，路径穿越条目剔除）。"""
-    path = os.path.join(_SKILL_ENHANCES_DIR, "seed.json")
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except Exception:
-        log.warning("[SPA] skill_enhances seed.json 读取失败", exc_info=True)
-        return []
-    items = data if isinstance(data, list) else (data.get("skills") or [])
-    out: list[dict] = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        sid = str(it.get("id") or "").strip()
-        if not sid:
-            continue
-        doc_full = _enhance_rel_path(str(it.get("doc") or "")) if it.get("doc") else None
-        script_full = _enhance_rel_path(str(it.get("script") or "")) if it.get("script") else None
-        context_full = _enhance_rel_path(str(it.get("context_script") or "")) if it.get("context_script") else None
-        out.append({
-            "id": sid,
-            "name": str(it.get("name") or sid),
-            "description": str(it.get("description") or ""),
-            "tags": [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()],
-            "hasDoc": bool(doc_full) and os.path.isfile(doc_full),
-            "hasScript": bool(script_full) and os.path.isfile(script_full),
-            "hasContext": bool(context_full) and os.path.isfile(context_full),
-            "_doc": doc_full or "",      # 内部字段：doc 全路径（列表路由剥离）
-            "_script": script_full or "",  # 内部字段：script 全路径（列表路由剥离）
-            "_context": context_full or "",  # 内部字段：context_script 全路径（列表路由剥离）
-        })
-    return out
+    return enhance_exec.manifest()
 
 
 def _enhance_public(item: dict) -> dict:
     """剥掉内部路径字段后的技能条目（返回前端）。"""
-    return {k: v for k, v in item.items() if not k.startswith("_")}
+    return enhance_exec.public(item)
 
 
 @_routes.get(f"{API_PREFIX}/spa/skill_enhances")
@@ -503,78 +477,18 @@ async def spa_skill_enhance_sample(request: web.Request) -> web.StreamResponse:
         {"success": False, "error": f"样本不可用：{raw}"}, status=404)
 
 
-def _load_enhance_script_fn(full_path: str):
-    """importlib 加载脚本技能，返回 run(text, ctx) 函数（每次请求重新加载，支持热改）。"""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        f"mrd_skill_enhance_{abs(hash(full_path))}", full_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"脚本加载失败：{full_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    fn = getattr(mod, "run", None)
-    if not callable(fn):
-        raise ValueError("脚本缺少 run(text, ctx) 函数")
-    return fn
-
-
-def _enhance_checked_full(item: dict, key: str, label: str) -> str:
-    """取清单条目的内部全路径字段，并复核确实位于 skill_enhances 目录内。"""
-    full = str(item.get(key) or "")
-    if not full or not os.path.isfile(full) \
-            or not os.path.realpath(full).startswith(os.path.realpath(_SKILL_ENHANCES_DIR)):
-        raise RuntimeError(f"技能「{item['name']}」{label} 路径非法")
-    return full
-
-
 def _run_enhance_context(item: dict, description: str, ctx: dict) -> str:
     """执行技能的 context_script（build_context(description, ctx) -> str），超时/异常即抛错。
 
     检索型技能（如 fight-video-create-skill）在 LLM 调用前运行，返回值拼接进
     system 指令，让单轮增强也能使用需要预检索的技能资料。
     """
-    import concurrent.futures
-    import importlib.util
-
-    full = _enhance_checked_full(item, "_context", "context_script")
-    spec = importlib.util.spec_from_file_location(
-        f"mrd_skill_enhance_ctx_{abs(hash(full))}", full)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"context_script 加载失败：{full}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    fn = getattr(mod, "build_context", None)
-    if not callable(fn):
-        raise ValueError("context_script 缺少 build_context(description, ctx) 函数")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn, description, ctx)
-        try:
-            return str(future.result(timeout=_ENHANCE_SCRIPT_TIMEOUT * 2))
-        except concurrent.futures.TimeoutError as exc:
-            raise RuntimeError(
-                f"技能「{item['name']}」检索超时（>{_ENHANCE_SCRIPT_TIMEOUT * 2:.0f}s）") from exc
+    return enhance_exec.run_context(item, description, ctx)
 
 
 def _run_enhance_scripts(scripts: list[dict], text: str, ctx: dict) -> tuple[str, list[str]]:
     """按选择顺序链式执行脚本技能；单个超时/异常即中断并抛错（消息透传前端）。"""
-    import concurrent.futures
-
-    applied: list[str] = []
-    for item in scripts:
-        full = _enhance_checked_full(item, "_script", "script")
-        fn = _load_enhance_script_fn(full)
-        call_ctx = {**ctx, "skill_id": item["id"], "skill_name": item["name"]}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(fn, text, call_ctx)
-            try:
-                out = future.result(timeout=_ENHANCE_SCRIPT_TIMEOUT)
-            except concurrent.futures.TimeoutError as exc:
-                raise RuntimeError(
-                    f"脚本技能「{item['name']}」执行超时（>{_ENHANCE_SCRIPT_TIMEOUT:.0f}s）") from exc
-        text = str(out)
-        applied.append(item["id"])
-    return text, applied
+    return enhance_exec.run_scripts(scripts, text, ctx)
 
 
 @_routes.post(f"{API_PREFIX}/spa/prompt_enhance")
@@ -673,6 +587,78 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
             "success": True, "text": str(text or "").strip(), "applied_scripts": applied,
         })
     except RuntimeError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+# ---------------- 技能市场（market.json + zip 手动安装/卸载） ----------------
+# download 为网盘地址，用户自行下载 zip 后经 SPA 上传安装；实现见 lib/skill_market.py。
+
+
+@_routes.get(f"{API_PREFIX}/spa/market")
+async def spa_market(request: web.Request) -> web.Response:
+    """市场清单：market.json 条目（含 installed 状态）+ seed.json 自定义条目追加。"""
+    try:
+        return web.json_response({"success": True, **skill_market.read_market()})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/install")
+async def spa_market_install(request: web.Request) -> web.Response:
+    """安装技能包 zip（multipart 表单）。
+
+    字段：file = 用户从网盘下载的 zip；id = 技能 id；
+    自定义导入模式：custom=true + name（必填）+ description + tags（逗号分隔）。
+    """
+    try:
+        reader = await request.multipart()
+        if reader is None:
+            return web.json_response({"success": False, "error": "需要 multipart/form-data 表单"}, status=400)
+        file_bytes = b""
+        fields: dict[str, str] = {}
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                chunks = []
+                while True:
+                    chunk = await part.read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                file_bytes = b"".join(chunks)
+            else:
+                fields[part.name] = (await part.text()).strip()
+        entry = await asyncio.to_thread(
+            skill_market.install_zip,
+            file_bytes,
+            fields.get("id", ""),
+            custom=str(fields.get("custom") or "").lower() in ("1", "true", "yes"),
+            name=fields.get("name", ""),
+            description=fields.get("description", ""),
+            tags=fields.get("tags", ""),
+        )
+        return web.json_response({"success": True, "skill": entry})
+    except skill_market.MarketError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/uninstall")
+async def spa_market_uninstall(request: web.Request) -> web.Response:
+    """卸载技能包：删技能包目录 + seed.json 移除条目。body: {id}。"""
+    try:
+        data = await _read_json_body(request)
+        removed = await asyncio.to_thread(skill_market.uninstall, str(data.get("id") or ""))
+        return web.json_response({"success": True, "removed": removed})
+    except skill_market.MarketError as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         traceback.print_exc()

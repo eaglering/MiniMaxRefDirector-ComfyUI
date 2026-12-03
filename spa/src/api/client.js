@@ -155,6 +155,32 @@ export function deleteSkillDoc(id) {
   return postJSON("/spa/skill_docs/delete", { id });
 }
 
+// ===== 技能市场（market.json + zip 手动安装/卸载） =====
+export function fetchMarket() {
+  return getJSON("/spa/market");
+}
+// 安装技能包 zip（用户从网盘下载后上传）。payload: {file, id, custom?, name?, description?, tags?}
+export async function installMarketSkill({ file, id, custom = false, name = "", description = "", tags = "" }) {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("id", id || "");
+  if (custom) {
+    body.append("custom", "true");
+    body.append("name", name || "");
+    body.append("description", description || "");
+    body.append("tags", tags || "");
+  }
+  const resp = await fetch(url("/spa/market/install"), { method: "POST", body });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.success) {
+    throw new Error(data.error || `安装失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+export function uninstallMarketSkill(id) {
+  return postJSON("/spa/market/uninstall", { id });
+}
+
 // ===== LLM（复用现有端点，显式传 opts） =====
 export function generatePromptJson(payload) {
   return postJSON("/llm/generate_prompt_json", payload);

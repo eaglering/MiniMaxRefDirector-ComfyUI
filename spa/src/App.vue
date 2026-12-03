@@ -35,6 +35,7 @@ const menus = [
   { path: "/subjects", label: "主体管理", icon: "Avatar" },
   { path: "/storyboard", label: "分镜", icon: "Film" },
   { path: "/records", label: "生成记录", icon: "VideoCamera" },
+  { path: "/market", label: "技能市场", icon: "Goods" },
 ];
 
 const statusText = computed(() => {
