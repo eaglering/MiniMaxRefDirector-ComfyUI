@@ -496,11 +496,16 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
     """提示词增强（主体卡片「提示词增强」弹窗）。
 
     body: {description, skills: [id...], global_prompt?, subject_type?, subject_name?,
-           seed?, llm: {mode, provider?, api_key?, ollama_model?, ollama_base_url?,
-                         gguf_path?, mmproj_path?}}
+           seed?, chat_id?, llm: {mode, provider?, api_key?, ollama_model?,
+           ollama_base_url?, gguf_path?, mmproj_path?}}
     流程：所选 md 技能拼接 system 指令 → lib.prompt.generate_text（api / ollama /
     llama-server / deepseek / doubao / qianwen 网页桥接全模式）→ 所选 script 技能
-    按顺序链式执行 run(text, ctx)。返回 {success, text, applied_scripts}。
+    按顺序链式执行 run(text, ctx)。返回 {success, text, applied_scripts, chat_id}。
+
+    网页桥接模式会话复用：前端在弹窗存续期间多次执行生成时透传 chat_id
+    （session_mode=reuse，keep_session 保持会话），同一会话内连续追问；
+    首次执行（无 chat_id）自动新开会话并在返回中带出 chat_id。弹窗关闭时前端
+    调 /spa/prompt_enhance/close 结束（删除）该会话。
     """
     try:
         data = await request.json()
@@ -551,9 +556,11 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
             "mmproj_path": str(llm.get("mmproj_path") or ""),
         }
         seed = int(data.get("seed") or 42)
+        # 网页桥接会话复用：弹窗存续期间多次执行共用同一网页会话（见 docstring）
+        chat_id = str(data.get("chat_id") or "").strip()
 
-        def _work() -> tuple[str, list[str]]:
-            from .lib.prompt import generate_text
+        def _work() -> tuple[str, list[str], str]:
+            from .lib.prompt import _proxy_site, generate_text
 
             base_ctx = {
                 "description": description,
@@ -568,10 +575,31 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                 head = f"### 检索资料：{item['name']}\n{extra}"
                 system_full = f"{system_full}\n\n---\n\n{head}" if system_full else head
 
-            text = generate_text(
-                prompt=user_prompt, system=system_full, seed=seed,
-                vlm_mode=vlm_mode, options=options,
-            )
+            site = _proxy_site(vlm_mode)
+            if site:
+                # 网页桥接：不经过 generate_text（其每次都会新开会话），直接驱动
+                # webchat_cdp 保持会话：reuse 传 chat_id 追问；首次 new 开会话。
+                # keep_session=True 让会话在弹窗存续期间保留，供下一次执行追问；
+                # 关闭弹窗时由前端调 /spa/prompt_enhance/close 删除会话。
+                result = webchat_cdp.complete(
+                    system=system_full if not chat_id else "",
+                    prompt=user_prompt,
+                    expect_json=False,
+                    site=site,
+                    session_mode="reuse" if chat_id else "new",
+                    chat_id=chat_id,
+                    keep_session=True,
+                )
+                if not result.get("ok"):
+                    raise RuntimeError(str(result.get("error") or "网页会话生成失败"))
+                text = str(result.get("text") or "")
+                out_chat_id = str(result.get("chat_id") or "")
+            else:
+                text = generate_text(
+                    prompt=user_prompt, system=system_full, seed=seed,
+                    vlm_mode=vlm_mode, options=options,
+                )
+                out_chat_id = ""
             if scripts:
                 ctx = {
                     "description": description,
@@ -579,18 +607,57 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                     "subject_name": str(data.get("subject_name") or ""),
                     "mode": mode,
                 }
-                return _run_enhance_scripts(scripts, text, ctx)
-            return text, []
+                text, applied = _run_enhance_scripts(scripts, text, ctx)
+                return text, applied, out_chat_id
+            return text, [], out_chat_id
 
-        text, applied = await asyncio.to_thread(_work)
+        text, applied, out_chat_id = await asyncio.to_thread(_work)
         return web.json_response({
             "success": True, "text": str(text or "").strip(), "applied_scripts": applied,
+            "chat_id": out_chat_id,
         })
     except RuntimeError as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/prompt_enhance/close")
+async def spa_prompt_enhance_close(request: web.Request) -> web.Response:
+    """结束提示词增强弹窗的网页会话（前端在弹窗关闭时调用）。
+
+    body: {chat_id, mode}
+    网页桥接模式下删除该次增强用完的会话（与 complete(keep_session=False) 的
+    自动清理语义一致）；best-effort：浏览器未连接 / 会话已不存在时不视为错误。
+    本地模式（api / ollama / llama-server）无会话概念，直接成功返回。
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    chat_id = str(data.get("chat_id") or "").strip()
+    mode = str(data.get("mode") or "").strip()
+    if not chat_id:
+        return web.json_response({"success": True, "removed": False})
+    try:
+        from .lib.prompt import _proxy_site
+
+        site = _proxy_site(mode if mode.endswith("-proxy") else f"{mode}-proxy")
+        if not site:
+            return web.json_response({"success": True, "removed": False})
+        result = await asyncio.to_thread(webchat_cdp.delete_session, site, chat_id)
+        return web.json_response({
+            "success": bool(result.get("ok", True)),
+            "removed": bool(result.get("ok", True)),
+            "error": str(result.get("error") or ""),
+        })
+    except Exception as e:
+        # best-effort 清理：失败不阻塞前端关闭流程
+        log.warning("[SPA] 增强会话清理失败（chat_id=%s）：%s", chat_id, e)
+        return web.json_response({"success": True, "removed": False, "error": str(e)})
 
 
 # ---------------- 技能市场（market.json + zip 手动安装/卸载） ----------------

@@ -301,6 +301,7 @@ _PAGE_JS = r"""
       sendButtonFound: !!btn,
       sendButtonDisabled: sendBtnDisabled(btn),
       assistantBlocks: blocks.length,
+      uploadInputFound: !!(document.querySelector('input[type="file"][accept*="image"]') || document.querySelector('input[type="file"]')),
       chatId: currentChatId(),
     };
   }

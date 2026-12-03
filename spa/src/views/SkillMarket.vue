@@ -1,9 +1,10 @@
 <script setup>
-// 技能市场页：卡片块展示 resources/skill_enhances/market.json 清单
+// 技能市场页：块（卡片栅格）展示 resources/skill_enhances/market.json 清单
 // （id/名称/缩略图/描述/标签/网盘下载地址），支持检索 + 标签筛选。
 // 分发模式：download 为网盘地址 → 用户自行下载 zip → 安装对话框上传安装
 // （服务端解压到 skill_enhances/<id>/ 并注入 seed.json）。
 // 另支持「导入自定义技能」：表单填写 seed.json 所需信息 + 选择 zip 自动安装。
+// 布局与生成记录页（Records.vue）一致：高度铺满、工具栏无卡片背景、网格滚动。
 import { computed, onMounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { fetchMarket, installMarketSkill, uninstallMarketSkill } from "../api/client.js";
@@ -197,61 +198,65 @@ async function doUninstall(skill) {
 </script>
 
 <template>
-  <div class="market-page">
-    <!-- 顶部：搜索 + 标签筛选 + 导入 -->
-    <div class="market-toolbar mrd-card">
+  <div class="mrd-market">
+    <!-- 工具栏：标题居左（搜索/标签筛选），操作居右；无卡片背景，宽度 100% -->
+    <div class="mrd-market-toolbar">
+      <div class="mrd-market-title">
+        技能市场
+        <span class="mrd-market-count">{{ filteredSkills.length }} 个</span>
+      </div>
+      <div class="mrd-market-tags">
+        <button
+          v-for="t in allTags"
+          :key="t"
+          class="mrd-market-tag"
+          :class="{ active: state.activeTags.includes(t) }"
+          @click="toggleTag(t)"
+        >{{ t }}</button>
+      </div>
       <el-input
         v-model="state.keyword"
-        class="market-search"
+        class="mrd-market-search"
         placeholder="搜索技能名称 / 描述 / 标签"
         clearable
         :prefix-icon="'Search'"
       />
-      <div class="market-tags">
-        <button
-          v-for="t in allTags"
-          :key="t"
-          class="market-tag"
-          :class="{ active: state.activeTags.includes(t) }"
-          @click="toggleTag(t)"
-        >{{ t }}</button>
-        <span v-if="!allTags.length" class="market-tags-empty">暂无标签</span>
-      </div>
-      <div class="market-toolbar-right">
+      <div class="mrd-market-actions">
         <el-button size="small" type="primary" :icon="'Plus'" @click="openCustom">导入自定义技能</el-button>
-        <el-button size="small" text :icon="'Refresh'" @click="reload">刷新</el-button>
+        <el-button size="small" :icon="'Refresh'" :loading="state.loading" @click="reload">刷新</el-button>
       </div>
     </div>
 
-    <!-- 卡片栅格 -->
-    <div v-if="state.loading" class="market-loading" v-loading="true" element-loading-text="正在加载市场清单…" />
-    <div v-else-if="!filteredSkills.length" class="market-empty">
-      <el-icon :size="42"><Goods /></el-icon>
-      <p>没有匹配的技能</p>
+    <!-- 卡片网格（与生成记录页一致：flex 滚动 + 整页宽度） -->
+    <div v-if="state.loading" class="mrd-market-grid mrd-market-loading" v-loading="true" element-loading-text="正在加载市场清单…" />
+    <div v-else-if="!filteredSkills.length" class="mrd-market-grid">
+      <div class="mrd-market-empty">
+        没有匹配的技能：可在 market.json 中登记技能，或点击右上角「导入自定义技能」
+      </div>
     </div>
-    <div v-else class="market-grid">
-      <div v-for="s in filteredSkills" :key="`${s.source}-${s.id}`" class="market-card mrd-card">
-        <div class="market-thumb">
+    <div v-else class="mrd-market-grid">
+      <div v-for="s in filteredSkills" :key="`${s.source}-${s.id}`" class="mrd-market-card">
+        <div class="mrd-market-thumb">
           <img v-if="s.thumbnail" :src="s.thumbnail" alt="" loading="lazy" @error="e => e.target.style.display = 'none'" />
-          <div v-else class="market-thumb-fallback">
+          <div v-else class="mrd-market-thumb-fallback">
             <el-icon :size="34"><MagicStick /></el-icon>
           </div>
-          <el-tag v-if="s.source === 'custom'" class="market-source-tag" size="small" type="warning" effect="dark">自定义</el-tag>
+          <el-tag v-if="s.source === 'custom'" class="mrd-market-source-tag" size="small" type="warning" effect="dark">自定义</el-tag>
         </div>
-        <div class="market-body">
-          <div class="market-title-row">
-            <span class="market-name" :title="s.name">{{ s.name }}</span>
-            <el-tag v-if="s.installed" size="small" type="success" effect="dark" class="market-installed-tag">
+        <div class="mrd-market-body">
+          <div class="mrd-market-title-row">
+            <span class="mrd-market-name" :title="s.name">{{ s.name }}</span>
+            <el-tag v-if="s.installed" size="small" type="success" effect="dark" class="mrd-market-installed-tag">
               <el-icon :size="11" style="margin-right:3px"><Check /></el-icon>已安装
             </el-tag>
           </div>
-          <p class="market-desc" :title="s.description">{{ s.description || "（无描述）" }}</p>
-          <div class="market-chips">
-            <span v-for="t in s.tags" :key="t" class="market-chip">{{ t }}</span>
-            <span v-if="!(s.tags || []).length" class="market-chip market-chip--muted">无标签</span>
+          <p class="mrd-market-desc" :title="s.description">{{ s.description || "（无描述）" }}</p>
+          <div class="mrd-market-chips">
+            <span v-for="t in s.tags" :key="t" class="mrd-market-chip">{{ t }}</span>
+            <span v-if="!(s.tags || []).length" class="mrd-market-chip mrd-market-chip--muted">无标签</span>
           </div>
         </div>
-        <div class="market-footer">
+        <div class="mrd-market-footer">
           <template v-if="s.installed">
             <el-button size="small" type="danger" plain :icon="'Delete'" @click="doUninstall(s)">卸载</el-button>
           </template>
@@ -337,104 +342,101 @@ async function doUninstall(skill) {
 </template>
 
 <style scoped>
-.market-page { max-width: 1280px; margin: 0 auto; padding: 8px 6px 20px; }
+/* 布局与生成记录页（Records.vue）一致：高度铺满、整页宽度、无卡片工具栏 */
+.mrd-market { height: 100%; display: flex; flex-direction: column; gap: 12px; position: relative; width: 100%; }
 
-/* 工具栏 */
-.market-toolbar {
-  display: flex; align-items: center; gap: 14px;
-  padding: 10px 14px; margin-bottom: 14px; flex-wrap: wrap;
-}
-.market-search { width: 260px; }
-.market-tags { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 120px; }
-.market-tags-empty { font-size: 12px; color: var(--mrd-text-2); }
-.market-tag {
+/* 工具栏：无背景无卡片，标题居左，搜索/标签/操作靠右铺满 100% 宽 */
+.mrd-market-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex: none; flex-wrap: wrap; }
+.mrd-market-title { font-size: 14px; font-weight: 600; color: #edeff5; display: flex; align-items: center; gap: 8px; flex: none; }
+.mrd-market-count { font-size: 12px; font-weight: 400; color: #6b7488; }
+.mrd-market-tags { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 80px; justify-content: flex-end; }
+.mrd-market-tag {
   padding: 3px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
-  background: var(--mrd-bg-3); border: 1px solid var(--mrd-border-soft); color: var(--mrd-text-1);
+  background: transparent; border: 1px solid #262c3d; color: #a9b1c3;
   transition: all 0.16s ease;
 }
-.market-tag:hover { color: var(--mrd-primary-soft); border-color: var(--mrd-primary); }
-.market-tag.active {
+.mrd-market-tag:hover { color: #9db6ff; border-color: #3a456b; }
+.mrd-market-tag.active {
   color: #fff; border-color: transparent;
-  background: linear-gradient(135deg, var(--mrd-primary) 0%, var(--mrd-primary-2) 100%);
-  box-shadow: 0 0 8px rgba(108, 92, 231, 0.5);
+  background: #4f7cff;
+  box-shadow: 0 0 8px rgba(79, 124, 255, 0.45);
 }
-.market-toolbar-right { display: flex; gap: 8px; margin-left: auto; }
+.mrd-market-search { width: 260px; flex: none; }
+.mrd-market-actions { display: flex; gap: 8px; flex: none; }
 
-/* 加载/空态 */
-.market-loading { height: 320px; border-radius: var(--mrd-radius); }
-.market-empty {
-  height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 12px; color: var(--mrd-text-2); border: 1px dashed var(--mrd-border);
-  border-radius: var(--mrd-radius);
+/* 卡片网格：flex 滚动 + 整页宽度（对齐生成记录网格） */
+.mrd-market-grid {
+  flex: 1; min-height: 0; overflow-y: auto;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px;
+  align-content: start; padding: 4px 4px 20px;
+}
+.mrd-market-loading { min-height: 320px; }
+.mrd-market-empty {
+  grid-column: 1 / -1; padding: 48px 0; text-align: center;
+  color: #6b7488; font-size: 13px;
 }
 
-/* 卡片栅格 */
-.market-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px;
+/* 卡片（对齐生成记录卡片配色） */
+.mrd-market-card {
+  position: relative;
+  background: #141824; border: 1px solid #262c3d; border-radius: 10px;
+  overflow: hidden; display: flex; flex-direction: column;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
-.market-card {
-  display: flex; flex-direction: column; overflow: hidden;
-}
-.market-card:hover {
-  transform: translateY(-3px);
-  border-color: var(--mrd-primary);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 8px 24px rgba(0, 0, 0, 0.4),
-    0 0 14px rgba(108, 92, 231, 0.25);
-}
-.market-thumb {
+.mrd-market-card:hover { border-color: #3a456b; transform: translateY(-1px); box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35); }
+.mrd-market-thumb {
   position: relative; aspect-ratio: 16 / 10; flex: none;
-  background: linear-gradient(135deg, #1a1f2e 0%, #232837 100%);
-  border-bottom: 1px solid var(--mrd-border-soft);
+  background: #10131b; border-bottom: 1px solid #262c3d;
 }
-.market-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.market-thumb-fallback {
+.mrd-market-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mrd-market-thumb-fallback {
   width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
-  color: var(--mrd-primary-soft); opacity: 0.5;
+  color: #3d4459;
 }
-.market-source-tag { position: absolute; top: 8px; right: 8px; }
+.mrd-market-source-tag { position: absolute; top: 8px; right: 8px; }
 
-.market-body { padding: 12px 14px 6px; flex: 1; min-height: 0; }
-.market-title-row { display: flex; align-items: center; gap: 8px; }
-.market-name {
-  font-size: 15px; font-weight: 600; color: var(--mrd-text-0); flex: 1; min-width: 0;
+.mrd-market-body { padding: 10px 12px 6px; flex: 1; min-height: 0; }
+.mrd-market-title-row { display: flex; align-items: center; gap: 8px; }
+.mrd-market-name {
+  font-size: 14px; font-weight: 600; color: #edeff5; flex: 1; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.market-installed-tag { flex: none; }
-.market-desc {
-  margin: 8px 0 10px; font-size: 12.5px; line-height: 1.55; color: var(--mrd-text-1);
+.mrd-market-installed-tag { flex: none; }
+.mrd-market-desc {
+  margin: 8px 0 10px; font-size: 12px; line-height: 1.55; color: #a9b1c3;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-  overflow: hidden; min-height: 38px;
+  overflow: hidden; min-height: 37px;
 }
-.market-chips { display: flex; gap: 6px; flex-wrap: wrap; }
-.market-chip {
+.mrd-market-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.mrd-market-chip {
   font-size: 11px; padding: 1px 8px; border-radius: 999px;
-  background: rgba(108, 92, 231, 0.14); color: #cfc7ff; border: 1px solid rgba(108, 92, 231, 0.3);
+  background: rgba(79, 124, 255, 0.12); color: #9db6ff; border: 1px solid rgba(79, 124, 255, 0.28);
 }
-.market-chip--muted { background: var(--mrd-bg-3); color: var(--mrd-text-2); border-color: var(--mrd-border-soft); }
+.mrd-market-chip--muted { background: transparent; color: #6b7488; border-color: #262c3d; }
 
-.market-footer { padding: 10px 14px 12px; display: flex; justify-content: flex-end; gap: 8px; }
+.mrd-market-footer { padding: 8px 12px 10px; display: flex; justify-content: flex-end; gap: 8px; }
 
 /* 安装对话框 */
 .install-step { margin-bottom: 16px; }
-.install-step-label { font-size: 13px; color: var(--mrd-text-0); font-weight: 500; margin-bottom: 8px; }
+.install-step-label { font-size: 13px; color: #edeff5; font-weight: 500; margin-bottom: 8px; }
 .install-url-row { margin-bottom: 8px; }
 .install-url {
   display: block; padding: 8px 10px; border-radius: 8px; font-size: 12px;
-  background: var(--mrd-bg-3); border: 1px solid var(--mrd-border-soft);
-  color: var(--mrd-primary-soft); word-break: break-all; font-family: Consolas, Menlo, monospace;
+  background: #10131b; border: 1px solid #262c3d;
+  color: #9db6ff; word-break: break-all; font-family: Consolas, Menlo, monospace;
 }
 .install-url-actions { display: flex; gap: 8px; }
 .install-pick {
   width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
   padding: 14px 10px; border-radius: 8px; cursor: pointer;
-  background: var(--mrd-bg-3); border: 1px dashed var(--mrd-border);
-  color: var(--mrd-text-1); font-size: 13px;
+  background: #10131b; border: 1px dashed #262c3d;
+  color: #a9b1c3; font-size: 13px;
   transition: all 0.16s ease;
 }
-.install-pick:hover { border-color: var(--mrd-primary); color: var(--mrd-primary-soft); }
+.install-pick:hover { border-color: #4f7cff; color: #9db6ff; }
 .install-pick.picked {
-  border-style: solid; border-color: var(--mrd-green); color: var(--mrd-green);
-  background: rgba(34, 197, 94, 0.08);
+  border-style: solid; border-color: #7ee2a8; color: #7ee2a8;
+  background: rgba(126, 226, 168, 0.08);
 }
 .install-warn { margin-top: 4px; }
 .custom-form :deep(.el-form-item) { margin-bottom: 12px; }

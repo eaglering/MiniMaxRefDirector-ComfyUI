@@ -48,10 +48,23 @@ import uuid
 
 from aiohttp import web
 
-from ..server import API_PREFIX, _routes
 from . import enhance_exec
 
+try:
+    from ..server import API_PREFIX, _routes
+except ImportError:
+    # 独立导入（测试脚本 / 工具）时无法到达父包：跳过路由注册，仅暴露实现函数
+    API_PREFIX = "/minimax_ref/api"
+    _routes = None
+
 log = logging.getLogger(__name__)
+
+
+def _route(method: str, path: str):
+    """路由装饰器：_routes 不可用时退化为透传（不注册）。"""
+    if _routes is None:
+        return lambda fn: fn
+    return getattr(_routes, method)(path)
 
 _LOCAL_BACKENDS = {
     "api": "api",
@@ -340,7 +353,7 @@ def chat_completions_impl(data: dict) -> dict:
 # 路由
 # ---------------------------------------------------------------------------
 
-@_routes.post(f"{API_PREFIX}/spa/proxy/v1/chat/completions")
+@_route("post", f"{API_PREFIX}/spa/proxy/v1/chat/completions")
 async def spa_proxy_chat_completions(request: web.Request) -> web.Response:
     """OpenAI 兼容 chat/completions 端点（见模块 docstring 请求契约）。"""
     try:
@@ -371,7 +384,7 @@ async def spa_proxy_chat_completions(request: web.Request) -> web.Response:
         }, status=500)
 
 
-@_routes.get(f"{API_PREFIX}/spa/proxy/v1/models")
+@_route("get", f"{API_PREFIX}/spa/proxy/v1/models")
 async def spa_proxy_models(request: web.Request) -> web.Response:
     """模型列表（OpenAI 兼容）：一个伪模型对应一种后端，便于客户端下拉选择。"""
     now = int(time.time())

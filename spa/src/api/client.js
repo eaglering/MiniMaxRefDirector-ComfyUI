@@ -148,6 +148,10 @@ export function enhanceSampleUrl(path) {
 export function enhancePrompt(payload) {
   return postJSON("/spa/prompt_enhance", payload);
 }
+// 结束提示词增强弹窗的网页会话（弹窗关闭时调用；best-effort 删除网页会话）
+export function closeEnhanceSession(payload) {
+  return postJSON("/spa/prompt_enhance/close", payload);
+}
 export function updateSkillDoc(payload) {
   return postJSON("/spa/skill_docs/update", payload);
 }

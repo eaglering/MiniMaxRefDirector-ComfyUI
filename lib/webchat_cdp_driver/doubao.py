@@ -222,6 +222,7 @@ _PAGE_JS = r"""
       sendButtonFound: !!btn,
       sendButtonLabel: btn ? (btn.getAttribute("aria-label") || btn.getAttribute("title") || "").slice(0, 40) : "",
       assistantBlocks: blocks.length,
+      uploadInputFound: !!(document.querySelector('input[type="file"][accept*="image"]') || document.querySelector('input[type="file"]')),
       chatId: currentChatId(),
     };
   }

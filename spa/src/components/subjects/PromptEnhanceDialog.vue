@@ -4,10 +4,10 @@
 // 支持按名称/描述/标签检索 + 标签 chips 筛选 + 多选（保持点击顺序）；
 // 执行生成走服务端 /spa/prompt_enhance（md 注入 system → generate_text 全模式 →
 // script 技能按顺序链式后处理 run(text, ctx)），结果支持复制 / 填入描述。
-import { computed, onUnmounted, reactive, ref } from "vue";
+import { computed, onUnmounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
-import { fetchSkillEnhances, enhancePrompt, enhanceSampleUrl } from "../../api/client.js";
+import { fetchSkillEnhances, enhancePrompt, closeEnhanceSession, enhanceSampleUrl } from "../../api/client.js";
 import { SUBJECT_TYPE_LABELS } from "../../constants/subject.js";
 
 const props = defineProps({
@@ -40,6 +40,7 @@ const state = reactive({
   running: false,
   elapsed: "",
   timer: null,
+  chatId: "", // 网页桥接会话 id（弹窗存续期间多次执行共用同一会话；关闭时结束）
 });
 let lastUseGlobal = false; // checkbox 状态跨打开记忆（会话内）
 
@@ -76,6 +77,7 @@ async function open() {
   state.activeTags = [];
   state.selectedIds = [];
   state.elapsed = "";
+  state.chatId = ""; // 每次打开弹窗新开网页会话；弹窗存续期间多次执行共用
   state.useGlobal = lastUseGlobal;
   await loadSkills();
 }
@@ -127,6 +129,7 @@ async function run() {
       global_prompt: state.useGlobal ? (ws.globalPrompt || "") : "",
       subject_type: props.subject?.type || "",
       subject_name: props.subject?.name || "",
+      chat_id: state.chatId, // 网页桥接：弹窗存续期间多次执行在同一会话内追问
       llm: {
         mode: llm.mode || "llama-server",
         provider: llm.provider || "",
@@ -139,6 +142,7 @@ async function run() {
     });
     if (!res.success) throw new Error(res.error || "增强失败");
     state.result = String(res.text || "").trim() || "（模型返回为空）";
+    if (res.chat_id) state.chatId = String(res.chat_id);
     if (selectedScripts.value.length) {
       ElMessage.success(`增强完成（已执行 ${res.applied_scripts?.length || 0} 个脚本技能）`);
     }
@@ -147,6 +151,12 @@ async function run() {
   } finally {
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
     state.running = false;
+    // 弹窗在生成期间被关闭：返回的会话已无人使用，补一次 best-effort 清理
+    if (!visible.value && state.chatId) {
+      const llm = ws.llm || {};
+      closeEnhanceSession({ chat_id: state.chatId, mode: llm.mode || "llama-server" }).catch(() => {});
+      state.chatId = "";
+    }
   }
 }
 
@@ -174,6 +184,21 @@ const resultSamples = computed(() => {
     if (!seen.has(k)) { seen.add(k); out.push(p); }
   }
   return out;
+});
+
+// 弹窗关闭（右上角 X / 填入描述后自动关闭）→ 结束网页会话（删除该次增强用的会话）。
+// best-effort：本地模式（api / ollama / llama-server）无会话概念，后端直接成功返回；
+// 生成仍在进行时删除会因网页任务占用而失败，由后端 best-effort 吞掉，不影响关闭。
+watch(visible, (val) => {
+  if (val) return;
+  if (state.chatId) {
+    const llm = ws.llm || {};
+    closeEnhanceSession({
+      chat_id: state.chatId,
+      mode: llm.mode || "llama-server",
+    }).catch(() => {});
+    state.chatId = "";
+  }
 });
 
 onUnmounted(() => {

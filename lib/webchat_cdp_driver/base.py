@@ -38,6 +38,13 @@ class BaseSiteDriver:
     session_source: str = "sidebar"
     # 是否支持自动化删除会话
     supports_delete: bool = False
+    # 图片上传候选选择器（composer 内 input[type=file]；空 = 不支持上传）
+    # 默认通用候选：优先 accept 含 image 的输入框，回落任意 file input。
+    # 站点驱动可按自身 DOM 覆写为更精确的 composer 作用域选择器。
+    file_input_selectors: tuple[str, ...] = (
+        'input[type="file"][accept*="image"]',
+        'input[type="file"]',
+    )
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
@@ -95,3 +102,31 @@ class BaseSiteDriver:
         拉到的可能是上一条提问的旧回复，由调用方做串轮判定。
         """
         raise NotImplementedError
+
+    # ---- 图片上传（默认通用实现；站点驱动可覆写） ----
+
+    async def upload_images(self, mgr: Any, page: Any, image_paths: list) -> dict:
+        """向聊天输入框上传图片（CDP set_input_files，不模拟点击上传按钮）。
+
+        → {ok, uploaded, selector?, error?, unsupported?}。
+        unsupported=True 表示页面无可用 file input（站点不支持），由外壳降级转述。
+        """
+        paths = [str(p) for p in (image_paths or []) if str(p).strip()]
+        if not paths:
+            return {"ok": False, "unsupported": True, "error": "没有可上传的图片"}
+        last_err = ""
+        for sel in self.file_input_selectors:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() == 0:
+                    continue
+                # set_input_files 走 CDP DOM.setFileInputFiles，无需合成点击事件
+                await loc.set_input_files(paths, timeout=10_000)
+                return {"ok": True, "uploaded": len(paths), "selector": sel}
+            except Exception as e:
+                last_err = f"{sel}: {e}"
+                continue
+        return {
+            "ok": False, "unsupported": True,
+            "error": last_err or "页面未找到图片上传控件（input[type=file]）",
+        }

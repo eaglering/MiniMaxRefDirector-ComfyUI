@@ -34,6 +34,7 @@ Playwright 为可选依赖：未安装时返回带 ``pip install playwright`` �
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import random
@@ -41,6 +42,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -396,6 +398,64 @@ _RISK_ERROR_WORDS = ("发送未生效", "未检测到")
 _RISK_COOLDOWN_S = (45.0, 75.0)
 
 
+# ---------------- 图片输入（CDP 上传 + 本地 VLM 降级转述） ----------------
+
+def _images_to_files(images: list) -> list[str]:
+    """图片入参归一化为本地临时文件路径列表。
+
+    接受：本地路径（原样使用）；base64 data URL（解码落临时文件）。
+    """
+    out: list[str] = []
+    for img in (images or []):
+        s = str(img or "").strip()
+        if not s:
+            continue
+        m = re.match(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", s, re.S)
+        if m:
+            ext = m.group(1).lower().replace("jpeg", "jpg")
+            fd, path = tempfile.mkstemp(prefix="mrd_webchat_", suffix=f".{ext}")
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(m.group(2)))
+            out.append(path)
+        elif os.path.isfile(s):
+            out.append(s)
+        else:
+            log.warning("[WebChatCDP] 忽略不可用的图片入参：%s", s[:120])
+    return out
+
+
+def _cleanup_files(paths: list) -> None:
+    for p in paths or []:
+        try:
+            if p and os.path.isfile(p) and tempfile.gettempdir() in os.path.abspath(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _caption_images(image_paths: list) -> str:
+    """本地 VLM 转述图片（降级路径）：llama-server（mmproj 视觉）逐张生成描述。
+
+    失败抛 RuntimeError（消息提示改用 API / ollama / llama-server 模式）。
+    """
+    from .llm import generate_prompt_with_llama
+    from .image import load_image_tensor
+
+    captions: list[str] = []
+    for path in image_paths or []:
+        tensor = load_image_tensor(path)
+        if tensor is None:
+            continue
+        desc = generate_prompt_with_llama(
+            image=tensor,
+            prompt="请用中文简洁客观地描述这张图片的内容（主体、动作、构图、光线，200 字以内），"
+                   "供文字模型参考。只输出描述本身。",
+        )
+        if str(desc).strip():
+            captions.append(str(desc).strip())
+    return "\n".join(f"- {c}" for c in captions)
+
+
 async def _complete(
     system: str,
     prompt: str,
@@ -405,6 +465,7 @@ async def _complete(
     session_mode: str,
     chat_id: str,
     cdp_endpoint: str,
+    image_paths: list | None = None,
 ) -> dict:
     """完整生成流程：驱动编排（打开会话 → 发送提示词 → 获取提示词返回）。
 
@@ -453,7 +514,22 @@ async def _complete(
                 # done=True/text 残留会让下一轮 get_reply 在新回复开始前直接把
                 # 上一轮正文当作本轮回复返回（批量 H3 后段"串轮"的根因之一）
                 mgr.reset_sse(page)
-                baseline = await driver.send_prompt(mgr, page, text, _cancelled)
+                send_text = text
+                if image_paths:
+                    # 图片先入输入框（set_input_files），文字消息随后一起发送。
+                    # 站点不支持上传（无 file input / 上传失败）时降级为本地 VLM
+                    # 转述，把图片描述并入文字消息，保证生成不中断。
+                    up = await driver.upload_images(mgr, page, image_paths)
+                    if up.get("ok"):
+                        log.info("[WebChatCDP] 图片已上传（%d 张，selector=%s）",
+                                 up.get("uploaded", 0), up.get("selector", ""))
+                    else:
+                        log.warning("[WebChatCDP] 图片上传不可用，降级本地转述：%s",
+                                    up.get("error") or "")
+                        caption = _caption_images(image_paths)
+                        if caption:
+                            send_text = f"{text}\n\n【参考图片说明（原图无法经网页上传，已转述）】\n{caption}"
+                baseline = await driver.send_prompt(mgr, page, send_text, _cancelled)
                 reply = await driver.get_reply(
                     mgr, page, baseline, expect_json, min(REPLY_TIMEOUT_S, budget), _cancelled
                 )
@@ -554,25 +630,32 @@ def complete(
     chat_id: str = "",
     cdp_endpoint: str = "",
     keep_session: bool = False,
+    images: list | None = None,
 ) -> dict:
     """在指定站点网页会话内完成一次生成（同步阻塞，节点线程可调）。
 
     session_mode："new" 回站点首页新开会话（返回新会话 chat_id）；
     "reuse" 导航到 chat_id 会话内追问。
+    images：图片入参列表（本地路径或 base64 data URL）。优先 CDP 上传到聊天框
+    与文字一起发送；站点不支持时降级为本地 VLM 转述并入文字消息。
     """
     site_id = normalize_site(site)
+    image_paths = _images_to_files(images)
     mgr = _manager()
     if not mgr.op_lock.acquire(timeout=2.0):
+        _cleanup_files(image_paths)
         return {"ok": False, "text": "", "error": "已有网页会话任务进行中，请稍后再试"}
     try:
         result = mgr.submit(
-            _complete(system, prompt, expect_json, timeout_s, site_id, session_mode, chat_id, cdp_endpoint),
+            _complete(system, prompt, expect_json, timeout_s, site_id, session_mode,
+                      chat_id, cdp_endpoint, image_paths=image_paths),
             timeout=timeout_s + 180.0,  # 余量：疑似风控时的 45-75s 冷却重试
         )
     except Exception as e:
-        return {"ok": False, "text": "", "error": f"网页会话调用异常：{e}"}
+        result = {"ok": False, "text": "", "error": f"网页会话调用异常：{e}"}
     finally:
         mgr.op_lock.release()
+        _cleanup_files(image_paths)
     # 新建会话的删除改回**同步执行**：此前为省几秒改成后台线程异步删除，
     # 但删除完成时机对调用方不可见——导入流程拿到 chat_id 后几秒内会话就被
     # 删掉，下一次 reuse 调用打在已删除的会话上（"收到回复后会被话被关闭"）。
