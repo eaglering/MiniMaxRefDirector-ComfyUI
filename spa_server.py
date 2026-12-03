@@ -527,6 +527,8 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
             if item["hasDoc"]:
                 with open(item["_doc"], encoding="utf-8-sig") as f:
                     content = f.read(_ENHANCE_DOC_MAX)
+                # 桥接技能（Agent 形态指令式 doc）注入前转写：剥离命令代码块并附环境说明
+                content = enhance_exec.doc_for_llm(item, content)
                 doc_parts.append(f"### 技能：{item['name']}\n{content}")
             if item["hasScript"]:
                 scripts.append(item)

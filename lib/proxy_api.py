@@ -212,7 +212,8 @@ def build_system(system_texts: list[str], docs: list[dict],
     parts = [t for t in system_texts if t.strip()]
     for item in docs:
         try:
-            content = enhance_exec.doc_content(item["_doc"])
+            # 桥接技能（Agent 形态指令式 doc）注入前转写：剥离命令代码块并附环境说明
+            content = enhance_exec.doc_for_llm(item, enhance_exec.doc_content(item["_doc"]))
         except Exception:
             log.warning("[proxy] 技能文档读取失败：%s", item["_doc"], exc_info=True)
             continue

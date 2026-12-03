@@ -799,6 +799,11 @@ def encode_video_frames(frames, fps: float, filename_prefix: str, format: str = 
 
 
 def _load_wav_audio(path: str) -> dict:
+    # ComfyUI 组合框给的是相对 input 目录的路径（如 "subdir/xxx.flac"），
+    # 与图片一致先解析为绝对路径，否则 sf/torchaudio/av 都按相对进程 cwd 打开报错。
+    resolved = resolve_input_path(path)
+    if resolved:
+        path = resolved
     try:
         import soundfile as sf  # type: ignore[import]
 
