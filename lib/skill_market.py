@@ -37,6 +37,14 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ZIP_MAX_BYTES = 512 * 1024 * 1024   # zip 上限 512MB
 _ZIP_MAX_ENTRIES = 20_000
 
+# 官方市场清单远端地址（SPA「更新插件」按钮的数据源）
+_MARKET_REMOTE_URL = (
+    "https://raw.githubusercontent.com/eaglering/MiniMaxRefDirector-ComfyUI/"
+    "refs/heads/main/resources/skill_enhances/market.json"
+)
+_MARKET_DOWNLOAD_MAX = 5 * 1024 * 1024  # 远端 market.json 上限 5MB
+_MARKET_TIMEOUT = 30.0
+
 
 class MarketError(ValueError):
     """安装/卸载失败（消息直接透传前端）。"""
@@ -360,3 +368,79 @@ def uninstall(sid: str) -> str:
     _write_seed(top, skills)
     log.info("[SPA] 技能市场卸载完成：%s（%s/）", sid, pkg_dir)
     return f"{pkg_dir}/"
+
+
+# ---------------------------------------------------------------------------
+# 市场清单更新（远端 market.json 覆盖本地）
+# ---------------------------------------------------------------------------
+
+def update_market() -> dict:
+    """从官方仓库下载最新 market.json 覆盖本地文件。
+
+    - 下载前校验：内容必须为合法 JSON，且为顶层 dict（含 skills 列表）或列表；
+    - 覆盖前旧文件备份为 market.json.bak；写入用临时文件 + os.replace 原子替换；
+    - 返回 {note, count, added, removed}：added/removed 为与本地清单的 id 差集。
+    """
+    import urllib.request
+
+    last_err: Exception | None = None
+    raw = b""
+    for attempt in (1, 2):  # GitHub raw 直连易被重置：失败重试一次
+        req = urllib.request.Request(
+            _MARKET_REMOTE_URL,
+            headers={"User-Agent": "MiniMaxRefDirector-ComfyUI"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_MARKET_TIMEOUT) as resp:
+                raw = resp.read(_MARKET_DOWNLOAD_MAX + 1)
+            break
+        except Exception as e:
+            last_err = e
+    if not raw:
+        raise MarketError(
+            "下载远端 market.json 失败（已重试）："
+            f"{last_err}。GitHub raw 直连常被网络重置，"
+            "可设置环境变量 HTTPS_PROXY 后重启 ComfyUI 再试。"
+        ) from last_err
+    if len(raw) > _MARKET_DOWNLOAD_MAX:
+        raise MarketError("远端 market.json 超出大小上限（5MB）")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise MarketError(f"远端 market.json 不是合法 JSON：{e}") from e
+    if isinstance(data, dict):
+        items = data.get("skills") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = None
+    if not isinstance(items, list):
+        raise MarketError("远端 market.json 结构非法：缺少 skills 列表")
+    clean = [it for it in items if isinstance(it, dict) and str(it.get("id") or "").strip()]
+    if not clean:
+        raise MarketError("远端 market.json 中没有任何有效技能条目")
+
+    # 与本地清单的差集（供前端展示更新摘要）
+    _, old_skills = _read_seed()
+    old_ids = {str(s.get("id") or "").strip() for s in old_skills}
+    new_ids = {str(s.get("id") or "").strip() for s in clean}
+
+    # 备份旧文件 + 原子替换
+    if os.path.isfile(_MARKET_PATH):
+        shutil.copy2(_MARKET_PATH, _MARKET_PATH + ".bak")
+    tmp = _MARKET_PATH + ".tmp"
+    out = data if isinstance(data, dict) else clean
+    if isinstance(out, dict):
+        out = {**out, "skills": clean}
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, _MARKET_PATH)
+    log.info("[SPA] 市场清单已从远端更新：%d 条（新增 %s / 移除 %s）",
+             len(clean), sorted(new_ids - old_ids), sorted(old_ids - new_ids))
+    return {
+        "note": str(data.get("note") or "") if isinstance(data, dict) else "",
+        "count": len(clean),
+        "added": sorted(new_ids - old_ids),
+        "removed": sorted(old_ids - new_ids),
+    }

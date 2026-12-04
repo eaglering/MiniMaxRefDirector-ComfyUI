@@ -7,7 +7,7 @@
 // 布局与生成记录页（Records.vue）一致：高度铺满、工具栏无卡片背景、网格滚动。
 import { computed, onMounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { fetchMarket, installMarketSkill, uninstallMarketSkill } from "../api/client.js";
+import { fetchMarket, installMarketSkill, uninstallMarketSkill, updateMarket } from "../api/client.js";
 
 const state = reactive({
   skills: [],
@@ -195,6 +195,41 @@ async function doUninstall(skill) {
     ElMessage.error(`卸载失败：${e.message || e}`);
   }
 }
+
+// ---- 更新插件：下载远端最新 market.json 覆盖本地 ----
+const updating = ref(false);
+
+async function doUpdate() {
+  if (updating.value) return;
+  try {
+    await ElMessageBox.confirm(
+      "将从官方仓库下载最新市场清单（market.json）并覆盖本地文件，本地对市场清单的修改将丢失（旧文件自动备份为 market.json.bak）。确定更新？",
+      "更新插件",
+      { confirmButtonText: "下载并覆盖", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  updating.value = true;
+  try {
+    const res = await updateMarket();
+    const added = res.added || [];
+    const removed = res.removed || [];
+    const diff = [
+      added.length ? `新增 ${added.length} 个：${added.join("、")}` : "",
+      removed.length ? `移除 ${removed.length} 个：${removed.join("、")}` : "",
+    ].filter(Boolean).join("；");
+    ElMessage.success(
+      `市场清单已更新（共 ${res.count || 0} 个技能）${diff ? "：" + diff : ""}`,
+      { duration: diff ? 6000 : 3000 },
+    );
+    await reload();
+  } catch (e) {
+    ElMessage.error(`更新失败：${e.message || e}`);
+  } finally {
+    updating.value = false;
+  }
+}
 </script>
 
 <template>
@@ -223,7 +258,7 @@ async function doUninstall(skill) {
       />
       <div class="mrd-market-actions">
         <el-button size="small" type="primary" :icon="'Plus'" @click="openCustom">导入自定义技能</el-button>
-        <el-button size="small" :icon="'Refresh'" :loading="state.loading" @click="reload">刷新</el-button>
+        <el-button size="small" :icon="'Refresh'" :loading="updating" @click="doUpdate">更新插件</el-button>
       </div>
     </div>
 

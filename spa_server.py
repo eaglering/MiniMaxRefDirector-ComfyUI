@@ -14,6 +14,7 @@
 - GET  /spa/market                技能市场清单（market.json + installed 状态 + 自定义条目）
 - POST /spa/market/install        技能包 zip 上传安装（解压 + seed.json 注入）
 - POST /spa/market/uninstall      卸载技能包（删目录 + seed.json 移除）
+- POST /spa/market/update         更新插件：下载远端最新 market.json 覆盖本地（前端先确认）
 - POST /spa/proxy/v1/chat/completions  OpenAI 兼容中间代理（四后端调度 + 多轮 + 传图）
 - GET  /spa/proxy/v1/models       代理伪模型列表
 - POST /spa/skill_notes   技能选择 → skill_notes 渲染（服务端与桥接共用）
@@ -727,6 +728,22 @@ async def spa_market_uninstall(request: web.Request) -> web.Response:
         data = await _read_json_body(request)
         removed = await asyncio.to_thread(skill_market.uninstall, str(data.get("id") or ""))
         return web.json_response({"success": True, "removed": removed})
+    except skill_market.MarketError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/update")
+async def spa_market_update(request: web.Request) -> web.Response:
+    """「更新插件」：从官方仓库下载最新 market.json 覆盖本地（旧文件备份 .bak）。
+
+    覆盖确认由前端在调用前完成（ElMessageBox）；服务端只做下载校验与原子替换。
+    """
+    try:
+        result = await asyncio.to_thread(skill_market.update_market)
+        return web.json_response({"success": True, **result})
     except skill_market.MarketError as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:

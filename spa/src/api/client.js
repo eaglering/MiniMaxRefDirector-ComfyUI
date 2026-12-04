@@ -184,6 +184,10 @@ export async function installMarketSkill({ file, id, custom = false, name = "", 
 export function uninstallMarketSkill(id) {
   return postJSON("/spa/market/uninstall", { id });
 }
+// 更新插件：从官方仓库下载最新 market.json 覆盖本地（覆盖确认在页面层完成）
+export function updateMarket() {
+  return postJSON("/spa/market/update", {});
+}
 
 // ===== LLM（复用现有端点，显式传 opts） =====
 export function generatePromptJson(payload) {
