@@ -1,0 +1,13 @@
+{
+  "note": "技能市场清单（SPA「技能市场」页数据源）。download 为网盘地址：用户点击卡片获取地址，自行下载 zip 后在安装对话框上传安装。thumbnail 可为远程 URL 或本地受限端点路径（/spa/skill_enhance/sample?path=Skill根目录/...）。已安装在 skill_enhances/<id>/ 的技能显示「已安装」。自定义导入的技能不出现在本清单，安装后由后端自动追加到市场列表。",
+  "skills": [
+    {
+      "id": "fight-video-create",
+      "name": "战斗设计与动作分镜",
+      "thumbnail": "",
+      "description": "打斗构想 → 战斗剧情、动作链、空间路线与动作分镜（招式库/技能库/场景等资料由检索脚本自动预取注入）",
+      "tags": ["打斗", "分镜", "招式"],
+      "download": "https://pan.quark.cn/s/4a64d7dabefb"
+    }
+  ]
+}
