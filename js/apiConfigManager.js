@@ -161,10 +161,59 @@ export class APIConfigManager {
         renderPanel();
       };
       tabs.appendChild(lsTab);
+      // strata 进程配置页（SPA 的 strata 模式从这里取路径/端口/附加参数）
+      const stTab = document.createElement("button");
+      stTab.textContent = "strata";
+      stTab.type = "button";
+      stTab.style.padding = "6px 12px";
+      stTab.style.cursor = "pointer";
+      stTab.style.border = "1px solid #555";
+      stTab.style.borderRadius = "4px";
+      const stIdx = this.config.services.length + 1;
+      stTab.style.background = this.activeIdx === stIdx ? "#3a86ff" : "#2a2a2a";
+      stTab.style.color = this.activeIdx === stIdx ? "#fff" : "#ddd";
+      stTab.onclick = () => {
+        this.activeIdx = stIdx;
+        refreshTabs();
+        renderPanel();
+      };
+      tabs.appendChild(stTab);
     };
 
     const renderPanel = () => {
       panel.innerHTML = "";
+      // strata 配置页：可执行文件 / 启动脚本路径 + 端口 + 附加参数
+      if (this.activeIdx === this.config.services.length + 1) {
+        const st = this.config.strata || (this.config.strata = { path: "", port: 8080, args: "" });
+        panel.appendChild(
+          this._row(
+            "可执行文件 / 启动脚本路径",
+            this._input(st.path, (v) => (st.path = v.trim()), false, "text",
+              "如 D:\\Strata\\strata.exe（外部运行 strata App 时可留空）")
+          )
+        );
+        panel.appendChild(
+          this._row("端口", this._input(st.port, (v) => (st.port = parseInt(v, 10) || 8080)))
+        );
+        panel.appendChild(
+          this._row(
+            "附加启动参数",
+            this._input(st.args || "", (v) => (st.args = v.trim()), false, "text",
+              "如 launch --yes（原样拼接在可执行文件之后，可留空）")
+          )
+        );
+        const help = document.createElement("div");
+        help.style.marginTop = "12px";
+        help.style.fontSize = "12px";
+        help.style.color = "#aaa";
+        help.textContent =
+          "Strata 本地推理引擎（Niko1221/Strata，OpenAI 兼容 API，默认端口 8080），下载地址：" +
+          "https://github.com/Niko1221/Strata。" +
+          "SPA「全局参数 → LLM 设置」选择 Strata 模式时自动使用这里的路径与端口；" +
+          "strata 已在外部运行时无需配置路径，插件直接复用该服务。模型由 strata 引擎自行管理。";
+        panel.appendChild(help);
+        return;
+      }
       // llama-server 配置页：可执行文件路径 + 端口（SPA llama-server 模式共用）
       if (this.activeIdx >= this.config.services.length) {
         const ls = this.config.llama_server || (this.config.llama_server = { path: "", port: 8321 });

@@ -72,6 +72,7 @@ _LOCAL_BACKENDS = {
     "llama-server": "llama-cpp",
     "llama-cpp": "llama-cpp",
     "llama-cpp-server": "llama-cpp",
+    "strata": "strata",
 }
 _WEBCHAT_RE = re.compile(r"^webchat[:_]\s*(.+)$", re.IGNORECASE)
 _DATA_URL_RE = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", re.S)
@@ -287,7 +288,7 @@ def chat_completions_impl(data: dict) -> dict:
         vlm_mode = _LOCAL_BACKENDS[backend]
     else:
         raise ProxyError(
-            f"未知 backend：「{backend or '(空)'}」；支持 api / ollama / llama-server / "
+            f"未知 backend：「{backend or '(空)'}」；支持 api / ollama / llama-server / strata / "
             "webchat:deepseek|doubao|qwen（也可放在 model 字段）")
 
     options = data.get("options") if isinstance(data.get("options"), dict) else {}
@@ -298,6 +299,7 @@ def chat_completions_impl(data: dict) -> dict:
         "ollama_base_url": str(options.get("ollama_base_url") or ""),
         "gguf_path": str(options.get("gguf_path") or ""),
         "mmproj_path": str(options.get("mmproj_path") or ""),
+        "strata_model": str(options.get("strata_model") or ""),
     }
     seed = int(data.get("seed") or 42)
     chat_id = str(data.get("chat_id") or data.get("chatId") or "").strip()

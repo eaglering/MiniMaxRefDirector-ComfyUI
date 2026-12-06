@@ -75,6 +75,12 @@ DEFAULT_CONFIG = {
         "path": "",   # llama-server 可执行文件完整路径
         "port": 8321,  # 监听端口
     },
+    # strata 进程配置（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；默认端口 8080）
+    "strata": {
+        "path": "",   # strata 可执行文件 / 启动脚本完整路径（如 strata.exe、run-*.sh / 启动 bat）
+        "port": 8080,  # 引擎监听端口（OpenAI 兼容 API 在 http://127.0.0.1:<port>/v1）
+        "args": "",   # 附加启动参数（原样拼接在可执行文件之后）
+    },
     # SPA LLM 设置的全局默认（跨工作流持久化；节点内设置优先，空缺字段回落此处）
     "spa_llm": {
         "mode": "",
@@ -84,6 +90,7 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "ollama_model": "",
         "ollama_base_url": "",
+        "strata_model": "",
         "cdp_endpoint": "",
         "browser": "",
         "browser_path": "",
@@ -206,8 +213,8 @@ class APIConfigManager:
         }
 
         merged = {"services": merged_services, "current": merged_current}
-        # 非服务段（llama-server / spa_llm）：缺省字段补默认值
-        for key in ("llama_server", "spa_llm"):
+        # 非服务段（llama-server / strata / spa_llm）：缺省字段补默认值
+        for key in ("llama_server", "strata", "spa_llm"):
             default_section = dict(DEFAULT_CONFIG.get(key, {}))
             user_section = dict(config.get(key) or {})
             merged[key] = {**default_section, **user_section}

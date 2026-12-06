@@ -155,6 +155,45 @@ _PAGE_JS = r"""
     return [...document.querySelectorAll(blockSel())].map(blockText).filter((t) => t);
   }
 
+  // ---- 会话全文读取（虚拟列表滚动收集）----
+  // 消息条目 = send_message（用户）/ receive_message（助手）两类 testid 节点
+  const CHAT_ITEM_SEL = '[data-testid="send_message"], [data-testid="receive_message"]';
+  function chatContainer() {
+    const first = document.querySelector(CHAT_ITEM_SEL);
+    if (!first) return null;
+    for (let n = first; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 10) return n;
+    }
+    return null;
+  }
+  function chatScroll() {
+    const c = chatContainer();
+    if (!c) return { found: false };
+    return { found: true, top: c.scrollTop, height: c.scrollHeight, view: c.clientHeight };
+  }
+  function scrollChatTo(top) {
+    const c = chatContainer();
+    if (!c) return -1;
+    c.scrollTop = Math.max(0, Number(top) || 0);
+    return c.scrollTop;
+  }
+  function messageItems() {
+    const out = [];
+    for (const n of document.querySelectorAll(CHAT_ITEM_SEL)) {
+      if (!n.isConnected) continue;
+      const t = n.querySelector('[data-testid="message_text_content"]');
+      if (!t) continue;
+      const text = blockText(t);
+      if (!text) continue;
+      out.push({
+        role: n.getAttribute("data-testid") === "send_message" ? "user" : "assistant",
+        text,
+        top: n.getBoundingClientRect().top,
+      });
+    }
+    return out;
+  }
+
   function inputReady() {
     const input = findInput();
     return {
@@ -239,6 +278,9 @@ _PAGE_JS = r"""
     countInBody,
     assistantBlocks,
     blockText,
+    messageItems,
+    chatScroll,
+    scrollChatTo,
   };
   return true;
 }
@@ -926,3 +968,26 @@ class DoubaoDriver(BaseSiteDriver):
         if last:
             return {"ok": True, "text": last, "error": "", "risk": False}
         return {"ok": False, "text": "", "error": "会话中没有找到助手回复", "risk": False}
+
+    async def session_snapshot(self, mgr: Any, page: Any) -> dict:
+        """当前挂载消息条目快照 + 会话滚动容器信息（会话全文收集用）。"""
+        await self.inject_helpers(page)
+        items: list = []
+        scroll: dict = {"found": False}
+        try:
+            items = await page.evaluate("() => window.__mrdCdp.messageItems()") or []
+        except Exception:
+            items = []
+        try:
+            scroll = await page.evaluate("() => window.__mrdCdp.chatScroll()") or {"found": False}
+        except Exception:
+            pass
+        return {"items": items, "scroll": scroll}
+
+    async def scroll_chat(self, mgr: Any, page: Any, top: int) -> int:
+        """消息区滚动容器滚到指定位置（向上滚动触发虚拟列表加载）。"""
+        await self.inject_helpers(page)
+        try:
+            return int(await page.evaluate("(t) => window.__mrdCdp.scrollChatTo(t)", int(top)) or 0)
+        except Exception:
+            return -1

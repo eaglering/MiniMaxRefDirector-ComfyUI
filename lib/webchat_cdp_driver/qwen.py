@@ -165,6 +165,48 @@ _PAGE_JS = r"""
     return [...document.querySelectorAll(blockSel())].map(blockText).filter((t) => t);
   }
 
+  // ---- 会话全文读取（虚拟列表滚动收集）----
+  // 消息条目 = div[data-chat-list-key]（data-chat-list-index 递增）；含助手
+  // markdown 块（div[id="qk-markdown-react"]）的条目为助手消息，否则为用户消息
+  const CHAT_ITEM_SEL = "div[data-chat-list-key]";
+  function chatContainer() {
+    const first = document.querySelector(CHAT_ITEM_SEL);
+    if (!first) return null;
+    for (let n = first; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 10) return n;
+    }
+    return null;
+  }
+  function chatScroll() {
+    const c = chatContainer();
+    if (!c) return { found: false };
+    return { found: true, top: c.scrollTop, height: c.scrollHeight, view: c.clientHeight };
+  }
+  function scrollChatTo(top) {
+    const c = chatContainer();
+    if (!c) return -1;
+    c.scrollTop = Math.max(0, Number(top) || 0);
+    return c.scrollTop;
+  }
+  function messageItems() {
+    const out = [];
+    for (const it of document.querySelectorAll(CHAT_ITEM_SEL)) {
+      if (!it.isConnected) continue;
+      const a = it.querySelector('div[id="qk-markdown-react"]');
+      const role = a ? "assistant" : "user";
+      const text = blockText(a || it);
+      if (text) {
+        out.push({
+          role,
+          text,
+          top: it.getBoundingClientRect().top,
+          index: Number(it.getAttribute("data-chat-list-index") || 0),
+        });
+      }
+    }
+    return out.sort((x, y) => (x.index || 0) - (y.index || 0));
+  }
+
   function inputReady() {
     const input = findInput();
     return {
@@ -244,6 +286,9 @@ _PAGE_JS = r"""
     countInBody,
     assistantBlocks,
     blockText,
+    messageItems,
+    chatScroll,
+    scrollChatTo,
   };
   return true;
 }
@@ -875,6 +920,29 @@ class QwenDriver(BaseSiteDriver):
         if last:
             return {"ok": True, "text": last, "error": "", "risk": False}
         return {"ok": False, "text": "", "error": "会话中没有找到助手回复", "risk": False}
+
+    async def session_snapshot(self, mgr: Any, page: Any) -> dict:
+        """当前挂载消息条目快照 + 会话滚动容器信息（会话全文收集用）。"""
+        await self.inject_helpers(page)
+        items: list = []
+        scroll: dict = {"found": False}
+        try:
+            items = await page.evaluate("() => window.__mrdCdp.messageItems()") or []
+        except Exception:
+            items = []
+        try:
+            scroll = await page.evaluate("() => window.__mrdCdp.chatScroll()") or {"found": False}
+        except Exception:
+            pass
+        return {"items": items, "scroll": scroll}
+
+    async def scroll_chat(self, mgr: Any, page: Any, top: int) -> int:
+        """消息区滚动容器滚到指定位置（向上滚动触发虚拟列表加载）。"""
+        await self.inject_helpers(page)
+        try:
+            return int(await page.evaluate("(t) => window.__mrdCdp.scrollChatTo(t)", int(top)) or 0)
+        except Exception:
+            return -1
 
     async def _fill_chat_id(self, page: Any, reply: dict) -> dict:
         """回复成功但 chat_id 为空时，从侧栏高亮条目短暂重试读取（最多约 5s）。"""

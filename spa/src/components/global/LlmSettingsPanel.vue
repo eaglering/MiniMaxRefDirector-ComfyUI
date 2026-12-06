@@ -15,6 +15,10 @@ import {
   llamaServerStop,
   llamaServerStatus,
   llamaServerLog,
+  strataServerStart,
+  strataServerStop,
+  strataServerStatus,
+  strataServerLog,
 } from "../../utils/llm.js";
 
 const ws = useWorkspace();
@@ -24,6 +28,7 @@ const LLM_MODES = [
   { value: "doubao-proxy", label: "豆包代理" },
   { value: "qianwen-proxy", label: "千问代理" },
   { value: "llama-server", label: "llama-server" },
+  { value: "strata", label: "Strata" },
   { value: "api", label: "API" },
   { value: "ollama", label: "Ollama" },
 ];
@@ -125,6 +130,70 @@ async function stopLlamaServer() {
   }
 }
 
+// strata 引擎启停状态（与 llama-server 同架构；外部运行的实例直接复用不接管）
+const ssBusy = ref(false);
+const ssStatus = ref(null); // { running, loading, pid, endpoint, model, ... }
+const ssLog = ref("");
+const ssTimer = ref(null);
+
+async function refreshSsStatus() {
+  try {
+    const res = await strataServerStatus();
+    ssStatus.value = res.success !== false ? res : null;
+  } catch { /* ignore */ }
+}
+
+function stopSsTimer() {
+  if (ssTimer.value) { clearInterval(ssTimer.value); ssTimer.value = null; }
+}
+
+async function startStrata() {
+  if (ssBusy.value) return;
+  ssBusy.value = true;
+  ssLog.value = "";
+  try {
+    const res = await strataServerStart({
+      path: ssCfgPath.value || "",
+      port: Number(ssCfgPort.value) || 0,
+      args: ssCfgArgs.value || "",
+    });
+    ssStatus.value = res;
+    ElMessage.success(`Strata 已就绪：${res.model || "default"}（${res.endpoint || ""}）`);
+  } catch (e) {
+    const msg = e.message || String(e);
+    ElMessage.error(msg.split("\n")[0]);
+    try {
+      const logRes = await strataServerLog(40);
+      ssLog.value = logRes.log || "";
+    } catch { /* ignore */ }
+    await refreshSsStatus();
+  } finally {
+    ssBusy.value = false;
+    stopSsTimer();
+    ssTimer.value = setInterval(async () => {
+      await refreshSsStatus();
+      const st = ssStatus.value;
+      if (!st || (!st.loading && !st.running)) stopSsTimer();
+    }, 2000);
+  }
+}
+
+async function stopStrata() {
+  if (ssBusy.value) return;
+  ssBusy.value = true;
+  try {
+    await strataServerStop();
+    ssStatus.value = null;
+    ElMessage.success("Strata 已停止（本插件托管的实例已回收；外部 App 不受影响）");
+  } catch (e) {
+    ElMessage.error(e.message || String(e));
+  } finally {
+    ssBusy.value = false;
+    stopSsTimer();
+    await refreshSsStatus();
+  }
+}
+
 onMounted(async () => {
   try {
     const res = await fetchLlmFiles();
@@ -144,6 +213,11 @@ onMounted(async () => {
       const ls = res.config.llama_server || {};
       lsCfgPath.value = ls.path || "";
       lsCfgPort.value = Number(ls.port) || 8321;
+      // strata 进程配置（API 管理器维护，只读展示）
+      const st = res.config.strata || {};
+      ssCfgPath.value = st.path || "";
+      ssCfgPort.value = Number(st.port) || 8080;
+      ssCfgArgs.value = st.args || "";
       // LLM 设置全局默认：节点内空缺字段回落 spa_llm（跨工作流保存）
       const spa = res.config.spa_llm || {};
       for (const [k, v] of Object.entries(spa)) {
@@ -162,9 +236,13 @@ onMounted(async () => {
     ws.markDirty();
   }
   if (ws.llm.mode === "llama-server") await refreshLsStatus();
+  if (ws.llm.mode === "strata") await refreshSsStatus();
 });
 
-onUnmounted(stopLsTimer);
+onUnmounted(() => {
+  stopLsTimer();
+  stopSsTimer();
+});
 
 const bridgeSite = computed(() => BRIDGE_SITES[NORMALIZED_MODE(ws.llm.mode)] || null);
 const isBridgeMode = computed(() => !!bridgeSite.value);
@@ -172,6 +250,10 @@ const isBridgeMode = computed(() => !!bridgeSite.value);
 // API 管理器中的 llama-server 配置（路径/端口在 ComfyUI 设置里维护，此处只读展示）
 const lsCfgPath = ref("");
 const lsCfgPort = ref(8321);
+// API 管理器中的 strata 配置（路径/端口/附加参数在 ComfyUI 设置里维护，此处只读展示）
+const ssCfgPath = ref("");
+const ssCfgPort = ref(8080);
+const ssCfgArgs = ref("");
 
 // LLM 设置全局持久化（api_config.json 的 spa_llm 段）：节点内已设置的字段优先，
 // 空缺字段回落全局默认；修改后防抖写回，跨工作流/刷新不丢失，无需每次重选。
@@ -189,6 +271,7 @@ async function persistLlmConfig() {
       api_key: ws.llm.api_key || "",
       ollama_model: ws.llm.ollama_model || "",
       ollama_base_url: ws.llm.ollama_base_url || "",
+      strata_model: ws.llm.strata_model || "",
       cdp_endpoint: ws.llm.cdp_endpoint || "",
       browser: ws.llm.browser || "",
       browser_path: ws.llm.browser === "custom" ? (ws.llm.browser_path || "") : "",
@@ -299,6 +382,37 @@ async function testConnection() {
             <el-button type="danger" plain :loading="lsBusy" :disabled="!lsStatus?.running && !lsStatus?.loading" @click="stopLlamaServer">停止</el-button>
           </div>
           <pre v-if="lsLog" class="mrd-ls-log">{{ lsLog }}</pre>
+        </div>
+      </template>
+
+      <!-- strata（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；与 llama-server 同架构） -->
+      <template v-else-if="ws.llm.mode === 'strata'">
+        <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
+          <template #title>
+            引擎可执行文件 / 端口 / 附加参数在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（strata 页）中配置，
+            此处自动使用；strata 已在外部运行（桌面 App / strata launch，默认端口 8080）时无需配置、直接复用。
+            模型由 strata 引擎自行管理，下方模型名留空即自动探测；生成时未就绪会自动拉起，空闲 5 分钟自动停止托管实例。
+            当前：{{ ssCfgPath || "（外部运行 / API 管理器中未配置路径）" }} · 端口 {{ ssCfgPort }}
+          </template>
+        </el-alert>
+        <div class="mrd-field">
+          <label>模型名（留空自动探测 /v1/models 首项）</label>
+          <el-input v-model="ws.llm.strata_model" placeholder="如 qwen3.8-flash-next（可空）" @change="dirty" />
+        </div>
+        <div class="mrd-field">
+          <label>
+            服务控制&nbsp;&nbsp;-&nbsp;&nbsp;
+            <small class="mrd-ls-status">
+              <template v-if="ssStatus?.running">运行中：{{ ssStatus.model || "default" }}（{{ ssStatus.endpoint }}）</template>
+              <template v-else-if="ssStatus?.loading">模型加载中…</template>
+              <template v-else>已停止</template>
+            </small>
+          </label>
+          <div class="mrd-ds-row">
+            <el-button type="primary" :loading="ssBusy" :disabled="ssStatus?.running" @click="startStrata">启动</el-button>
+            <el-button type="danger" plain :loading="ssBusy" :disabled="!ssStatus?.running && !ssStatus?.loading" @click="stopStrata">停止</el-button>
+          </div>
+          <pre v-if="ssLog" class="mrd-ls-log">{{ ssLog }}</pre>
         </div>
       </template>
 

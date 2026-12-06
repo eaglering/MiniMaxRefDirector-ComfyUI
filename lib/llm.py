@@ -13,6 +13,7 @@ import folder_paths
 from ..api_config import api_config_manager, parse_provider_value
 from .image import has_image, tensor_to_base64
 from .llama_server import endpoint as _llama_server_endpoint, status as _llama_server_status
+from .strata_server import ensure_running as _strata_ensure_running, status as _strata_status
 
 log = logging.getLogger(__name__)
 
@@ -172,6 +173,98 @@ def generate_prompt_with_llama(
     log.info("[llm] llama-server generated (first 200 chars): %s", str(generated_text)[:200])
     return generated_text
 
+@_llm_serialized
+def generate_prompt_with_strata(
+    image=None,
+    prompt: str = "",
+    model: str = "",
+    seed: int = 42,
+) -> str:
+    """Generate text with a local Strata engine (OpenAI-compatible HTTP).
+
+    strata（Niko1221/Strata）默认在 http://127.0.0.1:8080 提供 OpenAI 兼容 API，
+    模型由引擎自身管理（桌面 App / 终端 strata launch / API 管理器配置的启动
+    脚本）；本函数仅做 HTTP 调用，未运行时经 ensure_running() 按需拉起
+    （外部运行实例直接复用；配置了路径则托管拉起，空闲自动回收）。
+
+    Args:
+        image: ComfyUI image tensor [B, H, W, C], optional (None = text-only mode)
+        prompt: user prompt
+        model: 模型名覆盖（空则用 /v1/models 探测值，再回落 "default"）
+        seed: sampling seed
+
+    Returns:
+        str: the raw generated text (parsing is left to the caller)
+
+    Raises:
+        RuntimeError / ValueError: strata 未就绪（含配置指引）
+    """
+    st = _strata_status()
+    if not st.get("running"):
+        try:
+            st = _strata_ensure_running()
+            log.info("[llm] strata 已就绪（model=%s，endpoint=%s）",
+                     st.get("model") or "default", st.get("endpoint"))
+        except Exception as e:
+            raise RuntimeError(
+                "[llm] strata 自动启动失败：" + str(e)
+                + "。也可在 SPA「LLM 设置 → Strata」手动启动，或先在外部运行 strata。"
+                + (f"（当前状态：模型加载中）"
+                   if isinstance(st, dict) and st.get("loading") else "")
+            ) from e
+        if not st.get("running"):
+            raise RuntimeError("[llm] strata 启动后健康检查未就绪，请查看 strata.log")
+
+    resolved_model = (model or "").strip() or str(st.get("model") or "").strip() or "default"
+
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    if has_image(image):
+        content.append({"type": "image_url", "image_url": {"url": tensor_to_base64(image)}})
+
+    payload = {
+        "model": resolved_model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0.1,
+        "max_tokens": 4096,
+    }
+    if seed is not None:
+        payload["seed"] = _clamp_seed_32(seed)
+
+    url = str(st.get("endpoint") or "http://127.0.0.1:8080") + "/v1/chat/completions"
+    log.info("[llm] Calling strata (%s) at %s ...", resolved_model, url)
+    try:
+        from .strata_server import mark_activity
+
+        mark_activity()  # 刷新空闲计时（托管的自动拉起实例用完续命）
+    except ImportError:
+        pass
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=480) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"[llm] strata HTTP {e.code}: {detail}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(
+            f"[llm] strata request failed: {e.reason}. "
+            "服务可能已退出，请在设置面板重新启动或检查 strata 端口配置"
+        ) from e
+
+    data = json.loads(body)
+    try:
+        generated_text = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise RuntimeError(f"[llm] Unexpected strata response: {body[:500]}") from e
+    log.info("[llm] strata generated (first 200 chars): %s", str(generated_text)[:200])
+    return generated_text
+
+
 def _clamp_seed_32(seed: int | None) -> int | None:
     """Map a (possibly 64-bit) seed into the signed 32-bit int range accepted by
     most OpenAI-compatible providers.
@@ -189,9 +282,9 @@ def _clamp_seed_32(seed: int | None) -> int | None:
 def unload_llama_models(keep: set | None = None) -> None:
     """兼容旧接口：确保 llama-server 已停止（释放其显存占用）。
 
-    旧语义为卸载进程内 llama-cpp 模型；llama-server 模式下模型在外部进程，
-    ComfyUI 节点开始视频生成（Guide 编码 / VRAM 清理节点）前调用本函数停止
-    llama-server，实现"LLM 生成与视频生成串行"。与进行中的 LLM 推理互斥：
+    旧语义为卸载进程内 llama-cpp 模型；llama-server / strata 模式下模型在外部
+    进程，ComfyUI 节点开始视频生成（Guide 编码 / VRAM 清理节点）前调用本函数
+    停止本地 LLM 服务，实现"LLM 生成与视频生成串行"。与进行中的 LLM 推理互斥：
     持 _LLM_INFER_LOCK 排队，不会打断正在进行的生成。keep 参数仅为签名兼容，
     忽略。
     """
@@ -205,6 +298,14 @@ def unload_llama_models(keep: set | None = None) -> None:
                 log.info("[llm] llama-server 已停止（节点开始视频生成前释放显存）")
         except Exception as e:  # pragma: no cover - defensive
             log.warning("[llm] stop llama-server failed: %s", e)
+        # strata 引擎同样占显存：一并停止释放（外部运行实例也尝试停止托管外的进程无效，
+        # 但 stop() 只回收插件托管的进程，外部 App 由用户自行管理）
+        try:
+            from .strata_server import stop as _st_stop
+
+            _st_stop()
+        except Exception as e:  # pragma: no cover - defensive
+            log.warning("[llm] stop strata failed: %s", e)
 
 
 # Env-var fallback per service id (used only when the key is missing everywhere else)

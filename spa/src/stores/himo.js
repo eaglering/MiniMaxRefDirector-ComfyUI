@@ -1,0 +1,305 @@
+// ===== Himo 对话精灵 store：会话 CRUD / 消息流 / LLM 切换重启 / 生命周期 =====
+// 持久化数据放 ws.himo（workspace 存档）；回调（onClose / onAssistant / 带回）
+// 是运行时对象，不入持久化数据，由调用方（导入桥 / 提示词面板）注册到本 store，
+// 会话关闭（closeSession）后清除。重新加载页面后回调自然失效。
+import { defineStore } from "pinia";
+import { computed, reactive, ref } from "vue";
+import { genId } from "../utils/media.js";
+import { useWorkspace } from "./workspace.js";
+import { himoAsk, deleteChatIds, isProxyMode, siteKeyOf, siteLabelOf } from "../utils/himoChannel.js";
+
+function nowTime() {
+  return new Date().toLocaleTimeString();
+}
+
+function newSessionData(config = {}) {
+  return {
+    id: genId(),
+    title: String(config.title || "新会话"),
+    kind: String(config.kind || ""), // "" | import | h3 | enhance
+    isImport: !!config.isImport,
+    createdAt: Date.now(),
+    // 可用技能 id 列表（fetchSkillEnhances 的 id）；空数组 = 全部可用
+    skills: Array.isArray(config.skills) ? config.skills.slice() : [],
+    mustUseSkills: !!config.mustUseSkills,
+    useGlobalPrompt: !!config.useGlobalPrompt,
+    // 会话级 LLM 模式覆盖（"" = 跟随全局 ws.llm.mode；Auto 图标切换只改这里）
+    mode: String(config.mode || ""),
+    messages: [],
+    chatIds: {}, // { siteKey: chatId } 站点会话 id 按站点归属记录
+    // 初始任务配置（提示词生成 / 增强 / 导入由调用方传入；LLM 切换重启时重发）
+    initialTask: config.initialTask ? { ...config.initialTask } : null,
+    taskSent: false,
+    // 带回按钮（提示词增强场景展示；点击把最后助手回复带回原提示词框）
+    bringBack: !!config.bringBack,
+    bringBackUsed: false,
+    archived: false,
+    busy: false,
+  };
+}
+
+export const useHimo = defineStore("himo", () => {
+  const ws = useWorkspace();
+
+  // 抽屉可见性（运行时状态：提示词生成/增强/导入等场景直接打开抽屉）
+  const drawerVisible = ref(false);
+
+  // 运行时回调表：sessionId → { onClose, onAssistant, onBringBack }
+  const callbacks = reactive({});
+
+  // ---- 会话清单（直接读写 ws.himo，保持单一数据源） ----
+  const sessions = computed(() => ws.himo.sessions);
+  const activeId = computed({
+    get: () => ws.himo.activeId,
+    set: (v) => {
+      ws.himo.activeId = String(v || "");
+      ws.markDirty();
+    },
+  });
+  const activeSession = computed(() => sessions.value.find((s) => s.id === activeId.value) || null);
+  const openSessions = computed(() => sessions.value.filter((s) => !s.archived));
+  const archivedSessions = computed(() => sessions.value.filter((s) => s.archived));
+
+  function markDirty() {
+    ws.markDirty();
+  }
+
+  function sessionOf(id) {
+    return sessions.value.find((s) => s.id === id) || null;
+  }
+
+  function effectiveMode(session) {
+    return String(session?.mode || ws.llm.mode || "deepseek-proxy");
+  }
+
+  function effectiveModeLabel(session) {
+    return siteLabelOf(effectiveMode(session));
+  }
+
+  // ---- 运行时回调注册 ----
+  function registerCallbacks(sessionId, cbs = {}) {
+    callbacks[sessionId] = { ...(callbacks[sessionId] || {}), ...cbs };
+  }
+  function dropCallbacks(sessionId) {
+    delete callbacks[sessionId];
+  }
+
+  // ---- 消息 ----
+  function addMessage(session, role, text, extra = {}) {
+    const msg = { id: genId(), role, text: String(text || ""), time: nowTime(), ...extra };
+    session.messages.push(msg);
+    markDirty();
+    return msg;
+  }
+
+  function lastAssistantText(session) {
+    for (let i = (session?.messages || []).length - 1; i >= 0; i--) {
+      const m = session.messages[i];
+      if (m.role === "assistant") return String(m.text || "");
+    }
+    return "";
+  }
+
+  // 会话内一问一答（供初始任务与用户发送共用）
+  async function askOnce(session, prompt, { system = "", expectJson = false } = {}) {
+    session.busy = true;
+    markDirty();
+    try {
+      const r = await himoAsk(session, {
+        prompt,
+        system,
+        expectJson,
+        mode: effectiveMode(session),
+      });
+      // proxy 模式：把站点会话 id 记到对应站点名下（同一站点后续追问复用）
+      if (r.site && r.chatId) {
+        session.chatIds = { ...(session.chatIds || {}), [r.site]: r.chatId };
+        markDirty();
+      }
+      addMessage(session, "assistant", r.text);
+      const cb = callbacks[session.id];
+      if (cb?.onAssistant) {
+        try {
+          cb.onAssistant(r.text, session);
+        } catch (e) {
+          console.warn("[Himo] onAssistant 回调失败：", e);
+        }
+      }
+      return r;
+    } finally {
+      session.busy = false;
+      markDirty();
+    }
+  }
+
+  // ---- 会话创建（initialTask 不自动发送：任务提示词展示在会话顶部待发送区，
+  //      由用户点击「发送」才发给 LLM） ----
+  function createSession(config = {}) {
+    const s = newSessionData(config);
+    ws.himo.sessions.push(s);
+    ws.himo.activeId = s.id;
+    markDirty();
+    return s;
+  }
+
+  // 初始任务：新建会话 / 切换 LLM 后由用户在会话顶部待发送区点击「发送」触发
+  //（不是用户手输的第一条消息，也不是自动发出）
+  async function sendInitialTask(session) {
+    const task = session.initialTask;
+    if (!task?.prompt || session.taskSent || session.busy) return;
+    session.taskSent = true;
+    markDirty();
+    // 任务提示词以用户消息入列（对话可追溯）；发送中展示在会话顶部
+    addMessage(session, "user", task.prompt);
+    try {
+      await askOnce(session, task.prompt, {
+        system: String(task.system || ""),
+        expectJson: false,
+      });
+    } catch (e) {
+      addMessage(session, "system", `初始任务发送失败：${e?.message || e}`);
+    }
+  }
+
+  // 待发送任务：会话顶部「发送」按钮入口（sendMessage 内输入框发送共用底层）
+  function sendPendingTask(sessionId) {
+    const session = sessionOf(sessionId);
+    if (!session || session.busy) return;
+    void sendInitialTask(session);
+  }
+
+  // 用户发送（composer 输入）
+  async function sendMessage(sessionId, text) {
+    const session = sessionOf(sessionId);
+    if (!session || session.busy) return;
+    const prompt = String(text || "").trim();
+    if (!prompt) return;
+    // 初始任务尚未发出：用户第一条消息视为对初始任务的补充说明，先发初始任务
+    if (session.initialTask?.prompt && !session.taskSent) {
+      await sendInitialTask(session);
+    }
+    addMessage(session, "user", prompt);
+    let system = "";
+    if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
+      system = `【全局提示词】\n${ws.globalPrompt.trim()}`;
+    }
+    try {
+      await askOnce(session, prompt, { system });
+    } catch (e) {
+      addMessage(session, "system", `发送失败：${e?.message || e}`);
+    }
+  }
+
+  // ---- LLM 切换（Auto 图标，只作用于当前会话） ----
+  // 跨通道上下文无法继承：删除旧站点会话（按记录时的站点）→ 新模式上以
+  // initialTask 重开任务 → 回调全部保留（onAssistant/onClose/带回不迁移销毁）
+  async function switchLlm(sessionId, newMode) {
+    const session = sessionOf(sessionId);
+    if (!session || session.busy) return;
+    const prevMode = effectiveMode(session);
+    const mode = String(newMode || "").trim();
+    if (!mode || mode === prevMode) return;
+    session.busy = true;
+    markDirty();
+    try {
+      // 1) 删除旧 chatIds：逐条在各自创建时的站点执行（失败告警不阻塞）
+      const ids = { ...(session.chatIds || {}) };
+      if (Object.keys(ids).length) {
+        const results = await deleteChatIds(ids);
+        const failed = results.filter((r) => !r.ok);
+        for (const r of results.filter((r) => r.ok)) {
+          addMessage(session, "system", `已关闭 ${siteKeyOf(r.site)} 会话 ${String(r.chatId).slice(0, 8)}…`);
+        }
+        if (failed.length) {
+          addMessage(session, "system", `有 ${failed.length} 个站点会话关闭失败（保留 id，稍后可重试关闭会话）`);
+        }
+        session.chatIds = {};
+        markDirty();
+      }
+      // 2) 记录会话级模式（只影响本会话，不改全局设置）
+      session.mode = mode;
+      session.taskSent = false;
+      addMessage(session, "system", `已切换 LLM（${siteLabelOf(mode)}），会话任务已回到待发送区，点击「发送」重新执行`);
+      markDirty();
+      session.busy = false;
+      // 3) 不自动重发：任务提示词回到会话顶部待发送区，由用户点击发送
+    } finally {
+      session.busy = false;
+      markDirty();
+    }
+  }
+
+  // ---- 关闭会话：删除站点会话 → 执行 onClose 回调 → 归档进历史 ----
+  async function closeSession(sessionId) {
+    const session = sessionOf(sessionId);
+    if (!session) return;
+    const ids = { ...(session.chatIds || {}) };
+    let report = [];
+    if (Object.keys(ids).length) {
+      report = await deleteChatIds(ids);
+      session.chatIds = {};
+      session.taskSent = false;
+    }
+    const cb = callbacks[sessionId];
+    if (cb?.onClose) {
+      try {
+        await cb.onClose(report, session);
+      } catch (e) {
+        console.warn("[Himo] onClose 回调失败：", e);
+      }
+    }
+    dropCallbacks(sessionId);
+    session.archived = true;
+    session.busy = false;
+    if (ws.himo.activeId === sessionId) {
+      ws.himo.activeId = (sessions.value.find((s) => !s.archived) || {}).id || "";
+    }
+    markDirty();
+    return report;
+  }
+
+  // ---- 历史会话：还原 / 删除 ----
+  function restoreSession(sessionId) {
+    const session = sessionOf(sessionId);
+    if (!session) return;
+    session.archived = false;
+    ws.himo.activeId = sessionId;
+    markDirty();
+  }
+
+  async function deleteSession(sessionId) {
+    const session = sessionOf(sessionId);
+    if (!session) return;
+    const ids = { ...(session.chatIds || {}) };
+    if (Object.keys(ids).length) await deleteChatIds(ids);
+    dropCallbacks(sessionId);
+    ws.himo.sessions = ws.himo.sessions.filter((s) => s.id !== sessionId);
+    if (ws.himo.activeId === sessionId) {
+      ws.himo.activeId = (ws.himo.sessions.find((s) => !s.archived) || {}).id || "";
+    }
+    markDirty();
+  }
+
+  // 带回：把最后一条助手回复交回调写回原提示词框（点击后按钮消失）
+  function bringBack(sessionId) {
+    const session = sessionOf(sessionId);
+    if (!session) return false;
+    const cb = callbacks[sessionId];
+    const text = lastAssistantText(session);
+    if (!text || !cb?.onBringBack) return false;
+    cb.onBringBack(text, session);
+    session.bringBackUsed = true;
+    markDirty();
+    return true;
+  }
+
+  return {
+    sessions, activeId, activeSession, openSessions, archivedSessions, callbacks, drawerVisible,
+    sessionOf, effectiveMode, effectiveModeLabel,
+    registerCallbacks, dropCallbacks,
+    addMessage, lastAssistantText, askOnce,
+    createSession, sendInitialTask, sendPendingTask, sendMessage,
+    switchLlm, closeSession, restoreSession, deleteSession, bringBack,
+    isProxyMode, siteKeyOf,
+  };
+});

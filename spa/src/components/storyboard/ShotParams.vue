@@ -11,8 +11,7 @@ import { useWorkspace } from "../../stores/workspace.js";
 import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import MediaDropSlot from "./MediaDropSlot.vue";
 import PromptEditor from "../common/PromptEditor.vue";
-import PromptEnhanceDialog from "../subjects/PromptEnhanceDialog.vue";
-import SubjectPromptDialog from "../subjects/SubjectPromptDialog.vue";
+import { startEnhanceSession, startGenerateSession } from "../../utils/himoTasks.js";
 
 const props = defineProps({
   segment: { type: Object, required: true },
@@ -101,20 +100,12 @@ function setVideoFile(v) {
 
 // ---- 首帧/尾帧图：图 / 提示词 Tab + 提示词增强/生成 ----
 // 提示词 Tab 内编辑 seg.firstFramePrompt / seg.lastFramePrompt（支持 <@主体> 引用）。
-// 增强：复用 PromptEnhanceDialog（首/尾各一实例：open() 读取打开时刻的
-// initialDescription，单实例切换目标会读到过期 prop）。
-// 生成：复用通用 SubjectPromptDialog（title/category/字段文案由外部传入；
-// open({ description }) 按次覆盖初始描述——优先现有帧提示词，否则本镜提示词）。
+// 增强 / 生成：走 Himo 对话精灵会话（himoTasks，图片设计技能文档作为 system），
+// 带回按钮写回对应帧提示词字段。
 const FRAME_FIELD = { first: "firstFramePrompt", last: "lastFramePrompt" };
 const FRAME_LABEL = { first: "首帧图", last: "尾帧图" };
 const firstFrameTab = ref("image");
 const lastFrameTab = ref("image");
-const firstEnhanceDlgRef = ref(null);
-const lastEnhanceDlgRef = ref(null);
-const firstGenDlgRef = ref(null);
-const lastGenDlgRef = ref(null);
-const frameEnhanceRefs = { first: firstEnhanceDlgRef, last: lastEnhanceDlgRef };
-const frameGenRefs = { first: firstGenDlgRef, last: lastGenDlgRef };
 
 // 提示词编辑器的主体引用候选（与 PromptPanel 同语义）
 const mentionCandidates = computed(() =>
@@ -131,7 +122,12 @@ function openFrameEnhance(which) {
     ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
     return;
   }
-  frameEnhanceRefs[which].value?.open();
+  startEnhanceSession({
+    title: `提示词增强 · ${FRAME_LABEL[which]}提示词`,
+    text: props.segment[FRAME_FIELD[which]],
+    emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+    onBringBack: (t) => applyFrameEnhanced(which, t),
+  });
 }
 function applyFrameEnhanced(which, text) {
   props.segment[FRAME_FIELD[which]] = text;
@@ -143,9 +139,12 @@ function openFrameGen(which) {
     ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
     return;
   }
-  // 按次覆盖初始描述（open({ description }) 优先于 props），带入现有帧提示词
-  frameGenRefs[which].value?.open({
+  startGenerateSession({
+    title: `生成提示词 · ${FRAME_LABEL[which]}`,
     description: (props.segment[FRAME_FIELD[which]] || "").trim(),
+    docCategory: "图片设计",
+    emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+    onBringBack: (t) => applyFrameGen(which, t),
   });
 }
 function applyFrameGen(which, text) {
@@ -404,36 +403,6 @@ function applyFrameGen(which, text) {
       />
     </div>
   </div>
-
-  <!-- 首帧/尾帧图提示词弹窗（提示词只在弹窗内展示，不占用参数面板空间） -->
-  <PromptEnhanceDialog
-    ref="firstEnhanceDlgRef"
-    :initial-description="segment.firstFramePrompt"
-    title="提示词增强 · 首帧图提示词"
-    @apply="t => applyFrameEnhanced('first', t)"
-  />
-  <PromptEnhanceDialog
-    ref="lastEnhanceDlgRef"
-    :initial-description="segment.lastFramePrompt"
-    title="提示词增强 · 尾帧图提示词"
-    @apply="t => applyFrameEnhanced('last', t)"
-  />
-  <SubjectPromptDialog
-    ref="firstGenDlgRef"
-    title="生成提示词 · 首帧图"
-    category="图片设计"
-    description-label="首帧图提示词（可编辑；基于技能文档按此内容生成）"
-    description-placeholder="本镜提示词或已有首帧图提示词"
-    @apply="t => applyFrameGen('first', t)"
-  />
-  <SubjectPromptDialog
-    ref="lastGenDlgRef"
-    title="生成提示词 · 尾帧图"
-    category="图片设计"
-    description-label="尾帧图提示词（可编辑；基于技能文档按此内容生成）"
-    description-placeholder="本镜提示词或已有尾帧图提示词"
-    @apply="t => applyFrameGen('last', t)"
-  />
 </template>
 
 <style scoped>

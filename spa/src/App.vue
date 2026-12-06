@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "./stores/workspace.js";
 import { execWorkflow } from "./api/client.js";
+import HimoDrawer from "./components/himo/HimoDrawer.vue";
 
 const ws = useWorkspace();
 const route = useRoute();
@@ -110,6 +111,9 @@ function onMenu(path) {
         </button>
       </nav>
       <div class="mrd-topbar-right">
+        <button type="button" class="mrd-himo-entry" title="对话精灵 Himo" @click="himo.drawerVisible = true">
+          <el-icon :size="16"><ChatDotRound /></el-icon>
+        </button>
         <span :class="statusClass">
           <i class="mrd-status-dot" />{{ statusText }}
         </span>
@@ -142,6 +146,9 @@ function onMenu(path) {
         <span>正在加载导演台数据…</span>
       </div>
     </main>
+
+    <!-- Himo 对话精灵抽屉 -->
+    <HimoDrawer />
   </div>
 </template>
 
@@ -193,6 +200,23 @@ function onMenu(path) {
 }
 
 .mrd-topbar-right { display: flex; align-items: center; gap: 12px; }
+.mrd-himo-entry {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(167, 139, 250, 0.5);
+  background: linear-gradient(135deg, rgba(108, 92, 231, 0.25), rgba(77, 107, 254, 0.2));
+  color: #cfc7ff;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: box-shadow 0.18s ease, transform 0.18s ease;
+}
+.mrd-himo-entry:hover {
+  box-shadow: 0 0 12px rgba(108, 92, 231, 0.6);
+  transform: translateY(-1px);
+}
 .mrd-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #6b7488; }
 .mrd-status-dot { width: 7px; height: 7px; border-radius: 50%; background: #4b5266; display: inline-block; }
 .mrd-status--saving { color: #f5b544; }

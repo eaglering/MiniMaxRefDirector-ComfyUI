@@ -14,6 +14,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
+import { useHimo } from "../../stores/himo.js";
 import {
   PROXY_SITES,
   SITE_LABELS,
@@ -21,7 +22,13 @@ import {
   deepseekAttempt,
   deepseekCancel,
   deepseekListSessions,
+  webchatSessionContent,
 } from "../../utils/llm.js";
+import {
+  ensureImportSession,
+  registerImportClose,
+  setImportContext,
+} from "../../utils/himoImportBridge.js";
 import {
   IMPORT_STEPS,
   buildSyncPayload,
@@ -43,10 +50,20 @@ const props = defineProps({
 const emit = defineEmits(["update:modelValue", "sync"]);
 
 const ws = useWorkspace();
+const himo = useHimo();
 const cdpEndpoint = computed(() => (ws.llm.cdp_endpoint || "").trim());
 const site = computed(() => PROXY_SITES[ws.llm.mode] || "");
 const siteLabel = computed(() => SITE_LABELS[site.value] || site.value || "");
 const isBridgeSite = computed(() => !!site.value);
+
+// ---- Himo 导入会话绑定：全程只有一个导入对话 ----
+const importSession = computed(() => himo.sessions.find((s) => s.kind === "import" && !s.archived) || null);
+// 关键日志同步写入导入 Himo 会话（system 提示，节流只放关键节点）
+function logToHimo(level, msg) {
+  const s = importSession.value;
+  if (!s) return;
+  himo.addMessage(s, "system", msg);
+}
 // 会话列表/删除三站均支持（DeepSeek 走站内 API；豆包/千问走页面 UI 流程，后端驱动实现）
 const supportsDelete = computed(() => !!site.value);
 
@@ -167,6 +184,45 @@ async function runDiag() {
   }
 }
 
+// 下一步：proxy 选定会话且未填正文 → 先拉取整个会话内容（走故事正文流程），
+// 非 proxy 或已填正文直接进入执行阶段
+const pulling = ref(false);
+const canGoRun = computed(() => isBridgeSite.value || !!storyText.value.trim());
+async function goRun() {
+  if (!canGoRun.value || pulling.value) return;
+  if (isBridgeSite.value && !storyText.value.trim()) {
+    const cid = selectedId.value || manualId.value;
+    if (cid) {
+      pulling.value = true;
+      try {
+        const r = await webchatSessionContent({
+          site: site.value,
+          chatId: cid,
+          cdpEndpoint: cdpEndpoint.value,
+        });
+        if (!r.ok || !r.content.trim()) {
+          throw new Error(r.error || "未能读取到会话内容");
+        }
+        storyText.value = r.content.trim();
+        ElMessage.success(`已拉取会话内容（${storyText.value.length} 字），将按故事正文流程导入`);
+      } catch (e) {
+        try {
+          await ElMessageBox.confirm(
+            `拉取会话内容失败：${e.message || e}。仍要继续？（可稍后在故事正文框手动粘贴内容）`,
+            "拉取失败",
+            { type: "warning", confirmButtonText: "继续", cancelButtonText: "返回" }
+          );
+        } catch {
+          return;
+        }
+      } finally {
+        pulling.value = false;
+      }
+    }
+  }
+  phase.value = "run";
+}
+
 function relTime(ts) {
   if (!ts) return "";
   const t = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
@@ -191,7 +247,26 @@ watch(
       keyword.value = "";
       manualInput.value = "";
       resetRun();
-      loadSessions();
+      // 绑定 Himo 导入会话：已有未关闭的导入会话则复用（全程一个对话），
+      // 否则新建；关闭回调走原有"结束会话"功能
+      const s = ensureImportSession();
+      setImportContext({ getState: () => stateRef.value, log: logToHimo });
+      registerImportClose(s.id);
+      if (isBridgeSite.value) loadSessions();
+    }
+  }
+);
+
+// 导入会话中途切换 LLM：重置已缓存步骤（站点会话已在切换时按站点归属关闭），
+// 提示重新执行故事导入
+watch(
+  () => importSession.value?.mode,
+  (nv, ov) => {
+    if (!props.modelValue || !nv || nv === ov) return;
+    if (stateRef.value) {
+      resetRun();
+      stateRef.value = null;
+      addLog("warn", "导入会话已切换 LLM：站点会话已按站点归属关闭，请重新执行「故事导入」及后续步骤");
     }
   }
 );
@@ -358,6 +433,7 @@ function addLog(level, msg) {
   nextTick(() => {
     if (logBoxRef.value) logBoxRef.value.scrollTop = logBoxRef.value.scrollHeight;
   });
+  logToHimo(level, msg);
 }
 
 function summarize(key, result) {
@@ -379,9 +455,11 @@ function summarize(key, result) {
 }
 
 // 单步执行入口（手动点击）：守卫后真实执行
+// 非 proxy（服务端模式）：无站点会话，第一步「故事导入」必须有故事正文
 async function runStep(step) {
   if (autoRunning.value) return; // 一键导入进行中，禁止手动单步
-  if (!canRun(step.key) || !isBridgeSite.value) return;
+  if (!canRun(step.key)) return;
+  if (!isBridgeSite.value && step.key === "outline" && !storyText.value.trim()) return;
   await execStep(step);
 }
 
@@ -404,7 +482,8 @@ async function execStep(step) {
       : "（当前时间线为空）";
     stateRef.value = createImportState({
       cdpEndpoint: cdpEndpoint.value,
-      site: site.value,
+      site: isBridgeSite.value ? site.value : "",
+      llm: { ...ws.llm },
       sessionId: selectedId.value || manualId.value,
       timelineDigest: digest,
       frameRate: fps,
@@ -519,7 +598,12 @@ async function interruptibleSleep(ms) {
 }
 
 async function runAllSteps() {
-  if (runningStep.value || autoRunning.value || !isBridgeSite.value) return;
+  if (runningStep.value || autoRunning.value) return;
+  // 非 proxy：必须有故事正文（第一步即故事导入）
+  if (!isBridgeSite.value && !storyText.value.trim()) {
+    ElMessage.warning("服务端 LLM 模式请先填写故事正文");
+    return;
+  }
   autoRunning.value = true;
   autoCancelled.value = false;
   addLog("info", `一键导入开始：将依次执行 ${visibleSteps.length} 个步骤，步骤间随机等待 2-6 秒模拟人为节奏`);
@@ -565,38 +649,15 @@ function close() {
   emit("update:modelValue", false);
 }
 
-// 底部按钮：「完成」只关闭弹窗；「结束会话」先关闭大纲之后步骤新建的会话再关闭
+// 底部按钮：「完成」只关闭弹窗；「结束会话」= 关闭 Himo 导入会话
+// （触发注册的 onClose → 原有 closeStepSessions，站点会话按站点归属清理）
 async function endSessionsAndClose() {
   if (runningStep.value) return;
-  const state = stateRef.value;
-  if (!state) {
-    close();
-    return;
+  const s = importSession.value;
+  if (s) {
+    await himo.closeSession(s.id);
+    ElMessage.success("导入会话已关闭：关联站点会话已按站点归属清理");
   }
-  const keep = String(state.sessionId || "");
-  const targets = (state.createdSessions || []).filter((cid) => cid && cid !== keep);
-  if (!supportsDelete.value) {
-    ElMessage.info(`${siteLabel.value} 网页版暂不支持自动化关闭会话，请在该网页内手动管理`);
-    close();
-    return;
-  }
-  if (!targets.length) {
-    ElMessage.info("没有需要关闭的会话（故事大纲会话保留）");
-    close();
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(
-      `关闭「故事大纲」之后新建的 ${targets.length} 个会话？大纲会话会保留，删除后不可恢复。`,
-      "结束会话",
-      { type: "warning", confirmButtonText: "关闭会话", cancelButtonText: "取消" }
-    );
-  } catch {
-    return;
-  }
-  const { removed, total } = await closeStepSessions(state, addLog);
-  if (removed) ElMessage.success(`已关闭 ${removed}/${total} 个会话（大纲会话保留）`);
-  else ElMessage.warning("没有会话被关闭（原因见日志）");
   close();
 }
 
@@ -627,7 +688,7 @@ function stepHint(st) {
 <template>
   <el-dialog
     :model-value="modelValue"
-    :title="phase === 'select' ? `${siteLabel} 分镜导入 · 选择会话` : `${siteLabel} 分镜导入 · 逐步执行`"
+    :title="phase === 'select' ? `${siteLabel} 分镜导入 · ${isBridgeSite ? '选择会话' : '故事正文'}` : `${siteLabel} 分镜导入 · 逐步执行`"
     :width="phase === 'select' ? 560 : 680"
     append-to-body
     :close-on-click-modal="phase === 'select' && !runningStep"
@@ -644,10 +705,10 @@ function stepHint(st) {
 
       <el-alert
         v-if="!isBridgeSite"
-        type="warning"
+        type="info"
         :closable="false"
         show-icon
-        title="当前 LLM 模式不支持网页桥接导入：请在「全局参数 → LLM 设置」切换为 DeepSeek / 豆包 / 千问代理后再导入"
+        title="当前为服务端 LLM 模式（llama-server / Strata / API / Ollama）：无需选择站点会话，直接在下方「故事正文」粘贴或读入整本故事，导入流程与网页代理模式一致。"
         class="mrd-dsi-alert"
       />
       <el-alert
@@ -701,11 +762,13 @@ function stepHint(st) {
       </div>
 
       <!-- 故事正文模式：整本书直接注入新会话，不需要先在大纲会话里铺对话 -->
-      <div v-if="isBridgeSite" class="mrd-dsi-story">
+      <div class="mrd-dsi-story">
         <div class="mrd-dsi-story-head">
-          <span class="mrd-dsi-story-title">故事正文（可选）</span>
+          <span class="mrd-dsi-story-title">故事正文{{ isBridgeSite ? "（可选）" : "（必填）" }}</span>
           <span class="mrd-dsi-story-hint">
-            填入后步骤一改为「故事导入」：自动新建会话分片注入全文；步骤二直接依据全文做分镜设计。
+            {{ isBridgeSite
+              ? "填入后步骤一改为「故事导入」：自动新建会话分片注入全文；步骤二直接依据全文做分镜设计。选择会话且不填正文时，将拉取该会话完整内容作为故事正文。"
+              : "服务端 LLM 模式：粘贴或读入整本故事全文，导入流程与网页代理模式一致。" }}
           </span>
         </div>
         <el-input
@@ -731,12 +794,13 @@ function stepHint(st) {
       </div>
 
       <div class="mrd-dsi-footer">
-        <el-button class="mrd-dsi-diag" :loading="diagLoading" @click="runDiag">页面自检</el-button>
+        <el-button v-if="isBridgeSite" class="mrd-dsi-diag" :loading="diagLoading" @click="runDiag">页面自检</el-button>
         <el-button @click="close">取消</el-button>
         <el-button
           type="primary"
-          :disabled="!isBridgeSite"
-          @click="phase = 'run'"
+          :disabled="!canGoRun"
+          :loading="pulling"
+          @click="goRun"
         >
           下一步：逐步导入
         </el-button>

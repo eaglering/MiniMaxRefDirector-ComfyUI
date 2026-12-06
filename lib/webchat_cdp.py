@@ -587,6 +587,54 @@ async def _fetch_last_reply(site_id: str, chat_id: str, cdp_endpoint: str) -> di
     return await driver.last_reply(mgr, page)
 
 
+async def _fetch_session_content(site_id: str, chat_id: str, cdp_endpoint: str) -> dict:
+    """打开指定会话并滚动收集全部用户/助手消息（不发送任何消息）。
+
+    消息区是虚拟列表（只挂载可视条目）：从底部向上逐步滚动，每轮快照取当前
+    挂载条目，新条目按文档顺序前插拼接（重复条目按 role+text 去重——故事导入
+    会话中重复内容只有"已收到"类回执，正文分片各不相同，去重不影响重建）。
+    连续两轮 scrollTop 已到顶且无新条目视为收集完成。
+    """
+    driver = get_driver(site_id)
+    mgr = _manager()
+    await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
+    page = await _page_for(mgr, driver)
+    await driver.open_session(mgr, page, chat_id or "")
+    await asyncio.sleep(1.2)  # 会话消息区渲染
+    seen: set = set()
+    ordered: list = []
+    stable = 0
+    for _ in range(80):
+        snap = await driver.session_snapshot(mgr, page)
+        items = [s for s in (snap.get("items") or []) if str(s.get("text") or "").strip()]
+        for it in reversed(items):
+            key = (str(it.get("role") or ""), str(it.get("text") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.insert(0, {"role": key[0], "text": key[1]})
+        scroll = snap.get("scroll") or {}
+        if not scroll.get("found"):
+            break
+        top = int(scroll.get("top") or 0)
+        if top <= 0:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            stable = 0
+            view = int(scroll.get("view") or 600)
+            await driver.scroll_chat(mgr, page, max(0, top - max(300, view - 200)))
+            await asyncio.sleep(0.35)
+    if not ordered:
+        return {"ok": False, "content": "", "error": "会话中没有读取到任何消息"}
+    parts = []
+    for m in ordered:
+        who = "用户" if m["role"] == "user" else "助手"
+        parts.append(f"【{who}】{m['text']}")
+    return {"ok": True, "content": "\n\n".join(parts), "error": ""}
+
+
 async def _diag(cdp_endpoint: str) -> dict:
     mgr = _manager()
     out: dict[str, Any] = {"connected": False, "sites": [], "endpoint": cdp_endpoint or DEFAULT_CDP_ENDPOINT}
@@ -723,6 +771,29 @@ def fetch_last_reply(
         return mgr.submit(_fetch_last_reply(site_id, chat_id, cdp_endpoint), timeout=timeout_s)
     except Exception as e:
         return {"ok": False, "text": "", "error": f"拉取会话回复异常：{e}", "risk": False}
+    finally:
+        mgr.op_lock.release()
+
+
+def fetch_session_content(
+    site: str = "deepseek",
+    chat_id: str = "",
+    cdp_endpoint: str = "",
+    timeout_s: float = 180.0,
+) -> dict:
+    """拉取指定会话完整对话内容（滚动收集虚拟列表；分镜导入故事正文用）。
+
+    返回 {ok, content, error}：content 为按文档顺序拼接的
+    「【用户】…／【助手】…」全文。
+    """
+    site_id = normalize_site(site)
+    mgr = _manager()
+    if not mgr.op_lock.acquire(timeout=2.0):
+        return {"ok": False, "content": "", "error": "已有网页会话任务进行中，请稍后再试"}
+    try:
+        return mgr.submit(_fetch_session_content(site_id, chat_id, cdp_endpoint), timeout=timeout_s)
+    except Exception as e:
+        return {"ok": False, "content": "", "error": f"拉取会话内容异常：{e}"}
     finally:
         mgr.op_lock.release()
 

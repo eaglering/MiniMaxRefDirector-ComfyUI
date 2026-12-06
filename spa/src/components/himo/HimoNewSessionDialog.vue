@@ -1,0 +1,154 @@
+<script setup>
+// 新增会话配置：会话标题 / 可用 skills（默认全部，script 类按模式置灰）/
+// 是否必须使用 skills
+import { computed, onMounted, ref, watch } from "vue";
+import { ElMessage } from "element-plus";
+import { fetchSkillEnhances } from "../../api/client.js";
+import { useHimo } from "../../stores/himo.js";
+import { scriptSkillsAllowed } from "../../utils/himoChannel.js";
+
+const props = defineProps({
+  modelValue: { type: Boolean, default: false },
+  title: { type: String, default: "新增会话" },
+});
+const emit = defineEmits(["update:modelValue"]);
+
+const himo = useHimo();
+const wsMode = computed(() => himo.effectiveMode(himo.activeSession) || "deepseek-proxy");
+
+const visible = computed({
+  get: () => props.modelValue,
+  set: (v) => emit("update:modelValue", v),
+});
+
+const state = ref({ title: "", mustUseSkills: false, selected: [] });
+const skills = ref([]);
+
+onMounted(async () => {
+  try {
+    const res = await fetchSkillEnhances();
+    if (Array.isArray(res?.skills)) skills.value = res.skills;
+  } catch (e) {
+    console.error("[Himo] 技能池加载失败", e);
+  }
+});
+
+watch(visible, (v) => {
+  if (v) state.value = { title: "", mustUseSkills: false, selected: [] };
+});
+
+function skillDisabled(s) {
+  return !!(s.hasScript && !scriptSkillsAllowed(wsMode.value));
+}
+
+function toggle(s) {
+  if (skillDisabled(s)) {
+    ElMessage.info("带脚本的技能仅 llama-server / Ollama 模式支持");
+    return;
+  }
+  const cur = new Set(state.value.selected);
+  if (cur.has(s.id)) cur.delete(s.id);
+  else cur.add(s.id);
+  state.value.selected = [...cur];
+}
+
+function confirm() {
+  himo.createSession({
+    title: state.value.title.trim() || "新会话",
+    skills: state.value.selected,
+    mustUseSkills: state.value.mustUseSkills,
+  });
+  visible.value = false;
+}
+</script>
+
+<template>
+  <el-dialog
+    v-model="visible"
+    :title="title"
+    width="420px"
+    append-to-body
+    :close-on-click-modal="false"
+  >
+    <div class="mrd-himo-ns">
+      <div class="mrd-himo-ns-field">
+        <div class="mrd-himo-ns-label">会话标题</div>
+        <el-input v-model="state.title" placeholder="例如：故事分镜讨论" maxlength="30" />
+      </div>
+      <div class="mrd-himo-ns-field">
+        <div class="mrd-himo-ns-label">
+          可用技能
+          <span class="mrd-himo-ns-hint">不选 = 全部可用（带 script 的仅 llama-server / Strata / Ollama 支持）</span>
+        </div>
+        <div class="mrd-himo-ns-skills">
+          <div v-if="!skills.length" class="mrd-himo-ns-empty">技能池为空</div>
+          <button
+            v-for="s in skills"
+            :key="s.id"
+            type="button"
+            class="mrd-himo-ns-skill"
+            :class="{ selected: state.selected.includes(s.id), disabled: skillDisabled(s) }"
+            @click="toggle(s)"
+          >
+            {{ s.name }}
+            <span v-if="s.hasScript" class="mrd-himo-ns-tag">script</span>
+          </button>
+        </div>
+      </div>
+      <div class="mrd-himo-ns-field row">
+        <span>必须使用 skills</span>
+        <el-switch v-model="state.mustUseSkills" />
+      </div>
+      <div v-if="state.mustUseSkills" class="mrd-himo-ns-tip">
+        开启后生成结果中被选技能必须出现（提示词生成场景建议开启）
+      </div>
+    </div>
+    <template #footer>
+      <el-button @click="visible = false">取消</el-button>
+      <el-button type="primary" @click="confirm">创建</el-button>
+    </template>
+  </el-dialog>
+</template>
+
+<style scoped>
+.mrd-himo-ns { display: flex; flex-direction: column; gap: 14px; }
+.mrd-himo-ns-field.row { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #cbd5e1; }
+.mrd-himo-ns-label { font-size: 12.5px; color: #9aa3b2; margin-bottom: 6px; }
+.mrd-himo-ns-hint { font-size: 11px; color: #4b5366; margin-left: 6px; }
+.mrd-himo-ns-skills {
+  max-height: 180px;
+  overflow: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #262c3d;
+  border-radius: 8px;
+  background: #13161f;
+}
+.mrd-himo-ns-skill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid #2a3042;
+  border-radius: 14px;
+  background: none;
+  color: #9aa3b2;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.mrd-himo-ns-skill:hover { border-color: #6c5ce7; color: #cfc7ff; }
+.mrd-himo-ns-skill.selected { border-color: #6c5ce7; color: #cfc7ff; background: rgba(108, 92, 231, 0.15); }
+.mrd-himo-ns-skill.disabled { opacity: 0.45; cursor: not-allowed; }
+.mrd-himo-ns-tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: #facc15;
+  border: 1px solid rgba(250, 204, 21, 0.4);
+}
+.mrd-himo-ns-empty { width: 100%; text-align: center; color: #4b5366; font-size: 12px; padding: 8px; }
+.mrd-himo-ns-tip { font-size: 11px; color: #8a93a6; }
+</style>

@@ -95,6 +95,21 @@ export async function webchatLastReply({ site = "deepseek", chatId = "", cdpEndp
   }
 }
 
+// 拉取指定会话完整对话内容（不发送任何消息；分镜导入"会话内容→故事正文"用）。
+// content 为后端滚动收集虚拟列表后拼接的「【用户】…／【助手】…」全文。
+export async function webchatSessionContent({ site = "deepseek", chatId = "", cdpEndpoint = "" } = {}) {
+  try {
+    const data = await postJSON("/spa/webchat/session_content", {
+      site,
+      chat_id: chatId,
+      cdp_endpoint: cdpEndpoint || _cdpEndpoint,
+    });
+    return { ok: !!data.ok, content: String(data.content || ""), error: String(data.error || "") };
+  } catch (e) {
+    return { ok: false, content: "", error: e.message || String(e) };
+  }
+}
+
 /**
  * 生成 H3 提示词 JSON。
  * @param {object} opts LLM 配置 {mode, gguf_path, mmproj_path, provider, api_key,
@@ -139,16 +154,21 @@ export async function generateH3Prompt(opts, payload) {
   if (site) {
     return webChatGenerateH3(opts, payload, site);
   }
-  // 服务端三种模式：显式透传 opts（llama-server 为新模式名，后端归一化旧值 llama-cpp）
+  // 服务端多模式：显式透传 opts（llama-server 为新模式名，后端归一化旧值 llama-cpp）
   const body = {
     ...payload,
-    vlm_mode: mode === "api" ? "api" : mode === "ollama" ? "ollama" : "llama-server",
+    vlm_mode:
+      mode === "api" ? "api"
+      : mode === "ollama" ? "ollama"
+      : mode === "strata" ? "strata"
+      : "llama-server",
     gguf_path: opts.gguf_path || "",
     mmproj_path: opts.mmproj_path || "",
     provider: opts.provider || "",
     api_key: opts.api_key || "",
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
+    strata_model: opts.strata_model || "",
   };
   const resp = await generatePromptJson(body);
   if (!resp?.success) return resp;
@@ -543,13 +563,16 @@ export async function generateText(opts, { system = "", prompt = "", image_path 
     prompt,
     system,
     image_path,
-    vlm_mode: isProxy ? mode : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : "llama-server"),
+    vlm_mode: isProxy
+      ? mode
+      : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : mode === "strata" ? "strata" : "llama-server"),
     gguf_path: opts.gguf_path || "",
     mmproj_path: opts.mmproj_path || "",
     provider: opts.provider || "",
     api_key: opts.api_key || "",
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
+    strata_model: opts.strata_model || "",
   };
   const res = await postJSON("/llm/generate_text", body);
   if (!res?.success) throw new Error(res?.error || "生成失败");
@@ -581,6 +604,28 @@ export function llamaServerStatus() {
 // 启动日志尾部（失败排查）
 export function llamaServerLog(lines = 60) {
   return getJSON(`/llm/llama_server/log?lines=${encodeURIComponent(lines)}`);
+}
+
+// ---------------- strata 引擎进程管理（与 llama-server 同架构） ----------------
+
+// 启动（先卸载 ComfyUI 显存模型再拉起进程，就绪轮询在服务端）→ { running, model, ... }
+export function strataServerStart({ path = "", port = 0, args = "" } = {}) {
+  return postJSON("/llm/strata/start", { path, port, args });
+}
+
+// 停止并回收进程（仅回收插件托管的实例，外部 strata App 不受影响）
+export function strataServerStop() {
+  return postJSON("/llm/strata/stop", {});
+}
+
+// 当前状态 → { running, loading, pid, endpoint, model, port }
+export function strataServerStatus() {
+  return getJSON("/llm/strata/status");
+}
+
+// 启动日志尾部（失败排查）
+export function strataServerLog(lines = 60) {
+  return getJSON(`/llm/strata/log?lines=${encodeURIComponent(lines)}`);
 }
 
 // 剥离 markdown 围栏并解析 JSON（流水线各步产出统一为 JSON 代码块）

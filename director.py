@@ -114,9 +114,10 @@ def _resolve_vlm_opts(opts: dict) -> dict:
     if not spa_mode:
         return merged
     mode = str(merged.get("vlm_mode") or "").strip()
-    node_usable = mode in ("llama-cpp", "llama-server", "llama-cpp-server") and bool(
-        merged.get("gguf_path")
-    )
+    node_usable = (
+        mode in ("llama-cpp", "llama-server", "llama-cpp-server")
+        and bool(merged.get("gguf_path"))
+    ) or mode == "strata"  # strata：模型由 strata 引擎管理，无需 gguf_path
     if not node_usable:
         # 节点未配置可用模式（空 / 残留网页桥接旧默认且无任何模型配置）：
         # 全局 spa_llm 优先，节点非空字段作补充（如 seed）
@@ -175,6 +176,7 @@ def _translate_cache_key(prompt: str, opts: dict) -> str:
         str(opts.get("vlm_mode") or ""),
         str(opts.get("provider") or ""),
         str(opts.get("ollama_model") or ""),
+        str(opts.get("strata_model") or ""),
         str(opts.get("gguf_path") or ""),
     ])
     return hashlib.md5(identity.encode("utf-8")).hexdigest()

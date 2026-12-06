@@ -22,6 +22,7 @@ import {
   deepseekCompleteInSession,
   deepseekCompleteNewSession,
   deepseekDeleteSession,
+  generateText,
   normalizeH3Json,
   parseH3Lenient,
   parseJsonBlock,
@@ -135,10 +136,12 @@ function parseJsonOrFail(text, { onLog, what = "DeepSeek" }) {
 
 // 单次会话内生成并解析 JSON（失败抛错，原文见浏览器控制台）
 async function genJsonInSession(state, chatId, prompt, what = "网页会话", onLog = null) {
-  const text = await deepseekCompleteInSession("", {
-    prompt, chatId, expectJson: true, site: state.site, cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
+  const text = state.site
+    ? await deepseekCompleteInSession("", {
+        prompt, chatId, expectJson: true, site: state.site, cdpEndpoint: state.cdp,
+        timeoutMs: LONG_TIMEOUT_MS,
+      })
+    : await serverComplete(state, { prompt, withHistory: true });
   return parseJsonOrFail(text, { what, onLog });
 }
 
@@ -158,7 +161,10 @@ async function genJsonInSession(state, chatId, prompt, what = "网页会话", on
 export function createImportState(opts = {}) {
   return {
     cdp: String(opts.cdpEndpoint || "").trim(),
-    site: String(opts.site || "deepseek"),
+    // 桥接站点（deepseek/doubao/qwen）；空 = 非 proxy 模式（llama-server/api/ollama，
+    // 走服务端 LLM + 本地上下文拼接，无站点会话）
+    site: String(opts.site || ""),
+    llm: opts.llm || {},   // 非 proxy 模式的 LLM 配置快照（generateText 用）
     sessionId: String(opts.sessionId || ""),
     storyText: String(opts.storyText || "").trim(),
     timelineDigest: opts.timelineDigest || "（当前时间线为空）",
@@ -167,12 +173,54 @@ export function createImportState(opts = {}) {
     createdSessions: [],   // 本次导入新建的会话 id（「清理会话」按钮统一删除）
     storyboardChatId: "",  // 分镜设计新建/复用的会话（后续步骤复用）
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
+    localMessages: [],     // 非 proxy 模式：本地上下文（模拟会话历史）
     outline: null,
     shots: [],
     globalPrompt: "",     // 分镜设计产出的全片级正向提示词（场景环境/风格设计等）
     characters: [],
     audios: [],
   };
+}
+
+// ---------------- 传输层：proxy 走网页桥接；非 proxy 走服务端 LLM ----------------
+// 非 proxy 模式无站点会话概念：用 state.localMessages 拼上下文模拟会话追问，
+// 与 proxy 模式的"故事导入→分镜→主体→音频"流程保持一致。
+
+async function serverComplete(state, { system = "", prompt = "", withHistory = false }) {
+  const history = withHistory
+    ? (state.localMessages || [])
+        .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.text}`)
+        .join("\n\n")
+    : "";
+  const full = history ? `${history}\n\n用户：${prompt}` : prompt;
+  const text = await generateText(state.llm || {}, { system, prompt: full });
+  if (withHistory) {
+    state.localMessages.push({ role: "user", text: prompt });
+    state.localMessages.push({ role: "assistant", text });
+  }
+  return String(text || "");
+}
+
+// 新会话发送（proxy 返回 { text, chatId }；服务端 chatId 恒空）
+async function transportNew(state, { system = "", prompt = "", expectJson = false, keepSession = false }) {
+  if (state.site) {
+    return deepseekCompleteNewSession("", {
+      site: state.site, system, prompt, expectJson,
+      cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession,
+    });
+  }
+  return { text: await serverComplete(state, { system, prompt }), chatId: "" };
+}
+
+// 会话内追问（proxy 复用 state.sessionId；服务端带本地历史）
+async function transportIn(state, { system = "", prompt = "", expectJson = false }) {
+  if (state.site) {
+    return deepseekCompleteInSession("", {
+      site: state.site, system, prompt, chatId: state.sessionId, expectJson,
+      cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
+    });
+  }
+  return serverComplete(state, { system, prompt, withHistory: true });
 }
 
 // 故事正文分片大小：豆包/千问输入框对超长文本有限制，按段落边界切成约 4000 字/片
@@ -213,6 +261,17 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
   const chunks = splitStoryChunks(storyText);
   if (!chunks.length) throw new Error("故事正文为空，无法导入");
   const total = chunks.length;
+  // 非 proxy（服务端模式）：无输入框长度限制与风控顾虑，整篇一次性导入
+  if (!state.site) {
+    onLog("info", `服务端模式：整篇故事（${storyText.length} 字）一次性导入…`);
+    await serverComplete(state, {
+      prompt:
+        `我给你一篇完整故事的全文。请通读并记住全部内容，不要分析、不要总结；` +
+        `后续我会基于全文给出分镜 / 主体 / 音频等任务指令。\n\n【故事全文】\n${storyText}`,
+    });
+    finishStoryImport(state, storyText, "", onLog);
+    return null;
+  }
   const estMin = Math.round((total * 12 + 30) / 60);
   onLog("info", `故事导入：自动新建会话，全文 ${storyText.length} 字将分 ${total} 条消息注入（预计 ${estMin} 分钟左右）…`);
 
@@ -274,6 +333,12 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
 
   // 导入成功：标记模式；本会话即后续分镜 / 主体 / 音频步骤的上下文载体。
   // 重复执行导入会重建会话：重置分镜会话指针与已产出结果，提示后续步骤需重跑
+  finishStoryImport(state, storyText, chatId, onLog);
+  return null;
+}
+
+// 故事导入完成（proxy / 服务端共用）：标记模式并重置已产出结果
+function finishStoryImport(state, storyText, chatId, onLog) {
   state.storyImported = true;
   state.outline = null;
   if (state.storyboardChatId) {
@@ -284,8 +349,8 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     state.characters = [];
     state.audios = [];
   }
-  onLog("success", `故事导入完成：全文 ${storyText.length} 字已注入会话 ${chatId.slice(0, 8)}…（后续步骤将在此会话内继续）`);
-  return null;
+  const where = chatId ? `会话 ${chatId.slice(0, 8)}…` : "上下文";
+  onLog("success", `故事导入完成：全文 ${storyText.length} 字已注入${where}（后续步骤将在此继续）`);
 }
 
 /**
@@ -313,30 +378,25 @@ export async function runOutlineStep(state, { token = null, onLog = () => {} } =
   });
   if (!state.sessionId) {
     // 手动模式未填会话：自动新建大纲会话（后续步骤在同会话/分镜会话内追问）
-    const resp = await deepseekCompleteNewSession("", {
+    const resp = await transportNew(state, {
       prompt: outlinePrompt,
       expectJson: true,
-      site: state.site,
-      cdpEndpoint: state.cdp,
-      timeoutMs: LONG_TIMEOUT_MS,
       keepSession: true,
     });
-    if (!resp.chatId) {
+    if (state.site && !resp.chatId) {
       throw new Error("大纲已生成，但未能从页面取得新会话 id（无法继续后续步骤，请重试）");
     }
-    state.sessionId = resp.chatId;
-    state.createdSessions.push(resp.chatId);
-    onLog("info", `已自动新建大纲会话 ${resp.chatId.slice(0, 8)}…`);
+    if (resp.chatId) {
+      state.sessionId = resp.chatId;
+      state.createdSessions.push(resp.chatId);
+      onLog("info", `已自动新建大纲会话 ${resp.chatId.slice(0, 8)}…`);
+    }
     const outline = parseJsonOrFail(resp.text, { what: "故事大纲", onLog });
     return finishOutline(state, outline, onLog);
   }
-  const outlineText = await deepseekCompleteInSession("", {
+  const outlineText = await transportIn(state, {
     prompt: outlinePrompt,
-    chatId: state.sessionId,
     expectJson: true,
-    site: state.site,
-    cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
   });
   const outline = parseJsonOrFail(outlineText, { what: "故事大纲", onLog });
   return finishOutline(state, outline, onLog);
@@ -371,13 +431,9 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
       timeline_digest: state.timelineDigest,
       frame_rate: state.frameRate,
     });
-    const sbText = await deepseekCompleteInSession("", {
+    const sbText = await transportIn(state, {
       prompt: sbPrompt,
-      chatId: state.sessionId,
       expectJson: true,
-      site: state.site,
-      cdpEndpoint: state.cdp,
-      timeoutMs: LONG_TIMEOUT_MS,
     });
     state.storyboardChatId = state.sessionId;
     const sb = parseJsonOrFail(sbText, { what: "分镜设计", onLog });
@@ -403,16 +459,13 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
     timeline_digest: state.timelineDigest,
     frame_rate: state.frameRate,
   });
-  const sbResp = await deepseekCompleteNewSession("", {
+  const sbResp = await transportNew(state, {
     prompt: sbPrompt,
     expectJson: true,
-    site: state.site,
-    cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
     keepSession: true,
   });
   const chatId = sbResp.chatId;
-  if (!chatId) {
+  if (state.site && !chatId) {
     throw new Error("分镜设计已完成，但未能从页面取得新会话 id（无法继续后续步骤，请重试）");
   }
   onLog("success", `新会话 ${chatId.slice(0, 8)}… 已建立`);
@@ -556,8 +609,9 @@ export async function runH3Step(
   let usedInSession = 0;
   let sessionQuota = 1 + Math.floor(Math.random() * 2); // 本会话计划 1-2 镜
   // 关闭当前会话；删除失败则保留 id 到 createdSessions，供「清理会话」重试
+  // （服务端模式无站点会话，恒为 no-op）
   const closeSession = async () => {
-    if (!chatId) return;
+    if (!state.site || !chatId) return;
     const cid = chatId;
     chatId = "";
     usedInSession = 0;
@@ -570,10 +624,10 @@ export async function runH3Step(
       onLog("warn", `关闭会话 ${cid.slice(0, 8)}… 失败（稍后可用「清理会话」重试）：${e.message || e}`);
     }
   };
-  // 发送一镜：有会话在同会话追问；无会话则新开会话（首镜即新会话首条消息）
+  // 发送一镜：proxy 有会话在同会话追问 / 无会话则新开（轮换）；服务端模式带本地历史
   const askShot = async (prompt) => {
     checkCancelled(token);
-    if (chatId) {
+    if (state.site && chatId) {
       const text = await deepseekCompleteInSession("", {
         site: state.site,
         system,
@@ -585,6 +639,9 @@ export async function runH3Step(
       });
       usedInSession += 1;
       return text;
+    }
+    if (!state.site) {
+      return serverComplete(state, { system, prompt, withHistory: true });
     }
     const resp = await deepseekCompleteNewSession("", {
       site: state.site,

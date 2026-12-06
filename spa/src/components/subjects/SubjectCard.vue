@@ -10,8 +10,7 @@ import {
 } from "../../constants/subject.js";
 import { uploadImage, uploadAudio, uploadVideo, viewUrl } from "../../api/client.js";
 import PromptEditor from "../common/PromptEditor.vue";
-import SubjectPromptDialog from "./SubjectPromptDialog.vue";
-import PromptEnhanceDialog from "./PromptEnhanceDialog.vue";
+import { startEnhanceSession, startGenerateSession } from "../../utils/himoTasks.js";
 import { el } from "element-plus/es/locale/index.mjs";
 import { Picture, VideoCameraFilled, Microphone } from "@element-plus/icons-vue";
 
@@ -152,28 +151,29 @@ function stopRefAudio() {
 // ---- 参考音频双 Tab（音频文件 / 参考音频提示词）----
 // 提示词字段 voicePrompt：音色/语速/情绪描述，运行时作为音色说明进入提示词
 // （与 audioRef——Audio 主体名引用——语义严格分离）。
-// 增强：PromptEnhanceDialog 独立实例（open() 读取打开时刻的 initialDescription）；
-// 生成：通用 SubjectPromptDialog（音频设计分类，初始描述优先已有提示词，
-// 回退主体描述），open({ description }) 按次覆盖避免 prop 时序问题。
+// 增强 / 生成：走 Himo 对话精灵会话（himoTasks），带回按钮写回 voicePrompt。
 const audioTab = ref("audio");
-const voiceEnhanceDlgRef = ref(null);
-const voiceGenDlgRef = ref(null);
 
 function openVoiceEnhance() {
-  if (!(props.subject.voicePrompt || "").trim()) {
-    ElMessage.warning("请先输入参考音频提示词（可先「生成提示词」）");
-    return;
-  }
-  voiceEnhanceDlgRef.value?.open();
+  startEnhanceSession({
+    title: "提示词增强 · 参考音频提示词",
+    text: props.subject.voicePrompt,
+    emptyHint: "请先输入参考音频提示词（可先「生成提示词」）",
+    onBringBack: applyVoicePrompt,
+  });
 }
 function applyVoicePrompt(text) {
   props.subject.voicePrompt = text;
   changed();
 }
 function openVoiceGen() {
-  voiceGenDlgRef.value?.open({
-    description:
-      (props.subject.voicePrompt || "").trim(),
+  startGenerateSession({
+    title: "生成提示词 · 参考音频",
+    description: (props.subject.voicePrompt || props.subject.description || "").trim(),
+    docCategory: "音频设计",
+    subject: props.subject,
+    emptyHint: "请先输入参考音频提示词或主体描述",
+    onBringBack: applyVoicePrompt,
   });
 }
 
@@ -375,20 +375,42 @@ function removeSelf() {
   emit("remove", props.subject);
 }
 
-// 「生成提示词」弹窗（Subject / Picture / Audio；Video 暂不支持）
-const promptDialogRef = ref(null);
+// 「生成提示词」（Subject / Picture / Audio；Video 暂不支持）：走 Himo 会话，
+// 技能文档模板（按主体类型分类）作为 system 指令，带回按钮写回主体描述
+const CATEGORY_OF_TYPE = {
+  Subject: "主体设计",
+  Picture: "图片设计",
+  Audio: "音频设计",
+};
+function subjLabel() {
+  return props.subject.name
+    || SUBJECT_TYPE_LABELS[props.subject.type]
+    || props.subject.type
+    || "";
+}
 function openPromptDialog() {
-  promptDialogRef.value?.open();
+  startGenerateSession({
+    title: `生成提示词 · ${subjLabel()}`,
+    description: props.subject.description,
+    docCategory: CATEGORY_OF_TYPE[props.subject.type] || "",
+    subject: props.subject,
+    emptyHint: "请先输入主体描述",
+    onBringBack: applyPromptToDescription,
+  });
 }
 function applyPromptToDescription(text) {
   props.subject.description = text;
   changed();
 }
 
-// 「提示词增强」弹窗（独立新功能，与上方「生成提示词」互不影响；四类型均开放）
-const enhanceDialogRef = ref(null);
+// 「提示词增强」（四类型均开放）：走 Himo 会话，带回按钮写回主体描述
 function openEnhanceDialog() {
-  enhanceDialogRef.value?.open();
+  startEnhanceSession({
+    title: `提示词增强 · ${subjLabel()}`,
+    text: props.subject.description,
+    emptyHint: "请先输入主体描述",
+    onBringBack: applyPromptToDescription,
+  });
 }
 </script>
 
@@ -639,22 +661,6 @@ function openEnhanceDialog() {
         <video v-if="dialogFile.type=='Video' || dialogFile.type=='Audio'" w-full :src="dialogFile.url" alt="Preview" controls />
       </div>
     </el-dialog>
-    <SubjectPromptDialog ref="promptDialogRef" :subject="subject" @apply="applyPromptToDescription" />
-    <PromptEnhanceDialog ref="enhanceDialogRef" :subject="subject" @apply="applyPromptToDescription" />
-    <PromptEnhanceDialog
-      ref="voiceEnhanceDlgRef"
-      :initial-description="subject.voicePrompt"
-      title="提示词增强 · 参考音频提示词"
-      @apply="applyVoicePrompt"
-    />
-    <SubjectPromptDialog
-      ref="voiceGenDlgRef"
-      title="生成提示词 · 参考音频"
-      category="音频设计"
-      description-label="参考音频提示词（可编辑；基于技能文档按此内容生成）"
-      description-placeholder="音色 / 语速 / 情绪基调描述"
-      @apply="applyVoicePrompt"
-    />
   </div>
 </template>
 

@@ -14,6 +14,7 @@ from .llm import (
     generate_prompt_with_deepseek_proxy,
     generate_prompt_with_llama,
     generate_prompt_with_ollama,
+    generate_prompt_with_strata,
 )
 from .path import resolve_input_path
 from .skill_notes import render_skill_notes
@@ -261,6 +262,7 @@ _H3_DEFAULT_OPTIONS: dict = {
     "api_key": "",            # vlm_mode="api" 时的 key 覆盖
     "ollama_model": "",       # vlm_mode="ollama" 时的模型名（空则回落 API 管理器 / "llava"）
     "ollama_base_url": "",    # vlm_mode="ollama" 时的端点（空则默认 http://localhost:11434/api/chat）
+    "strata_model": "",       # vlm_mode="strata" 时的模型名（空则用 /v1/models 探测值 / "default"）
 }
 
 
@@ -377,6 +379,12 @@ def _translate_text_to_en(text: str, vlm_mode: str, options: dict, seed: int, gl
                 api_key=options.get("api_key", "ollama"),
                 seed=seed,
             )
+        elif vlm_mode == "strata":
+            generated = generate_prompt_with_strata(
+                image=None, prompt=full_prompt,
+                model=options.get("strata_model", ""),
+                seed=seed,
+            )
         elif _proxy_site(vlm_mode):
             generated = generate_prompt_with_deepseek_proxy(
                 prompt=full_prompt, seed=seed, site=_proxy_site(vlm_mode),
@@ -446,6 +454,12 @@ def _translate_h3_prompt_to_en(json_data: dict, vlm_mode: str, options: dict, se
                 model=options.get("ollama_model", ""),
                 base_url=options.get("ollama_base_url", ""),
                 api_key=options.get("api_key", "ollama"),
+                seed=seed,
+            )
+        elif vlm_mode == "strata":
+            generate_text = generate_prompt_with_strata(
+                image=None, prompt=full_prompt,
+                model=options.get("strata_model", ""),
                 seed=seed,
             )
         elif _proxy_site(vlm_mode):
@@ -568,6 +582,13 @@ def generate_h3_prompt(prompt: str="", image_path: str="", seed: int=42, vlm_mod
             seed=seed,
         )
         json_data = parse_generated_json(generate_text)
+    elif vlm_mode == "strata":
+        generate_text = generate_prompt_with_strata(
+            image=image, prompt=full_prompt,
+            model=opts.get("strata_model", ""),
+            seed=seed,
+        )
+        json_data = parse_generated_json(generate_text)
     elif _proxy_site(vlm_mode):
         if image is not None:
             raise ValueError(
@@ -615,6 +636,12 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
             model=opts.get("ollama_model", ""),
             base_url=opts.get("ollama_base_url", ""),
             api_key=opts.get("api_key", "ollama"),
+            seed=seed,
+        )
+    if vlm_mode == "strata":
+        return generate_prompt_with_strata(
+            image=image, prompt=full_prompt,
+            model=opts.get("strata_model", ""),
             seed=seed,
         )
     if _proxy_site(vlm_mode):

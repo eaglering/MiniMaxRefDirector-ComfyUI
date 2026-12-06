@@ -103,6 +103,21 @@ class BaseSiteDriver:
         """
         raise NotImplementedError
 
+    async def session_snapshot(self, mgr: Any, page: Any) -> dict:
+        """当前挂载消息条目快照 + 会话滚动容器信息 → {items, scroll}。
+
+        会话全文读取（分镜导入"拉取会话内容走故事正文流程"）用：
+        - items: [{role: "user"|"assistant", text, top}]（当前虚拟列表挂载的条目）
+        - scroll: {found, top, height, view}（消息区滚动容器状态）
+        虚拟列表只挂载可视条目，外壳（webchat_cdp._fetch_session_content）负责
+        反复向上滚动 + 多轮快照拼接。
+        """
+        raise NotImplementedError
+
+    async def scroll_chat(self, mgr: Any, page: Any, top: int) -> int:
+        """把消息区滚动容器滚到指定位置（向上滚动触发虚拟列表加载）→ 实际 scrollTop。"""
+        raise NotImplementedError
+
     # ---- 图片上传（默认通用实现；站点驱动可覆写） ----
 
     async def upload_images(self, mgr: Any, page: Any, image_paths: list) -> dict:

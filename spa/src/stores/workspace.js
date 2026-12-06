@@ -174,6 +174,9 @@ export const useWorkspace = defineStore("workspace", () => {
   const globalPrompt = ref("");
   const subjects = reactive({ subjects: [] });
   const subjectNodeId = ref("");
+  // Himo 对话精灵会话（随导演台状态持久化；回调函数不入持久化数据，
+  // 由调用方在会话打开期间注册到 stores/himo.js 的运行时回调表）
+  const himo = reactive({ sessions: [], activeId: "" });
   const llm = reactive({
     mode: "deepseek-proxy",
     gguf_path: "",
@@ -181,6 +184,8 @@ export const useWorkspace = defineStore("workspace", () => {
     // llama-server（外部 llama.cpp HTTP 服务端，替代进程内 llama-cpp-python）
     llama_server_path: "",
     llama_server_port: 8321,
+    // strata（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；路径/端口在 API 管理器维护）
+    strata_model: "",
     provider: "",
     api_key: "",
     ollama_model: "",
@@ -295,6 +300,13 @@ export const useWorkspace = defineStore("workspace", () => {
     // 旧存档无 cdp_endpoint（extension_id 时代）：补默认值
     if (!llm.cdp_endpoint) llm.cdp_endpoint = "http://127.0.0.1:9222";
     if (!llm.browser) llm.browser = "chrome";
+    if (state.himo && Array.isArray(state.himo.sessions)) {
+      himo.sessions = state.himo.sessions;
+      himo.activeId = String(state.himo.activeId || "");
+      if (himo.activeId && !himo.sessions.some((s) => s.id === himo.activeId)) {
+        himo.activeId = himo.sessions[0]?.id || "";
+      }
+    }
     updatedAt.value = state.updated_at || 0;
   }
 
@@ -312,6 +324,7 @@ export const useWorkspace = defineStore("workspace", () => {
       subjects: { subjects: subjects.subjects.map(normalizeSubject) },
       subject_node_id: subjectNodeId.value,
       llm: { ...toRaw(llm) },
+      himo: JSON.parse(JSON.stringify(toRaw(himo))),
       updated_at: Date.now(),
     };
   }
@@ -395,7 +408,7 @@ export const useWorkspace = defineStore("workspace", () => {
 
   return {
     nodeId, nodeTitle, loaded, loadError, saveStatus, lastSavedAt, updatedAt,
-    timeline, widgets, globalPrompt, subjects, subjectNodeId, llm,
+    timeline, widgets, globalPrompt, subjects, subjectNodeId, llm, himo,
     skillDict, skillGroups, loadSkillDict, segmentSelections,
     cleanupOverrideForRemoved,
     load, reload, markDirty, saveNow, buildState,

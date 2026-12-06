@@ -549,7 +549,8 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
         llm = data.get("llm") if isinstance(data.get("llm"), dict) else {}
         mode = str(llm.get("mode") or "llama-server").strip()
         vlm_mode = mode if mode.endswith("-proxy") else (
-            "api" if mode == "api" else "ollama" if mode == "ollama" else "llama-cpp")
+            "api" if mode == "api" else "ollama" if mode == "ollama"
+            else "strata" if mode == "strata" else "llama-cpp")
         options = {
             "provider": str(llm.get("provider") or "GLM"),
             "api_key": str(llm.get("api_key") or ""),
@@ -557,6 +558,7 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
             "ollama_base_url": str(llm.get("ollama_base_url") or ""),
             "gguf_path": str(llm.get("gguf_path") or ""),
             "mmproj_path": str(llm.get("mmproj_path") or ""),
+            "strata_model": str(llm.get("strata_model") or ""),
         }
         seed = int(data.get("seed") or 42)
         # 网页桥接会话复用：弹窗存续期间多次执行共用同一网页会话（见 docstring）
@@ -850,6 +852,37 @@ async def spa_webchat_last_reply(request: web.Request) -> web.Response:
         return web.json_response({
             "success": True, "ok": bool(result.get("ok")),
             "text": str(result.get("text") or ""),
+            "error": str(result.get("error") or ""),
+        })
+    except ValueError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/webchat/session_content")
+async def spa_webchat_session_content(request: web.Request) -> web.Response:
+    """拉取指定会话完整对话内容（不发送任何消息；分镜导入"会话内容→故事正文"用）。
+
+    body: {site, chatId?, cdpEndpoint?}
+    返回 {success, ok, content, error}：content 为「【用户】…／【助手】…」全文。
+    """
+    try:
+        data = await _read_json_body(request)
+        result = await asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                webchat_cdp.fetch_session_content,
+                site=str(data.get("site") or data.get("proxy_site") or "deepseek"),
+                chat_id=str(data.get("chat_id") or data.get("chatId") or ""),
+                cdp_endpoint=_cdp_endpoint_from(data),
+                timeout_s=180.0,
+            ),
+        )
+        return web.json_response({
+            "success": True, "ok": bool(result.get("ok")),
+            "content": str(result.get("content") or ""),
             "error": str(result.get("error") or ""),
         })
     except ValueError as e:

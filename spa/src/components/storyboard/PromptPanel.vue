@@ -5,38 +5,66 @@
 import { computed, reactive, ref } from "vue";
 import { ElMessage, ElNotification } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
+import { useHimo } from "../../stores/himo.js";
 import { useSplitterMemory } from "../../utils/splitter.js";
-import { generateH3Prompt } from "../../utils/llm.js";
-import { addSkillDict, addSkillCategory, fetchSkillNotes } from "../../api/client.js";
+import { buildWebChatH3System, parseH3Lenient } from "../../utils/llm.js";
+import { addSkillDict, addSkillCategory, fetchSkillEnhances, fetchSkillNotes } from "../../api/client.js";
 import { framesToSeconds } from "../../utils/media.js";
 import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import PromptEditor from "../common/PromptEditor.vue";
-import PromptEnhanceDialog from "../subjects/PromptEnhanceDialog.vue";
 
 const props = defineProps({
   segment: { type: Object, required: true },
 });
 const ws = useWorkspace();
+const himo = useHimo();
 
-// 提示词增强（复用主体卡片弹窗组件）：带入本镜用户提示词，结果一键写回
-const enhanceDlgRef = ref(null);
-function openEnhance() {
+// ---- 提示词增强：在 Himo 新增会话中完成（带回按钮把最后回复写回原提示词框） ----
+async function openEnhance() {
   if (!props.segment.prompt?.trim()) {
     ElMessage.warning("请先输入用户提示词");
     return;
   }
-  enhanceDlgRef.value?.open();
-}
-function applyEnhanced(text) {
-  props.segment.prompt = text;
-  ws.markDirty();
+  // 默认带全部有文档的技能作为增强参考（用户可在 Himo 技能弹层中调整；
+  // 带 script 的技能在非 llama-server/Ollama 模式下自动不可用）
+  let skillBlock = "";
+  try {
+    const res = await fetchSkillEnhances();
+    const list = (res?.skills || []).filter((s) => s.hasDoc);
+    if (list.length) {
+      skillBlock = "\n\n【增强技能参考】\n" + list.map((s) => `- ${s.name}${s.description ? `：${s.description}` : ""}`).join("\n");
+    }
+  } catch (e) {
+    console.error("[PromptPanel] 增强技能池加载失败", e);
+  }
+  const gp = (ws.globalPrompt || "").trim();
+  const prompt =
+    "请增强优化下面的分镜提示词：保留镜头意图与既有 <@主体>/<#台词> 标签格式，" +
+    "修复语病、补全画面细节与声音设计，直接输出增强后的完整提示词原文（不要解释、不要 JSON）。" +
+    (gp ? `\n\n【全局提示词（须遵守）】\n${gp}` : "") +
+    skillBlock +
+    `\n\n【待增强提示词】\n${props.segment.prompt}`;
+  const session = himo.createSession({
+    title: "提示词增强·分镜",
+    kind: "enhance",
+    bringBack: true,
+    initialTask: { prompt },
+  });
+  himo.drawerVisible = true;
+  himo.registerCallbacks(session.id, {
+    onBringBack(text) {
+      props.segment.prompt = text;
+      ws.markDirty();
+      ElMessage.success("已写回分镜提示词");
+    },
+  });
 }
 
 // 分栏尺寸记忆（左右分栏 / 左栏内部纵向，拖拽后写 localStorage）
 const hSplit = useSplitterMemory("mrd-prompt-split-h", [46, 54]);
 const vSplit = useSplitterMemory("mrd-prompt-split-v", [40, 60]);
 
-const translating = ref(""); // "" | "zh" | "en"
+// 「转H3提示词」「提示词增强」已迁移到 Himo 对话精灵会话中完成（无本地 loading 态）
 
 // 技能组：只来自 SQLite 技能词典（workspace.loadSkillDict），无内置回退
 const groups = computed(() => ws.skillGroups);
@@ -185,16 +213,18 @@ function ensureH3() {
 
 const h3 = computed(() => ensureH3());
 
-// ---- 原生 → H3 生成（中 / 英） ----
+// ---- 原生 → H3 生成（中 / 英）：在 Himo 新增会话中完成 ----
 // 技能注入块由后端 /spa/skill_notes 统一渲染（服务端与三种网页桥接共用）；
 // 分镜选择统一来自 seg.skills = { 类别名: [key] }，已删除的技能会被跳过并提示。
+// 初始任务 = H3 系统指令（含写作指南）+ 镜头描述/技能块；会话内回复经
+// parseH3Lenient 解析写回四字段，失败时在会话内追问。会话中途切换 LLM 会
+// 重发初始任务重开（himo store 处理），写回回调始终保留。
 async function generateH3(lang) {
   const seg = props.segment;
   if (!(seg.prompt || "").trim()) {
     ElMessage.warning("请先输入用户提示词");
     return;
   }
-  translating.value = lang;
   try {
     const selections = ws.segmentSelections(seg);
     let skillNotes = "";
@@ -210,37 +240,43 @@ async function generateH3(lang) {
         duration: 0,
       });
     }
-    const payload = {
-      prompt: seg.prompt,
-      image_path: seg.imageFile || "",
-      duration_seconds: framesToSeconds(seg.length, ws.widgets.frame_rate),
-      lang,
-      // 后端唯一渲染源；同时带 selections 供服务端模式直接使用
-      skill_notes: skillNotes,
-      selections,
-      // 桥接模式据此校验"所选技能必须出现"，缺失会纠正追问并告警
-      required_terms: requiredTerms,
-    };
-    const res = await generateH3Prompt(ws.llm, payload);
-    if (!res.success) {
-      ElMessage.error(res.error || "H3 提示词生成失败");
-      return;
-    }
-    const data = res.json_data || {};
-    h3.value.summary = data.summary ?? h3.value.summary;
-    h3.value.detailed_description = data.detailed_description ?? h3.value.detailed_description;
-    h3.value.overall_soundscape = data.overall_soundscape ?? h3.value.overall_soundscape;
-    h3.value.non_diegetic_music = data.non_diegetic_music ?? h3.value.non_diegetic_music;
-    ws.markDirty();
-    if (res.warning) ElNotification.warning({
-      message: res.warning,
-      duration: 0,
+    const system = await buildWebChatH3System();
+    const parts = [];
+    const secs = framesToSeconds(seg.length, ws.widgets.frame_rate);
+    if (secs) parts.push(`Duration: ${secs}s.`);
+    // 技能注入块（后端唯一渲染源）
+    if (skillNotes) parts.push(`Skill notes:\n${skillNotes}`);
+    else if (Object.keys(selections).length) parts.push(`Selected skills: ${JSON.stringify(selections)}`);
+    if (requiredTerms.length) parts.push(`Required skills (must appear verbatim in detailed_description): ${requiredTerms.join(", ")}`);
+    parts.push(`Shot description (language: ${lang === "zh" ? "Chinese" : "English"}):\n${seg.prompt}`);
+    const prompt =
+      parts.join("\n\n") +
+      "\n\n请把上面的镜头描述转换为 H3 提示词 JSON（只输出 JSON 对象本身）。";
+    const session = himo.createSession({
+      title: `转H3·${(seg.summary || "镜头").slice(0, 10)}`,
+      kind: "h3",
+      mustUseSkills: true, // 提示词生成场景：必须使用 skills
+      initialTask: { prompt, system },
     });
-    ElMessage.success(lang === "zh" ? "中文 H3 提示词已生成" : "英文 H3 提示词已生成");
+    himo.drawerVisible = true;
+    himo.registerCallbacks(session.id, {
+      onAssistant(text) {
+        const data = parseH3Lenient(text);
+        if (!data) {
+          himo.addMessage(session, "system",
+            "未能从回复中解析出 H3 JSON：请让模型重新输出仅含 JSON 对象的回复（或手动复制字段填入右侧四栏）");
+          return;
+        }
+        h3.value.summary = data.summary ?? h3.value.summary;
+        h3.value.detailed_description = data.detailed_description ?? h3.value.detailed_description;
+        h3.value.overall_soundscape = data.overall_soundscape ?? h3.value.overall_soundscape;
+        h3.value.non_diegetic_music = data.non_diegetic_music ?? h3.value.non_diegetic_music;
+        ws.markDirty();
+        ElMessage.success(lang === "zh" ? "中文 H3 提示词已写回（可在会话内继续追问调整）" : "英文 H3 提示词已写回（可在会话内继续追问调整）");
+      },
+    });
   } catch (e) {
-    ElMessage.error(`生成失败：${e.message || e}`);
-  } finally {
-    translating.value = "";
+    ElMessage.error(`生成准备失败：${e.message || e}`);
   }
 }
 </script>
@@ -316,8 +352,7 @@ async function generateH3(lang) {
                 <el-button
                     size="small"
                     type="primary"
-                    :loading="translating === 'zh'"
-                    :disabled="!!translating && translating !== 'zh'"
+                    title="在 Himo 对话精灵会话中生成 H3 提示词"
                     :icon="'MagicStick'"
                     @click="generateH3('zh')"
                   >转H3提示词</el-button>
@@ -440,13 +475,6 @@ async function generateH3(lang) {
       <el-button type="primary" :loading="addDialog.saving" @click="submitAddSkill">保存到词典</el-button>
     </template>
   </el-dialog>
-
-  <PromptEnhanceDialog
-    ref="enhanceDlgRef"
-    :initial-description="segment.prompt"
-    title="提示词增强 · 分镜提示词"
-    @apply="applyEnhanced"
-  />
 </template>
 
 <style scoped>

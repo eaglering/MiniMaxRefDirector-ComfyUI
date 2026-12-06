@@ -112,8 +112,14 @@ class MiniMaxRefSubject(io.ComfyNode):
                                 tooltip="Ollama endpoint. Empty defaults to http://localhost:11434/api/chat (an OpenAI-compatible .../v1/chat/completions URL also works).",
                             ),
                         ]),
+                        io.DynamicCombo.Option("strata", [
+                            io.String.Input(
+                                "strata_model", default="",
+                                tooltip="Strata model name override. Empty falls back to the model reported by the strata engine (/v1/models), then to 'default'.",
+                            ),
+                        ]),
                     ],
-                    tooltip="How the H3 prompt is generated: locally via llama-server (external llama.cpp HTTP server; start it in the LLM settings panel), via a cloud API, or with a local Ollama server. Web-chat bridge modes (DeepSeek/Doubao/Qwen) are configured in the SPA director and display as '其他' here; existing values are preserved.",
+                    tooltip="How the H3 prompt is generated: locally via llama-server (external llama.cpp HTTP server; start it in the LLM settings panel), via a cloud API, with a local Ollama server, or via a local Strata engine (OpenAI-compatible API on localhost, default port 8080). Web-chat bridge modes (DeepSeek/Doubao/Qwen) are configured in the SPA director and display as '其他' here; existing values are preserved.",
                 ),
                 io.String.Input(
                     "global_prompt", multiline=True, default="", optional=True,
@@ -145,6 +151,7 @@ class MiniMaxRefSubject(io.ComfyNode):
         api_key = ""
         ollama_model = ""
         ollama_base_url = ""
+        strata_model = ""
         if isinstance(vlm_mode, dict):
             mode = str(vlm_mode.get("vlm_mode") or "llama-cpp")
             gguf_name = str(vlm_mode.get("gguf_name") or "")
@@ -153,6 +160,7 @@ class MiniMaxRefSubject(io.ComfyNode):
             api_key = str(vlm_mode.get("api_key") or "")
             ollama_model = str(vlm_mode.get("ollama_model") or "")
             ollama_base_url = str(vlm_mode.get("ollama_base_url") or "")
+            strata_model = str(vlm_mode.get("strata_model") or "")
 
         subjects = []
         try:
@@ -217,6 +225,7 @@ class MiniMaxRefSubject(io.ComfyNode):
             "api_key": api_key,
             "ollama_model": ollama_model,
             "ollama_base_url": ollama_base_url,
+            "strata_model": strata_model,
         }
         config = {
             "opts": opts,
