@@ -43,14 +43,19 @@ function skillDisabled(s) {
 
 function toggle(s) {
   if (skillDisabled(s)) {
-    ElMessage.info("带脚本的技能仅 llama-server / Ollama 模式支持");
+    ElMessage.info("带脚本的技能仅 llama-server / Strata / Ollama 模式支持");
     return;
   }
-  const cur = new Set(state.value.selected);
-  if (cur.has(s.id)) cur.delete(s.id);
-  else cur.add(s.id);
-  state.value.selected = [...cur];
+  // 单选：再次点击已选技能取消选择
+  state.value.selected = state.value.selected.includes(s.id) ? [] : [s.id];
 }
+
+// 开启「技能必选」且未选择时：默认选中第一个可选技能
+watch(() => state.value.mustUseSkills, (v) => {
+  if (!v || state.value.selected.length) return;
+  const first = skills.value.find((s) => !skillDisabled(s));
+  if (first) state.value.selected = [first.id];
+});
 
 function confirm() {
   himo.createSession({
@@ -100,7 +105,7 @@ function confirm() {
         <el-switch v-model="state.mustUseSkills" />
       </div>
       <div v-if="state.mustUseSkills" class="mrd-himo-ns-tip">
-        开启后生成结果中被选技能必须出现（提示词生成场景建议开启）
+        开启后必须选择一个技能才能发送（未选择时自动选中第一个可选技能）
       </div>
     </div>
     <template #footer>

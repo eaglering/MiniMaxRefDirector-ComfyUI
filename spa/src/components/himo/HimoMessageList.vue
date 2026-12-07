@@ -27,20 +27,8 @@ function isJsonish(text) {
 <template>
   <div ref="boxRef" class="mrd-himo-msgs">
     <template v-if="session">
-      <!-- 待发送任务（提示词生成/增强等入口预置的 initialTask）：展示在对话最上面，
-           由用户点击「发送」才发给 LLM，不自动发出 -->
-      <div v-if="session.initialTask?.prompt && !session.taskSent" class="mrd-himo-pending">
-        <div class="mrd-himo-pending-head">
-          <span class="mrd-himo-pending-title">待发送任务（点击发送后才开始生成）</span>
-          <el-button
-            size="small"
-            type="primary"
-            :disabled="session.busy"
-            @click="himo.sendPendingTask(session.id)"
-          >发送</el-button>
-        </div>
-        <pre class="mrd-himo-pending-text">{{ session.initialTask.prompt }}</pre>
-      </div>
+      <!-- 待发送任务（提示词生成/增强等入口预置的 initialTask）由 composer 预填
+           进输入框，用户点击「发送」才发给 LLM，不在此处展示 -->
       <div v-for="m in session.messages" :key="m.id" class="mrd-himo-row" :class="`row-${m.role}`">
         <div v-if="m.role === 'system'" class="mrd-himo-sys">{{ m.text }}</div>
         <div v-else class="mrd-himo-bubble" :class="`bubble-${m.role}`">
@@ -52,7 +40,7 @@ function isJsonish(text) {
       <div v-if="session.busy" class="mrd-himo-row">
         <div class="mrd-himo-bubble bubble-assistant mrd-himo-waiting">思考中…</div>
       </div>
-      <div v-if="!session.messages.length && !(session.initialTask?.prompt && !session.taskSent)" class="mrd-himo-empty">
+      <div v-if="!session.messages.length" class="mrd-himo-empty">
         输入消息开始对话
       </div>
     </template>
@@ -81,7 +69,7 @@ function isJsonish(text) {
   to { opacity: 1; transform: none; }
 }
 .mrd-himo-bubble {
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-word;
@@ -124,33 +112,5 @@ function isJsonish(text) {
   justify-content: center;
   color: #4b5366;
   font-size: 12px;
-}
-.mrd-himo-pending {
-  flex: none;
-  border: 1px dashed rgba(108, 92, 231, 0.55);
-  border-radius: 10px;
-  background: rgba(108, 92, 231, 0.08);
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.mrd-himo-pending-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.mrd-himo-pending-title { font-size: 11px; color: #a78bfa; }
-.mrd-himo-pending-text {
-  margin: 0;
-  max-height: 160px;
-  overflow-y: auto;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: #c3c9d6;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: inherit;
 }
 </style>

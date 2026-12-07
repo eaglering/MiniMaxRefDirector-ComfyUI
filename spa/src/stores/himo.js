@@ -6,10 +6,33 @@ import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
 import { genId } from "../utils/media.js";
 import { useWorkspace } from "./workspace.js";
-import { himoAsk, deleteChatIds, isProxyMode, siteKeyOf, siteLabelOf } from "../utils/himoChannel.js";
+import { fetchSkillEnhanceContent, fetchSkillEnhances } from "../api/client.js";
+import { himoAsk, deleteChatIds, isProxyMode, scriptSkillsAllowed, siteKeyOf, siteLabelOf } from "../utils/himoChannel.js";
 
 function nowTime() {
   return new Date().toLocaleTimeString();
+}
+
+// 选中技能 md 内容缓存（key: `${sessionId}:${skillId}`；运行时缓存不落盘）
+const skillMdCache = new Map();
+
+// 单选技能 md 内容 → system 指令注入（无 doc 的纯 script 技能注入空串）
+async function resolveSkillMd(session) {
+  const sid = Array.isArray(session?.skills) && session.skills.length
+    ? String(session.skills[0] || "")
+    : "";
+  if (!sid) return "";
+  const key = `${session.id}:${sid}`;
+  if (skillMdCache.has(key)) return skillMdCache.get(key);
+  try {
+    const res = await fetchSkillEnhanceContent(sid);
+    const md = res?.success ? String(res.content || "") : "";
+    skillMdCache.set(key, md);
+    return md;
+  } catch (e) {
+    console.warn("[Himo] 技能文档读取失败：", sid, e);
+    return "";
+  }
 }
 
 function newSessionData(config = {}) {
@@ -100,14 +123,18 @@ export const useHimo = defineStore("himo", () => {
     return "";
   }
 
-  // 会话内一问一答（供初始任务与用户发送共用）
+  // 会话内一问一答（供初始任务与用户发送共用）；选中技能 md 注入 system
   async function askOnce(session, prompt, { system = "", expectJson = false } = {}) {
     session.busy = true;
     markDirty();
     try {
+      const skillMd = await resolveSkillMd(session);
+      const fullSystem = [system, skillMd]
+        .filter((x) => String(x || "").trim())
+        .join("\n\n");
       const r = await himoAsk(session, {
         prompt,
-        system,
+        system: fullSystem,
         expectJson,
         mode: effectiveMode(session),
       });
@@ -132,28 +159,52 @@ export const useHimo = defineStore("himo", () => {
     }
   }
 
-  // ---- 会话创建（initialTask 不自动发送：任务提示词展示在会话顶部待发送区，
-  //      由用户点击「发送」才发给 LLM） ----
+  // ---- 会话创建（initialTask 不自动发送：任务提示词由 composer 预填进输入框，
+  //      用户点击「发送」才发给 LLM） ----
   function createSession(config = {}) {
     const s = newSessionData(config);
     ws.himo.sessions.push(s);
     ws.himo.activeId = s.id;
     markDirty();
+    // 技能必选的会话：默认选中第一个可用技能（优先带 md 文档的，可注入指令）
+    if (s.mustUseSkills && !(s.skills || []).length) void ensureDefaultSkill(s);
     return s;
   }
 
-  // 初始任务：新建会话 / 切换 LLM 后由用户在会话顶部待发送区点击「发送」触发
-  //（不是用户手输的第一条消息，也不是自动发出）
+  // 必选技能默认选择：技能池首个「当前模式下可选」技能（优先 hasDoc）
+  async function ensureDefaultSkill(session) {
+    try {
+      const res = await fetchSkillEnhances();
+      const list = (res?.skills || [])
+        .filter((x) => !x.hasScript || scriptSkillsAllowed(effectiveMode(session)));
+      if ((session.skills || []).length) return; // 用户已手动选择则不覆盖
+      const first = list.find((x) => x.hasDoc) || list[0];
+      if (first) {
+        session.skills = [first.id];
+        markDirty();
+      }
+    } catch (e) {
+      console.error("[Himo] 必选技能默认选择失败：", e);
+    }
+  }
+
+  // 初始任务：新建会话后由 composer 把任务提示词预填进输入框，用户点击「发送」
+  // 触发（不是用户手输的第一条消息，也不是自动发出）
   async function sendInitialTask(session) {
     const task = session.initialTask;
     if (!task?.prompt || session.taskSent || session.busy) return;
     session.taskSent = true;
     markDirty();
-    // 任务提示词以用户消息入列（对话可追溯）；发送中展示在会话顶部
+    // 任务提示词以用户消息入列（对话可追溯）
     addMessage(session, "user", task.prompt);
+    // 勾选「全局提示词」的会话：全局提示词作为 system 约束（与 sendMessage 一致）
+    let system = String(task.system || "");
+    if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
+      system = `${system ? `${system}\n\n` : ""}【全局提示词】\n${ws.globalPrompt.trim()}`;
+    }
     try {
       await askOnce(session, task.prompt, {
-        system: String(task.system || ""),
+        system,
         expectJson: false,
       });
     } catch (e) {
@@ -174,6 +225,13 @@ export const useHimo = defineStore("himo", () => {
     if (!session || session.busy) return;
     const prompt = String(text || "").trim();
     if (!prompt) return;
+    // 输入框内容与待发送任务原文一致（composer 预填后直接点发送）：
+    // 按初始任务发送，避免同一提示词发两轮
+    if (session.initialTask?.prompt && !session.taskSent
+      && prompt === String(session.initialTask.prompt).trim()) {
+      await sendInitialTask(session);
+      return;
+    }
     // 初始任务尚未发出：用户第一条消息视为对初始任务的补充说明，先发初始任务
     if (session.initialTask?.prompt && !session.taskSent) {
       await sendInitialTask(session);

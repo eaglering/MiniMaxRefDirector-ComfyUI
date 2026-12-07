@@ -1,8 +1,7 @@
 <script setup>
 // Himo 对话精灵抽屉：宽度可拖拽（360-800px），组合 tab 条 / 消息区 / 输入区 /
-// 历史面板 / 新增会话配置弹窗；带回按钮（增强会话）浮动在消息区上方
+// 历史面板 / 新增会话配置弹窗；带回按钮在 HimoComposer 顶栏（与全局提示词同级）
 import { computed, ref } from "vue";
-import { ElMessage } from "element-plus";
 import { useHimo } from "../../stores/himo.js";
 import HimoSessionTabs from "./HimoSessionTabs.vue";
 import HimoMessageList from "./HimoMessageList.vue";
@@ -20,14 +19,6 @@ const visible = computed({
 });
 
 const session = computed(() => himo.activeSession);
-
-// ---- 带回（增强会话） ----
-function bringBack() {
-  if (!session.value) return;
-  if (himo.bringBack(session.value.id)) {
-    ElMessage.success("已把最后回复带回原提示词框");
-  }
-}
 
 const showNew = ref(false);
 const showHistory = ref(false);
@@ -53,16 +44,6 @@ function onNew() {
     <div class="mrd-himo-body">
       <HimoSessionTabs @new="onNew" @history="showHistory = !showHistory" />
       <div class="mrd-himo-stage">
-        <!-- 带回按钮（提示词增强会话，未使用时展示） -->
-        <button
-          v-if="session?.bringBack && !session?.bringBackUsed"
-          type="button"
-          class="mrd-himo-bringback"
-          @click="bringBack"
-        >
-          <el-icon :size="13"><Back /></el-icon>
-          带回结果
-        </button>
         <HimoMessageList :session="session" />
         <HimoHistoryPanel v-model="showHistory" />
       </div>
@@ -89,29 +70,6 @@ function onNew() {
   border-radius: 12px;
   overflow: hidden;
   background: #10131b;
-}
-.mrd-himo-bringback {
-  position: absolute;
-  top: 10px;
-  right: 14px;
-  z-index: 10;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 12px;
-  border: none;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #6c5ce7, #4d6bfe);
-  color: #fff;
-  font-size: 12px;
-  cursor: pointer;
-  box-shadow: 0 4px 14px rgba(108, 92, 231, 0.45);
-  animation: mrd-himo-in 0.22s ease;
-}
-.mrd-himo-bringback:hover { box-shadow: 0 4px 18px rgba(108, 92, 231, 0.7); }
-@keyframes mrd-himo-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: none; }
 }
 </style>
 
