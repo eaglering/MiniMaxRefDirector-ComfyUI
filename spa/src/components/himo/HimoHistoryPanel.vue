@@ -34,21 +34,37 @@ function restore(s) {
   visible.value = false;
 }
 
-async function remove(s) {
+function remove(s) {
   const ids = Object.keys(s.chatIds || {}).length;
-  try {
-    await ElMessageBox.confirm(
-      ids
-        ? `删除会话记录将同时删除其关联的 ${ids} 个站点会话（按各自站点归属），删除后不可恢复。继续？`
-        : "删除该历史会话记录？",
-      "删除历史会话",
-      { type: "warning", confirmButtonText: "删除", cancelButtonText: "取消" }
-    );
-  } catch {
-    return;
-  }
-  await himo.deleteSession(s.id);
-  ElMessage.success("已删除");
+  ElMessageBox.confirm(
+    ids
+      ? `删除会话记录将同时删除其关联的 ${ids} 个站点会话（按各自站点归属），删除后不可恢复。继续？`
+      : "删除该历史会话记录？",
+    "删除历史会话",
+    {
+      type: "warning",
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+      // 同步删除：确认后按钮保持 loading，站点会话删除完成才关闭提示框
+      beforeClose: async (action, instance, done) => {
+        if (action !== "confirm") {
+          done();
+          return;
+        }
+        instance.confirmButtonLoading = true;
+        instance.confirmButtonText = "删除中…";
+        try {
+          await himo.deleteSession(s.id);
+          ElMessage.success("已删除");
+        } catch (e) {
+          ElMessage.error(`删除失败：${e?.message || e}`);
+        } finally {
+          instance.confirmButtonLoading = false;
+          done();
+        }
+      },
+    }
+  ).catch(() => {});
 }
 </script>
 

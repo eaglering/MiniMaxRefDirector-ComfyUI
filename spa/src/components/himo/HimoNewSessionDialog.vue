@@ -1,11 +1,12 @@
 <script setup>
-// 新增会话配置：会话标题 / 可用 skills（默认全部，script 类按模式置灰）/
-// 是否必须使用 skills
+// 新增会话配置：会话标题 / LLM（可选，选定后该会话锁定不可切换）/
+// 可用 skills（默认全部，script 类按模式置灰）/ 是否必须使用 skills
 import { computed, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { fetchSkillEnhances } from "../../api/client.js";
 import { useHimo } from "../../stores/himo.js";
 import { scriptSkillsAllowed } from "../../utils/himoChannel.js";
+import { LLM_MODES } from "../../utils/llm.js";
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -14,15 +15,19 @@ const props = defineProps({
 const emit = defineEmits(["update:modelValue"]);
 
 const himo = useHimo();
-const wsMode = computed(() => himo.effectiveMode(himo.activeSession) || "deepseek-proxy");
 
 const visible = computed({
   get: () => props.modelValue,
   set: (v) => emit("update:modelValue", v),
 });
 
-const state = ref({ title: "", mustUseSkills: false, selected: [] });
+const state = ref({ title: "", llmMode: "", mustUseSkills: false, selected: [] });
 const skills = ref([]);
+
+// script 技能可用性按「会话生效模式」判定：选定了 LLM 用选定值，否则当前全局
+const effMode = computed(() =>
+  state.value.llmMode || himo.effectiveMode(himo.activeSession) || "deepseek-proxy"
+);
 
 onMounted(async () => {
   try {
@@ -34,11 +39,11 @@ onMounted(async () => {
 });
 
 watch(visible, (v) => {
-  if (v) state.value = { title: "", mustUseSkills: false, selected: [] };
+  if (v) state.value = { title: "", llmMode: "", mustUseSkills: false, selected: [] };
 });
 
 function skillDisabled(s) {
-  return !!(s.hasScript && !scriptSkillsAllowed(wsMode.value));
+  return !!(s.hasScript && !scriptSkillsAllowed(effMode.value));
 }
 
 function toggle(s) {
@@ -62,6 +67,9 @@ function confirm() {
     title: state.value.title.trim() || "新会话",
     skills: state.value.selected,
     mustUseSkills: state.value.mustUseSkills,
+    // 显式选定 LLM：会话锁定该设置，聊天中不可切换；留空 = 跟随全局
+    mode: state.value.llmMode,
+    modeLocked: !!state.value.llmMode,
   });
   visible.value = false;
 }
@@ -79,6 +87,20 @@ function confirm() {
       <div class="mrd-himo-ns-field">
         <div class="mrd-himo-ns-label">会话标题</div>
         <el-input v-model="state.title" placeholder="例如：故事分镜讨论" maxlength="30" />
+      </div>
+      <div class="mrd-himo-ns-field">
+        <div class="mrd-himo-ns-label">
+          LLM 设置
+          <span class="mrd-himo-ns-hint">选定后该会话锁定此 LLM（不可在聊天中切换）；默认跟随全局设置</span>
+        </div>
+        <el-select v-model="state.llmMode" placeholder="跟随全局设置" clearable>
+          <el-option
+            v-for="m in LLM_MODES"
+            :key="m.value"
+            :label="m.label"
+            :value="m.value"
+          />
+        </el-select>
       </div>
       <div class="mrd-himo-ns-field">
         <div class="mrd-himo-ns-label">

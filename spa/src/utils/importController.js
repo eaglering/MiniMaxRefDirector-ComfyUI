@@ -1,0 +1,712 @@
+// ===== 统一任务控制器（全局单例）：分镜导入 / 生成提示词共用 =====
+// 任务列表由调用方经 configureImport({ taskList }) 推入（每项含 key/label/hint
+// 及可选技能文档列表 docs 或技能文档分类 docCategory），HimoTaskList 仅按配置
+// 渲染 timeline；点击执行由本控制器按 runner 分派（导入步骤 / 生成提示词）。
+// - 导入步骤能力与原弹窗完全一致（proxy 网页桥接 / 服务端 generateText）
+// - 执行成功经 setImportSyncHandler 注册的回调写入导演台（Storyboard.vue 注册）
+// - 发送提示词与回复镜像进 Himo 会话（剥离思考过程）；全局提示词由配置决定展示
+import { reactive, ref } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { useWorkspace } from "../stores/workspace.js";
+import { useHimo } from "../stores/himo.js";
+import { fetchSkillDocs, fetchSkillDoc } from "../api/client.js";
+import { deepseekAttempt, deepseekCancel, PROXY_SITES } from "./llm.js";
+import {
+  IMPORT_STEPS,
+  buildSyncPayload,
+  cleanupImportSessions,
+  createImportState,
+  createImportToken,
+  runAudioStep,
+  runFirstframeStep,
+  runH3Step,
+  runOutlineStep,
+  runStoryboardStep,
+  runSubjectsStep,
+} from "./deepseekImport.js";
+import { ensureImportSession, registerImportClose, setImportContext } from "./himoImportBridge.js";
+
+// 故事正文分片大小（与 deepseekImport 内部一致，仅用于提示文案）
+const STORY_CHUNK_SIZE = 4000;
+
+// ---- 响应式状态（模块级单例；HimoTaskList 与入口弹窗共享） ----
+const stepState = reactive({}); // key → { status, synced, summary }
+// 每个 task 独立的技能文档选择（来自 configureImport 推入的 docs / docCategory）
+const taskDocs = reactive({}); // key → [{ id, title, key, category }]
+const taskSelectedDocs = reactive({}); // key → [docId]（多选）
+const logs = ref([]);
+const runningStep = ref("");
+const runError = ref("");
+const stateRef = ref(null); // ImportState（站点会话 / 大纲 / 分镜缓存）
+const tokenRef = ref(null);
+const storyboardSynced = ref(false);
+const autoRunning = ref(false);
+const autoCancelled = ref(false);
+const elapsed = ref(0);
+const stageText = ref("");
+const debugTail = ref([]);
+// H3 回复解析失败决策对话框（HimoTaskList 渲染）
+const h3Fail = reactive({ visible: false, info: null, resolve: null });
+
+// 统一任务配置（由 configureImport 设置）
+const config = reactive({
+  site: "", // 空 = 服务端 LLM 模式
+  mode: "", // 空 = 跟随全局 LLM
+  llm: null, // 服务端 LLM 配置快照（generateText 用）
+  sessionId: "", // 站点会话 id（导入步骤使用）
+  himoSessionId: "", // Himo 任务会话 id（由 configureImport 创建/绑定）
+  prompt: "", // 通用输入（故事正文 / 生成提示词描述）
+  cdp: "",
+  taskList: [], // [{ key, label, hint, docs?, docCategory?, runner? }]
+  useGlobalPrompt: false, // 是否展示 / 注入全局提示词
+  subject: null,
+  getPrompt: null, // 实时读取输入字段（生成场景取最新值）
+  onBringBack: null,
+  kind: "", // "generate" = 生成提示词（由 configureImport 创建会话）
+});
+
+let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
+
+export function setImportSyncHandler(fn) {
+  onSync = typeof fn === "function" ? fn : null;
+}
+// 每个 task 的技能文档多选（同一 task 可选多个文档，任务之间互不影响）
+export function selectTaskDoc(key, id) {
+  const arr = Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key] : (taskSelectedDocs[key] = []);
+  const idx = arr.indexOf(id);
+  if (idx >= 0) arr.splice(idx, 1);
+  else arr.push(id);
+}
+export function getImportState() {
+  return stateRef.value;
+}
+
+// {{key}} 占位符替换（命中替换，未提供清空）
+function fillTemplate(tpl, vars) {
+  return String(tpl).replace(/\{\{(\w+)\}\}/g, (m, key) =>
+    key in vars ? String(vars[key] ?? "") : ""
+  );
+}
+
+// 解析任务可选技能文档：docs 可为文档标题 / 文档对象；docCategory 为分类名
+async function resolveTaskDocs(task) {
+  const explicit = Array.isArray(task.docs) ? task.docs : [];
+  const objects = explicit.filter((x) => x && typeof x === "object" && x.id);
+  const titles = explicit.filter((x) => typeof x === "string" && x.trim());
+  if (task.docCategory) {
+    try {
+      const res = await fetchSkillDocs(String(task.docCategory));
+      return res?.docs || [];
+    } catch (e) {
+      console.error("[importController] 技能文档分类加载失败", e);
+      return [];
+    }
+  }
+  if (titles.length) {
+    try {
+      const res = await fetchSkillDocs();
+      const all = res?.docs || [];
+      for (const t of titles) {
+        const hit = all.find((d) =>
+          d.title === t || String(d.title || "").includes(t) || d.key === t
+        );
+        if (hit && !objects.some((x) => String(x.id) === String(hit.id))) objects.push(hit);
+      }
+    } catch (e) {
+      console.error("[importController] 技能文档列表加载失败", e);
+    }
+  }
+  return objects;
+}
+
+// 当前输入（生成场景实时读取来源字段）
+function currentPrompt() {
+  return String((typeof config.getPrompt === "function" ? config.getPrompt() : config.prompt) || "").trim();
+}
+
+// 本任务所选技能文档（多选）的 md 内容 → system 指令（变量模板填充）
+async function resolveTaskSystem(task, prompt) {
+  const docs = taskDocs[task.key] || [];
+  const selected = taskSelectedDocs[task.key] || [];
+  let md = "";
+  for (const id of selected) {
+    const d = docs.find((x) => String(x.id) === String(id));
+    if (!d) continue;
+    let content = String(d.content || "");
+    if (!content) {
+      try {
+        const res = await fetchSkillDoc({ id: d.id });
+        if (res?.success) content = String(res?.doc?.content || "");
+      } catch (e) {
+        console.warn("[importController] 技能文档读取失败", e);
+      }
+    }
+    if (!content.trim()) continue;
+    md += (md ? "\n\n" : "") + fillTemplate(content, {
+      description: prompt,
+      retention: config.subject?.retention || "",
+      type: config.subject?.type || "",
+      duration: "",
+    });
+  }
+  return md;
+}
+
+// 当前任务会话（配置指定优先；兼容旧的「导入专用会话」查找）
+function taskSession(himo) {
+  return himo.sessions.find((x) => x.id === config.himoSessionId && !x.archived)
+    || himo.sessions.find((x) => x.kind === "import" && !x.archived)
+    || himo.sessions.find((x) => x.kind === "generate" && !x.archived);
+}
+
+// 关键日志镜像写入 Himo 任务会话（system 提示；运行时调用，pinia 已就绪）
+function logToHimo(level, msg) {
+  try {
+    const himo = useHimo();
+    const s = taskSession(himo);
+    if (s) himo.addMessage(s, "system", msg);
+  } catch { /* pinia 未就绪 / 会话不存在时静默 */ }
+}
+
+// 发送/回复镜像写入 Himo 任务会话（用户消息 + 助手回复，对话可追溯；
+// 超长内容截断展示，原文已完整发送到站点会话）
+const MIRROR_MAX = 6000;
+function mirrorToHimo(role, text) {
+  try {
+    const himo = useHimo();
+    const s = taskSession(himo);
+    if (!s) return;
+    let t = String(text || "");
+    if (t.length > MIRROR_MAX) {
+      t = `${t.slice(0, MIRROR_MAX)}\n…（已完整发送到站点会话，共 ${String(text).length} 字）`;
+    }
+    himo.addMessage(s, role, t);
+  } catch { /* 镜像失败不阻塞导入 */ }
+}
+
+function addLog(level, msg) {
+  logs.value.push({ level, msg, time: new Date().toLocaleTimeString() });
+  logToHimo(level, msg);
+}
+
+/**
+ * 统一任务配置（导入弹窗「下一步」/ 生成提示词按钮共用；重置既有步骤状态）。
+ * taskList: [{ key, label, hint, docs?（技能文档标题/对象列表）, docCategory?（分类名）,
+ *              runner?（"generate" = 生成提示词任务） }]
+ * kind="generate" 时由本函数创建 Himo 会话、注册带回回调并打开抽屉。
+ */
+export function configureImport({
+  site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
+  taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
+  onBringBack = null, title = "", kind = "", modeLocked = true,
+} = {}) {
+  const effMode = String(mode || useWorkspace().llm.mode || "");
+  config.site = String(site || PROXY_SITES[effMode] || "");
+  config.mode = String(mode || "");
+  config.llm = llm ? { ...llm } : { ...useWorkspace().llm, mode: effMode };
+  config.sessionId = String(sessionId || "");
+  config.prompt = String(prompt || "").trim();
+  config.cdp = String(cdpEndpoint || "").trim();
+  config.useGlobalPrompt = !!useGlobalPrompt;
+  config.subject = subject || null;
+  config.getPrompt = typeof getPrompt === "function" ? getPrompt : null;
+  config.onBringBack = typeof onBringBack === "function" ? onBringBack : null;
+  config.kind = String(kind || "");
+  resetRun();
+  config.taskList = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
+  // 可选技能文档池（配置阶段解析；HimoTaskList 仅渲染结果）
+  for (const task of config.taskList) {
+    taskDocs[task.key] = [];
+    taskSelectedDocs[task.key] = [];
+    void resolveTaskDocs(task).then((docs) => {
+      if (!config.taskList.some((t) => t.key === task.key)) return;
+      taskDocs[task.key] = docs || [];
+      // 生成提示词任务默认选中第一个技能文档（可改选 / 多选 / 取消）
+      if (task.runner === "generate" && docs?.length && !(taskSelectedDocs[task.key] || []).length) {
+        taskSelectedDocs[task.key] = [docs[0].id];
+      }
+    });
+  }
+  // 统一在此创建 / 绑定 Himo 任务会话并打开抽屉（导入 / 生成提示词同一入口）：
+  // - 生成提示词：每次新建会话；LLM 显式指定才锁定
+  // - 分镜导入：复用水未关闭的导入会话（全程一个对话），LLM 锁定为所选模式
+  try {
+    const himo = useHimo();
+    let s;
+    if (config.kind === "generate") {
+      s = himo.createSession({
+        title: title || "生成提示词",
+        kind: "generate",
+        mode: config.mode,
+        modeLocked: !!config.mode && !!modeLocked,
+        useGlobalPrompt: config.useGlobalPrompt,
+        bringBack: !!config.onBringBack,
+      });
+      if (config.onBringBack) himo.registerCallbacks(s.id, { onBringBack: config.onBringBack });
+    } else {
+      s = ensureImportSession({ mode: config.mode, modeLocked: !!modeLocked });
+      registerImportClose(s.id);
+    }
+    config.himoSessionId = String(s.id || "");
+    himo.activeId = config.himoSessionId;
+    himo.drawerVisible = true;
+  } catch (e) {
+    console.error("[importController] 创建 Himo 任务会话失败", e);
+    ElMessage.error(`创建 Himo 会话失败：${e?.message || e}`);
+  }
+  setImportContext({ getState: () => stateRef.value, log: logToHimo });
+}
+
+function resetRun() {
+  for (const k of Object.keys(stepState)) delete stepState[k];
+  for (const k of Object.keys(taskDocs)) delete taskDocs[k];
+  for (const k of Object.keys(taskSelectedDocs)) delete taskSelectedDocs[k];
+  logs.value = [];
+  runError.value = "";
+  debugTail.value = [];
+  runningStep.value = "";
+  storyboardSynced.value = false;
+  stateRef.value = null;
+  autoRunning.value = false;
+  autoCancelled.value = false;
+}
+
+function stepOf(key) {
+  if (!stepState[key]) stepState[key] = { status: "idle", synced: false, summary: "" };
+  return stepState[key];
+}
+
+const STEP_RUNNERS = {
+  outline: (state, ctx) => runOutlineStep(state, ctx),
+  storyboard: (state, ctx) => runStoryboardStep(state, ctx),
+  subjects: (state, ctx) => runSubjectsStep(state, ctx),
+  firstframe: (state, ctx) => runFirstframeStep(state, ctx),
+  audio: (state, ctx) => runAudioStep(state, ctx),
+  h3: (state, ctx) => runH3Step(state, ctx),
+};
+
+function canRun(task) {
+  const key = typeof task === "string" ? task : task?.key;
+  if (runningStep.value) return false;
+  if (typeof task === "object" && task?.runner === "generate") return !!currentPrompt();
+  const st = (k) => stepState[k]?.status;
+  if (key === "storyboard" || key === "subjects" || key === "audio") return st("outline") === "done";
+  // 首帧 / H3 均按分镜序号回写，必须已有分镜写入导演台
+  if (key === "firstframe" || key === "h3") return st("storyboard") === "done" && storyboardSynced.value;
+  return true;
+}
+
+function runHint(task) {
+  const key = typeof task === "string" ? task : task?.key;
+  if (runningStep.value) return "有步骤执行中";
+  if (autoRunning.value) return "一键导入进行中";
+  if (typeof task === "object" && task?.runner === "generate") {
+    return currentPrompt() ? "点击执行：按所选技能文档生成并写回来源字段" : "请先填写描述";
+  }
+  const st = (k) => stepState[k]?.status;
+  if ((key === "storyboard" || key === "subjects" || key === "audio") && st("outline") !== "done")
+    return "请先执行「故事大纲」";
+  if (key === "firstframe" || key === "h3") {
+    if (st("storyboard") !== "done") return "请先执行「分镜设计」";
+    if (!storyboardSynced.value) return "分镜尚未写入导演台（执行成功会自动写入）";
+  }
+  if (key === "outline") {
+    return !config.site && !config.prompt
+      ? "服务端 LLM 模式请先在导入入口填写故事正文"
+      : "大纲仅缓存，作为后续步骤输入，不写入导演台";
+  }
+  return "";
+}
+
+// ---- 已用时 / 阶段轮询（让「长时间等待」可见） ----
+let elapsedTimer = null;
+let stageTimer = null;
+const STAGE_LABELS = {
+  queued: "已排队",
+  tab_ready: "已连接站点标签页",
+  tab_alive: "已确保页面可见（小窗）",
+  go_home: "正在回到首页开新会话",
+  home_ready: "已回到首页",
+  navigating: "正在打开会话页面",
+  nav_done: "会话页面已就绪",
+  content_ready: "页面脚本已就绪",
+  content_stale: "页面脚本过旧，已刷新",
+  input_probe: "等待输入框就绪",
+  write_start: "正在写入输入框",
+  write_done: "写入完成，核对回读",
+  enter_sent: "已回车提交",
+  sent_check: "核对用户消息是否出现",
+  send_retry: "重试发送（点击发送按钮）",
+  send_ok: "已确认消息出现在页面，等待回复",
+  stream_start: "回复生成中",
+  stream_done: "回复生成完毕",
+  replied: "已取回回复",
+  reply_via_sse: "已取回回复（SSE 通道）",
+  reply_via_dom: "已取回回复（DOM 兜底）",
+  reply_not_json_yet: "回复未含 JSON，等待更完整正文",
+  reply_not_json_timeout: "回复始终不含 JSON，交由前端追问",
+  reply_error: "调用失败",
+  no_signal: "90s 内无回复信号",
+  no_input: "未找到输入框",
+  write_failed: "写入输入框失败",
+  send_failed: "发送失败",
+  timeout: "等待超时",
+  cancelled: "已取消",
+  exception: "页面执行异常",
+};
+
+function startElapsed() {
+  elapsed.value = 0;
+  stageText.value = "";
+  clearInterval(elapsedTimer);
+  elapsedTimer = setInterval(() => {
+    elapsed.value += 1;
+  }, 1000);
+  clearInterval(stageTimer);
+  stageTimer = setInterval(async () => {
+    try {
+      const d = await deepseekAttempt();
+      const stages = (d && d.lastAttempt && d.lastAttempt.stages) || [];
+      const last = stages[stages.length - 1];
+      if (last) stageText.value = STAGE_LABELS[last.stage] || last.stage;
+      else if (d && d.version) stageText.value = `扩展 v${d.version}（暂无阶段上报）`;
+      debugTail.value = (d && d.debugTail) || [];
+    } catch {
+      // 忽略轮询失败
+    }
+  }, 3000);
+}
+
+function stopElapsed() {
+  clearInterval(elapsedTimer);
+  elapsedTimer = null;
+  clearInterval(stageTimer);
+  stageTimer = null;
+}
+
+// ---- H3 回复解析失败决策对话框（不自动追问，防站点风控封号） ----
+function askH3Fail(info) {
+  return new Promise((resolve) => {
+    h3Fail.info = info;
+    h3Fail.resolve = resolve;
+    h3Fail.visible = true;
+  });
+}
+function h3FailDecide(decision) {
+  h3Fail.visible = false;
+  const resolve = h3Fail.resolve;
+  h3Fail.resolve = null;
+  h3Fail.info = null;
+  if (resolve) resolve(decision);
+}
+function h3FailClosed() {
+  if (h3Fail.resolve) h3FailDecide("skip");
+}
+
+function summarize(key, result) {
+  if (key === "outline") {
+    // 正文模式（故事导入）：无大纲 JSON，展示导入结果；会话模式展示大纲摘要
+    if (config.prompt) {
+      const cid = stateRef.value ? String(stateRef.value.sessionId || "") : "";
+      return cid ? `故事已导入（会话 ${cid.slice(0, 8)}…）` : "故事已导入";
+    }
+    const o = result || {};
+    return `${o.title || "(未命名)"} · 主体 ${(o.subjects || []).length} · 场景 ${(o.scenes || []).length}`;
+  }
+  if (key === "storyboard") return `${(result || []).length} 个镜头`;
+  if (key === "subjects") return `${(result || []).length} 个主体`;
+  if (key === "firstframe") return `更新 ${(result || []).length} 个镜头的帧提示词`;
+  if (key === "audio") return `${(result || []).length} 条音频`;
+  if (key === "h3") return `${(result || []).length} 个镜头已转 H3 提示词`;
+  return "";
+}
+
+// 生成提示词任务：所选技能文档（多选）模板 + 描述 → LLM → 写回来源字段
+async function runGenerateTask(task) {
+  const himo = useHimo();
+  const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
+  if (!session) {
+    ElMessage.warning("Himo 任务会话不存在，请重新点击生成提示词");
+    return;
+  }
+  const prompt = currentPrompt();
+  if (!prompt) {
+    ElMessage.warning(task.emptyHint || "请先填写描述");
+    return;
+  }
+  runningStep.value = task.key;
+  const st = stepOf(task.key);
+  st.status = "running";
+  st.summary = "";
+  runError.value = "";
+  startElapsed();
+  try {
+    let system = await resolveTaskSystem(task, prompt);
+    // 配置决定会话是否展示 / 注入全局提示词
+    const gp = (useWorkspace().globalPrompt || "").trim();
+    if (config.useGlobalPrompt && gp) {
+      system = `${system ? `${system}\n\n` : ""}【全局提示词】\n${gp}`;
+    }
+    // 发送内容与回复入列（askOnce 内部：用户消息 + 剥离思考的回复）
+    await himo.askOnce(session, prompt, { system, expectJson: false });
+    const ok = himo.bringBack(session.id);
+    st.status = ok ? "done" : "error";
+    const names = (taskSelectedDocs[task.key] || [])
+      .map((id) => (taskDocs[task.key] || []).find((d) => String(d.id) === String(id))?.title)
+      .filter(Boolean);
+    st.summary = ok
+      ? `已写回来源字段${names.length ? `（技能：${names.join("、")}）` : ""}`
+      : "生成完成但未能写回（无可用回复）";
+  } catch (e) {
+    st.status = "error";
+    runError.value = e?.message || String(e);
+    addLog("error", runError.value);
+  } finally {
+    runningStep.value = "";
+    stopElapsed();
+  }
+}
+
+// 单步执行入口（任务列表点击）：守卫后按 runner 分派
+async function runStep(step) {
+  if (autoRunning.value || runningStep.value) return;
+  if (!canRun(step)) return;
+  if (step.runner === "generate") {
+    await runGenerateTask(step);
+    return;
+  }
+  if (!config.site && step.key === "outline" && !config.prompt) return;
+  await execStep(step);
+}
+
+// 真实执行（单步与一键导入共用；前置校验由调用方保证）
+async function execStep(step) {
+  const key = step.key;
+  if (!stateRef.value) {
+    const ws = useWorkspace();
+    const segs = ws.timeline.segments || [];
+    const fps = ws.widgets.frame_rate || 24;
+    const digest = segs.length
+      ? segs
+          .map(
+            (s, i) =>
+              `${i + 1}. [约${Math.round((s.length || 0) / fps)}s] ${(
+                s.prompt || s.h3PromptJson?.summary || ""
+              ).slice(0, 60)}`
+          )
+          .join("\n")
+      : "（当前时间线为空）";
+    stateRef.value = createImportState({
+      cdpEndpoint: config.cdp,
+      site: config.site,
+      llm: config.llm || { ...ws.llm },
+      sessionId: config.sessionId,
+      timelineDigest: digest,
+      frameRate: fps,
+      existingSubjects: ws.subjects.subjects || [],
+      storyText: config.prompt,
+    });
+    // 发送/回复镜像：导入过程（提示词 / 故事分片 / 回复）展示在 Himo 会话内
+    stateRef.value.mirror = {
+      user: (t) => mirrorToHimo("user", t),
+      assistant: (t) => mirrorToHimo("assistant", t),
+    };
+  }
+  // 本步骤所选技能文档（任务行技能按钮，多选）的 md → system 注入本步骤全部 LLM 调用
+  const state0 = stateRef.value;
+  state0.systemExtra = await resolveTaskSystem(step, config.prompt);
+  if (config.prompt && key === "outline") {
+    addLog("info", "故事导入模式：将忽略所选会话，自动新建会话分片注入全文（后续步骤在此会话内继续）");
+  }
+  const state = stateRef.value;
+  const token = createImportToken();
+  tokenRef.value = token;
+  runningStep.value = key;
+  const st = stepOf(key);
+  st.status = "running";
+  runError.value = "";
+  startElapsed();
+  try {
+    const result = await STEP_RUNNERS[key](state, { token, onLog: addLog, askH3Fail });
+    st.status = "done";
+    st.synced = false;
+    st.summary = summarize(key, result);
+    // 执行成功即自动写入导演台（大纲仅缓存，作为后续步骤输入）
+    await autoSync(key, step);
+  } catch (e) {
+    st.status = "error";
+    runError.value = e.message || String(e);
+    addLog("error", runError.value);
+  } finally {
+    runningStep.value = "";
+    stopElapsed();
+    tokenRef.value = null;
+  }
+}
+
+// 执行成功后自动写入导演台（大纲仅缓存不写入；分镜重复写入前确认，避免追加重复镜头）
+async function autoSync(key, step) {
+  if (key === "outline") return; // 大纲仅缓存，作为后续步骤输入
+  if (!stateRef.value) return;
+  if (key === "storyboard" && storyboardSynced.value) {
+    try {
+      await ElMessageBox.confirm(
+        "分镜已写入过一次。重新执行后将把本次缓存的全部分镜作为新分镜追加到时间线（可能产生重复镜头）。继续？",
+        "重复写入确认",
+        { type: "warning", confirmButtonText: "继续追加", cancelButtonText: "取消" }
+      );
+    } catch {
+      addLog("warn", "已取消写入：分镜仅缓存，可稍后手动处理");
+      return;
+    }
+  }
+  const payload = buildSyncPayload(stateRef.value, key);
+  if (!payload) return;
+  if (onSync) {
+    onSync(payload);
+  } else {
+    addLog("warn", "导演台写入回调未注册（仅在分镜页面导入时可用），结果仅缓存");
+  }
+  stepOf(key).synced = true;
+  if (key === "storyboard") {
+    storyboardSynced.value = true;
+    stepOf("firstframe").synced = false;
+  }
+  addLog("success", `「${step.label}」已自动写入导演台`);
+}
+
+async function cleanupSessions() {
+  if (!config.site) {
+    ElMessage.info("服务端 LLM 模式无站点会话，无需清理");
+    return;
+  }
+  if (!stateRef.value || !stateRef.value.createdSessions.length) {
+    ElMessage.info("本次导入尚未新建会话（大纲复用你选定的会话）");
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `删除本次导入新建的 ${stateRef.value.createdSessions.length} 个会话？删除后不可恢复。`,
+      "清理会话",
+      { type: "warning", confirmButtonText: "删除", cancelButtonText: "保留" }
+    );
+  } catch {
+    return;
+  }
+  const n = await cleanupImportSessions(stateRef.value, addLog);
+  ElMessage.success(n ? `已清理 ${n} 个会话` : "没有会话被删除（见日志）");
+}
+
+async function cancelStep() {
+  if (tokenRef.value) tokenRef.value.cancelled = true;
+  addLog("warn", "已请求取消，正在中止当前请求…");
+  try {
+    const n = await deepseekCancel();
+    addLog("warn", `已向后端发送取消${n ? "，正在中止当前网页会话任务" : "（当前无进行中任务）"}`);
+  } catch {
+    addLog("warn", "取消指令发送失败，将在当前请求结束后中止");
+  }
+}
+
+// ---- 一键导入：自动依次执行全部步骤 ----
+// 步骤间随机等待 2-6 秒模拟人为操作节奏，降低站点风控风险；
+// 任一步失败（或用户取消）立即停止，失败原因/原文见日志。
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function interruptibleSleep(ms) {
+  const step = 200;
+  for (let t = 0; t < ms; t += step) {
+    if (autoCancelled.value) return true;
+    await sleepMs(step);
+  }
+  return autoCancelled.value;
+}
+
+async function runAllSteps() {
+  if (runningStep.value || autoRunning.value) return;
+  if (!config.site && !config.prompt) {
+    ElMessage.warning("服务端 LLM 模式请先在导入入口填写故事正文");
+    return;
+  }
+  autoRunning.value = true;
+  autoCancelled.value = false;
+  addLog("info", `一键导入开始：将依次执行 ${config.taskList.length} 个步骤，步骤间随机等待 2-6 秒模拟人为节奏`);
+  try {
+    for (const step of config.taskList) {
+      // 已完成的步骤直接跳过（不重新生成；需要重跑某一步时点击该步骤）
+      if (stepState[step.key]?.status === "done") {
+        addLog("info", `「${step.label}」已完成，一键导入跳过该步`);
+        continue;
+      }
+      const delay = 2000 + Math.floor(Math.random() * 4000); // 2-6s 随机
+      addLog("info", `等待 ${Math.round(delay / 1000)}s 后执行「${step.label}」…`);
+      if (await interruptibleSleep(delay)) {
+        addLog("warn", "一键导入已取消");
+        return;
+      }
+      await execStep(step);
+      if (stepOf(step.key).status !== "done") {
+        addLog("warn", `「${step.label}」未成功，一键导入已停止（原因见日志，确认后可点击该步骤重新执行）`);
+        return;
+      }
+    }
+    addLog("success", "一键导入完成：全部步骤已执行并写入导演台");
+  } finally {
+    autoRunning.value = false;
+    autoCancelled.value = false;
+  }
+}
+
+// 取消：步骤执行中 → 中止当前请求；步骤间等待 → 直接停止整批
+async function cancelRun() {
+  if (autoRunning.value && !runningStep.value) {
+    autoCancelled.value = true;
+    addLog("warn", "已请求取消一键导入（当前处于步骤间等待）");
+    return;
+  }
+  autoCancelled.value = true;
+  await cancelStep();
+}
+
+function stepBadge(st) {
+  if (st.status === "running") return { text: "执行中", cls: "running" };
+  if (st.status === "error") return { text: "失败", cls: "error" };
+  if (st.status === "done" && st.synced) return { text: "已写入", cls: "synced" };
+  if (st.status === "done" || st.status === "warn") return { text: "已完成", cls: "done" };
+  return { text: "未执行", cls: "idle" };
+}
+
+// 兼容旧调用：正文模式下步骤标签/提示改为「故事导入」语义（配置已预置时优先用配置）
+function stepLabel(st) {
+  if (st.key === "outline" && config.prompt) return "故事导入";
+  return st.label;
+}
+function stepHint(st) {
+  if (st.key === "outline" && config.prompt) {
+    const chunks = Math.max(1, Math.ceil(config.prompt.length / STORY_CHUNK_SIZE));
+    return `自动新建会话，${chunks} 条消息分片注入全文即完成（后续步骤在此会话内继续）`;
+  }
+  if (st.key === "storyboard" && config.prompt) {
+    return "在故事会话内依据全文做分镜设计（不再依赖大纲）";
+  }
+  return st.hint;
+}
+
+function hhmmss(ts) {
+  const d = new Date(Number(ts) || Date.now());
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export {
+  // 状态
+  stepState, logs, runningStep, runError, storyboardSynced,
+  autoRunning, autoCancelled, elapsed, stageText, debugTail, h3Fail,
+  taskDocs, taskSelectedDocs,
+  config as importConfig,
+  // 步骤
+  IMPORT_STEPS, canRun, runHint, runStep, runAllSteps, cancelRun,
+  cleanupSessions, stepBadge, stepLabel, stepHint, hhmmss,
+  // H3 失败决策
+  askH3Fail, h3FailDecide, h3FailClosed,
+};

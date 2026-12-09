@@ -8,10 +8,13 @@ import { useWorkspace } from "../../stores/workspace.js";
 import { useHimo } from "../../stores/himo.js";
 import { useSplitterMemory } from "../../utils/splitter.js";
 import { buildWebChatH3System, parseH3Lenient } from "../../utils/llm.js";
-import { addSkillDict, addSkillCategory, fetchSkillEnhances, fetchSkillNotes } from "../../api/client.js";
+import { addSkillDict, addSkillCategory, fetchSkillNotes } from "../../api/client.js";
 import { framesToSeconds } from "../../utils/media.js";
 import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import PromptEditor from "../common/PromptEditor.vue";
+import { configureImport } from "../../utils/importController.js";
+import { LLM_MODES } from "../../utils/llm.js";
+import { ArrowDown, CaretBottom } from "@element-plus/icons-vue";
 
 const props = defineProps({
   segment: { type: Object, required: true },
@@ -19,39 +22,30 @@ const props = defineProps({
 const ws = useWorkspace();
 const himo = useHimo();
 
-// ---- 提示词增强：在 Himo 新增会话中完成（带回按钮把最后回复写回原提示词框） ----
-async function openEnhance() {
-  if (!props.segment.prompt?.trim()) {
+// ---- 生成提示词：Himo 任务列表（timeline）中执行（图片设计技能文档池） ----
+// 依据本镜用户提示词生成分镜提示词，完成后自动写回原提示词框；
+// 其余时间可在会话内正常聊天迭代（prompt_enhances 技能经聊天注入）。
+function openPromptGen(mode) {
+  const getPrompt = () => props.segment.prompt || "";
+  if (!getPrompt().trim()) {
     ElMessage.warning("请先输入用户提示词");
     return;
   }
-  // 默认带全部有文档的技能作为增强参考（用户可在 Himo 技能弹层中调整；
-  // 带 script 的技能在非 llama-server/Ollama 模式下自动不可用）
-  let skillBlock = "";
-  try {
-    const res = await fetchSkillEnhances();
-    const list = (res?.skills || []).filter((s) => s.hasDoc);
-    if (list.length) {
-      skillBlock = "\n\n【增强技能参考】\n" + list.map((s) => `- ${s.name}${s.description ? `：${s.description}` : ""}`).join("\n");
-    }
-  } catch (e) {
-    console.error("[PromptPanel] 增强技能池加载失败", e);
-  }
-  const gp = (ws.globalPrompt || "").trim();
-  const prompt =
-    "请增强优化下面的分镜提示词：保留镜头意图与既有 <@主体>/<#台词> 标签格式，" +
-    "修复语病、补全画面细节与声音设计，直接输出增强后的完整提示词原文（不要解释、不要 JSON）。" +
-    (gp ? `\n\n【全局提示词（须遵守）】\n${gp}` : "") +
-    skillBlock +
-    `\n\n【待增强提示词】\n${props.segment.prompt}`;
-  const session = himo.createSession({
-    title: "提示词增强·分镜",
-    kind: "enhance",
-    bringBack: true,
-    initialTask: { prompt },
-  });
-  himo.drawerVisible = true;
-  himo.registerCallbacks(session.id, {
+  configureImport({
+    mode: String(mode || ""),
+    prompt: getPrompt(),
+    getPrompt,
+    useGlobalPrompt: true,
+    title: "生成提示词 · 分镜",
+    kind: "generate",
+    taskList: [{
+      key: "generate",
+      label: "生成提示词",
+      hint: "依据本镜提示词生成分镜提示词（图片设计技能文档，可多选）",
+      docCategory: "图片设计",
+      runner: "generate",
+      emptyHint: "请先输入用户提示词",
+    }],
     onBringBack(text) {
       props.segment.prompt = text;
       ws.markDirty();
@@ -342,13 +336,14 @@ async function generateH3(lang) {
                 <span class="mrd-col-hint">输入 @ 可引用主体</span>
               </div>
               <span class="mrd-button-group">
-                <el-button
-                    size="small"
-                    type="success"
-                    link
-                    title="选择增强技能优化本镜提示词"
-                    @click="openEnhance"
-                  >提示词增强</el-button>
+                <el-dropdown split-button size="small" trigger="click" @click="openPromptGen" @command="openPromptGen">
+                  <span>生成提示词</span>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
                 <el-button
                     size="small"
                     type="primary"
@@ -565,6 +560,7 @@ async function generateH3(lang) {
 .mrd-col-title-left { 
   flex: 1;
 }
+.mrd-button-group { display: flex; gap: 6px; align-items: center; }
 .mrd-col-hint { font-size: 10.5px; font-weight: 400; color: #55607a; }
 .mrd-curve-shell {
   flex: 1;

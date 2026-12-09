@@ -5,6 +5,7 @@ import { computed, ref } from "vue";
 import { useHimo } from "../../stores/himo.js";
 import HimoSessionTabs from "./HimoSessionTabs.vue";
 import HimoMessageList from "./HimoMessageList.vue";
+import HimoTaskList from "./HimoTaskList.vue";
 import HimoComposer from "./HimoComposer.vue";
 import HimoNewSessionDialog from "./HimoNewSessionDialog.vue";
 import HimoHistoryPanel from "./HimoHistoryPanel.vue";
@@ -47,6 +48,8 @@ function onNew() {
         <HimoMessageList :session="session" />
         <HimoHistoryPanel v-model="showHistory" />
       </div>
+      <!-- 任务列表（timeline）：分镜导入 / 生成提示词 会话，输入框上方 -->
+      <HimoTaskList v-if="session?.kind === 'import' || session?.kind === 'generate'" :session="session" />
       <HimoComposer :session="session" />
     </div>
   </el-drawer>
@@ -67,7 +70,6 @@ function onNew() {
   position: relative;
   display: flex;
   flex-direction: column;
-  border-radius: 12px;
   overflow: hidden;
   background: #10131b;
 }

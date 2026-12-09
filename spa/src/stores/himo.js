@@ -8,6 +8,7 @@ import { genId } from "../utils/media.js";
 import { useWorkspace } from "./workspace.js";
 import { fetchSkillEnhanceContent, fetchSkillEnhances } from "../api/client.js";
 import { himoAsk, deleteChatIds, isProxyMode, scriptSkillsAllowed, siteKeyOf, siteLabelOf } from "../utils/himoChannel.js";
+import { stripThinking } from "../utils/llm.js";
 
 function nowTime() {
   return new Date().toLocaleTimeString();
@@ -48,6 +49,8 @@ function newSessionData(config = {}) {
     useGlobalPrompt: !!config.useGlobalPrompt,
     // 会话级 LLM 模式覆盖（"" = 跟随全局 ws.llm.mode；Auto 图标切换只改这里）
     mode: String(config.mode || ""),
+    // LLM 锁定（导入会话 / 新建会话显式指定 LLM）：锁定后聊天中不可切换
+    modeLocked: !!config.modeLocked,
     messages: [],
     chatIds: {}, // { siteKey: chatId } 站点会话 id 按站点归属记录
     // 初始任务配置（提示词生成 / 增强 / 导入由调用方传入；LLM 切换重启时重发）
@@ -123,10 +126,13 @@ export const useHimo = defineStore("himo", () => {
     return "";
   }
 
-  // 会话内一问一答（供初始任务与用户发送共用）；选中技能 md 注入 system
-  async function askOnce(session, prompt, { system = "", expectJson = false } = {}) {
+  // 会话内一问一答（供初始任务 / 用户发送 / 任务执行共用）：
+  // 发送的提示词以用户消息入列（对话可追溯），回复剥离思考过程后入列；
+  // 选中技能 md 注入 system。addUser=false 时不入列发送内容（特殊场景）。
+  async function askOnce(session, prompt, { system = "", expectJson = false, addUser = true } = {}) {
     session.busy = true;
     markDirty();
+    if (addUser) addMessage(session, "user", prompt);
     try {
       const skillMd = await resolveSkillMd(session);
       const fullSystem = [system, skillMd]
@@ -143,11 +149,14 @@ export const useHimo = defineStore("himo", () => {
         session.chatIds = { ...(session.chatIds || {}), [r.site]: r.chatId };
         markDirty();
       }
-      addMessage(session, "assistant", r.text);
+      // 剥离思考过程后再入列 / 触发回调（导入解析、带回均基于干净文本）
+      const text = stripThinking(r.text);
+      r.text = text;
+      addMessage(session, "assistant", text);
       const cb = callbacks[session.id];
       if (cb?.onAssistant) {
         try {
-          cb.onAssistant(r.text, session);
+          cb.onAssistant(text, session);
         } catch (e) {
           console.warn("[Himo] onAssistant 回调失败：", e);
         }
@@ -164,11 +173,14 @@ export const useHimo = defineStore("himo", () => {
   function createSession(config = {}) {
     const s = newSessionData(config);
     ws.himo.sessions.push(s);
+    // 取响应式代理（sessionOf 走 sessions.value）：后续对会话的异步变更
+    //（如必选技能默认选择）必须经代理 setter 才能触发 UI 更新
+    const stored = sessionOf(s.id) || s;
     ws.himo.activeId = s.id;
     markDirty();
     // 技能必选的会话：默认选中第一个可用技能（优先带 md 文档的，可注入指令）
-    if (s.mustUseSkills && !(s.skills || []).length) void ensureDefaultSkill(s);
-    return s;
+    if (stored.mustUseSkills && !(stored.skills || []).length) void ensureDefaultSkill(stored);
+    return stored;
   }
 
   // 必选技能默认选择：技能池首个「当前模式下可选」技能（优先 hasDoc）
@@ -195,8 +207,6 @@ export const useHimo = defineStore("himo", () => {
     if (!task?.prompt || session.taskSent || session.busy) return;
     session.taskSent = true;
     markDirty();
-    // 任务提示词以用户消息入列（对话可追溯）
-    addMessage(session, "user", task.prompt);
     // 勾选「全局提示词」的会话：全局提示词作为 system 约束（与 sendMessage 一致）
     let system = String(task.system || "");
     if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
@@ -236,7 +246,6 @@ export const useHimo = defineStore("himo", () => {
     if (session.initialTask?.prompt && !session.taskSent) {
       await sendInitialTask(session);
     }
-    addMessage(session, "user", prompt);
     let system = "";
     if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
       system = `【全局提示词】\n${ws.globalPrompt.trim()}`;

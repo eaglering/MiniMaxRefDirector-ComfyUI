@@ -7,7 +7,8 @@ import { fetchSkillEnhances } from "../../api/client.js";
 import { useHimo } from "../../stores/himo.js";
 import { useWorkspace } from "../../stores/workspace.js";
 import { isProxyMode, scriptSkillsAllowed } from "../../utils/himoChannel.js";
-import { Back, Calendar, Cpu, Grid, Promotion } from "@element-plus/icons-vue";
+import { LLM_MODES } from "../../utils/llm.js";
+import { Back, Calendar, CaretBottom, Cpu, Grid, Promotion } from "@element-plus/icons-vue";
 
 const props = defineProps({
   session: { type: Object, default: null },
@@ -46,21 +47,11 @@ const skillRequiredMissing = computed(() =>
   !!(props.session?.mustUseSkills && !(props.session?.skills || []).length)
 );
 
-// ---- Auto：LLM 模式切换（当前会话生效，el-dropdown） ----
-const LLM_MODES = [
-  { mode: "deepseek-proxy", label: "DeepSeek 网页" },
-  { mode: "doubao-proxy", label: "豆包 网页" },
-  { mode: "qianwen-proxy", label: "千问 网页" },
-  { mode: "llama-server", label: "llama-server" },
-  { mode: "strata", label: "Strata" },
-  { mode: "ollama", label: "Ollama" },
-  { mode: "api", label: "API" },
-];
 const currentMode = computed(() => (props.session ? himo.effectiveMode(props.session) : ws.llm.mode));
 
 async function pickMode(mode) {
   if (!props.session) return;
-  const item = LLM_MODES.find((m) => m.mode === mode);
+  const item = LLM_MODES.find((m) => m.value === mode);
   if (!item || mode === currentMode.value) return;
   const ids = Object.keys(props.session.chatIds || {}).length;
   try {
@@ -195,20 +186,27 @@ function onKeydown(e) {
         <div class="mrd-himo-bar-left">
           <el-dropdown
             trigger="click"
-            :disabled="!session"
+            :disabled="!session || !!session.modeLocked"
             @command="pickMode"
           >
-            <button class="mrd-himo-bar-btn" title="LLM 设置（仅当前会话生效）" :disabled="!session">
+            <button
+              class="mrd-himo-bar-btn"
+              :title="session?.modeLocked ? '该会话已固定 LLM，不可切换' : 'LLM 设置（仅当前会话生效）'"
+              :disabled="!session || !!session.modeLocked"
+            >
               <el-icon :size="10"><Cpu /></el-icon>
-              <span>{{ himo.effectiveModeLabel(session) }}</span>
+              <span>{{ himo.effectiveModeLabel(session) }}
+                <template v-if="session?.modeLocked"> 🔒</template>
+                <template v-else><el-icon><CaretBottom /></el-icon></template>
+              </span>
             </button>
             <template #dropdown>
               <el-dropdown-menu class="mrd-himo-ddmenu">
                 <el-dropdown-item
                   v-for="m in LLM_MODES"
-                  :key="m.mode"
-                  :command="m.mode"
-                  :class="{ 'mrd-himo-skillitem': true, selected: m.mode === currentMode }"
+                  :key="m.value"
+                  :command="m.value"
+                  :class="{ 'mrd-himo-skillitem': true, selected: m.value === currentMode }"
                 >
                   {{ m.label }}
                 </el-dropdown-item>
@@ -222,7 +220,7 @@ function onKeydown(e) {
           >
             <button class="mrd-himo-bar-btn" title="选择技能（单选）" :disabled="!session">
               <el-icon :size="10"><Grid /></el-icon>
-              <span>{{ selectedSkillName || "技能" }}</span>
+              <span>{{ selectedSkillName || "技能" }}<el-icon><CaretBottom /></el-icon></span>
             </button>
             <template #dropdown>
               <el-dropdown-menu class="mrd-himo-ddmenu">
@@ -259,7 +257,7 @@ function onKeydown(e) {
 </template>
 
 <style scoped>
-.mrd-himo-composer { display: flex; flex-direction: column; gap: 6px; margin: 10px 12px 12px; padding: 4px; background: #242629; border-radius: 10px; }
+.mrd-himo-composer { display: flex; flex-direction: column; gap: 6px; margin: 0 12px 12px; padding: 4px; background: #242629; border-radius: 10px; }
 .mrd-himo-cfgline { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
 .mrd-himo-mode-tag {
   font-size: 10.5px;

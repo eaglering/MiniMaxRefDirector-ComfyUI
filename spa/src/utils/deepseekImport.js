@@ -21,6 +21,7 @@ import {
   buildWebChatH3System,
   deepseekCompleteInSession,
   deepseekCompleteNewSession,
+  stripThinking,
   deepseekDeleteSession,
   generateText,
   normalizeH3Json,
@@ -136,12 +137,18 @@ function parseJsonOrFail(text, { onLog, what = "DeepSeek" }) {
 
 // 单次会话内生成并解析 JSON（失败抛错，原文见浏览器控制台）
 async function genJsonInSession(state, chatId, prompt, what = "网页会话", onLog = null) {
-  const text = state.site
-    ? await deepseekCompleteInSession("", {
-        prompt, chatId, expectJson: true, site: state.site, cdpEndpoint: state.cdp,
-        timeoutMs: LONG_TIMEOUT_MS,
-      })
-    : await serverComplete(state, { prompt, withHistory: true });
+  let text;
+  if (state.site) {
+    mirrorUser(state, prompt);
+    text = await deepseekCompleteInSession("", {
+      prompt, chatId, expectJson: true, site: state.site,
+      system: withExtraSystem(state, ""), cdpEndpoint: state.cdp,
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+    mirrorAssistant(state, text);
+  } else {
+    text = await serverComplete(state, { prompt, withHistory: true });
+  }
   return parseJsonOrFail(text, { what, onLog });
 }
 
@@ -174,6 +181,8 @@ export function createImportState(opts = {}) {
     storyboardChatId: "",  // 分镜设计新建/复用的会话（后续步骤复用）
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
     localMessages: [],     // 非 proxy 模式：本地上下文（模拟会话历史）
+    mirror: null,          // 发送/回复镜像（importController 注入：写入 Himo 会话）
+    systemExtra: "",       // 当前步骤所选技能的 md 文档（任务列表技能按钮选择）
     outline: null,
     shots: [],
     globalPrompt: "",     // 分镜设计产出的全片级正向提示词（场景环境/风格设计等）
@@ -186,6 +195,21 @@ export function createImportState(opts = {}) {
 // 非 proxy 模式无站点会话概念：用 state.localMessages 拼上下文模拟会话追问，
 // 与 proxy 模式的"故事导入→分镜→主体→音频"流程保持一致。
 
+// 步骤技能文档（state.systemExtra）并入 system；未选择技能时保持原样
+function withExtraSystem(state, system) {
+  const extra = String(state.systemExtra || "").trim();
+  if (!extra) return system;
+  return system ? `${system}\n\n${extra}` : extra;
+}
+
+// 镜像发送/回复到 Himo 导入会话（对话可追溯：用户消息 + 助手回复，均剥离思考）
+function mirrorUser(state, text) {
+  try { state.mirror?.user?.(text); } catch { /* 镜像失败不阻塞导入 */ }
+}
+function mirrorAssistant(state, text) {
+  try { state.mirror?.assistant?.(stripThinking(text)); } catch { /* 同上 */ }
+}
+
 async function serverComplete(state, { system = "", prompt = "", withHistory = false }) {
   const history = withHistory
     ? (state.localMessages || [])
@@ -193,7 +217,9 @@ async function serverComplete(state, { system = "", prompt = "", withHistory = f
         .join("\n\n")
     : "";
   const full = history ? `${history}\n\n用户：${prompt}` : prompt;
-  const text = await generateText(state.llm || {}, { system, prompt: full });
+  const text = await generateText(state.llm || {}, { system: withExtraSystem(state, system), prompt: full });
+  mirrorUser(state, prompt);
+  mirrorAssistant(state, text);
   if (withHistory) {
     state.localMessages.push({ role: "user", text: prompt });
     state.localMessages.push({ role: "assistant", text });
@@ -204,10 +230,13 @@ async function serverComplete(state, { system = "", prompt = "", withHistory = f
 // 新会话发送（proxy 返回 { text, chatId }；服务端 chatId 恒空）
 async function transportNew(state, { system = "", prompt = "", expectJson = false, keepSession = false }) {
   if (state.site) {
-    return deepseekCompleteNewSession("", {
-      site: state.site, system, prompt, expectJson,
+    mirrorUser(state, prompt);
+    const r = await deepseekCompleteNewSession("", {
+      site: state.site, system: withExtraSystem(state, system), prompt, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession,
     });
+    mirrorAssistant(state, r.text);
+    return r;
   }
   return { text: await serverComplete(state, { system, prompt }), chatId: "" };
 }
@@ -215,10 +244,13 @@ async function transportNew(state, { system = "", prompt = "", expectJson = fals
 // 会话内追问（proxy 复用 state.sessionId；服务端带本地历史）
 async function transportIn(state, { system = "", prompt = "", expectJson = false }) {
   if (state.site) {
-    return deepseekCompleteInSession("", {
-      site: state.site, system, prompt, chatId: state.sessionId, expectJson,
+    mirrorUser(state, prompt);
+    const text = await deepseekCompleteInSession("", {
+      site: state.site, system: withExtraSystem(state, system), prompt, chatId: state.sessionId, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
     });
+    mirrorAssistant(state, text);
+    return text;
   }
   return serverComplete(state, { system, prompt, withHistory: true });
 }
@@ -281,6 +313,7 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     `每收到一条只回复「已收到」三个字，不要分析、不要总结、不要展开；` +
     `等我明确说全文发送完毕并给出任务指令后，再开始正式任务。\n\n` +
     `【第 1/${total} 部分】\n${chunks[0]}`;
+  mirrorUser(state, firstPrompt);
   const firstResp = await deepseekCompleteNewSession("", {
     prompt: firstPrompt,
     expectJson: false,
@@ -289,6 +322,7 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     timeoutMs: LONG_TIMEOUT_MS,
     keepSession: true,
   });
+  mirrorAssistant(state, firstResp.text);
   if (!firstResp.chatId) {
     throw new Error("已发送第 1 条正文，但未能取得新会话 id（无法继续导入，请重试）");
   }
@@ -303,14 +337,17 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     const gap = 3 + Math.floor(Math.random() * 6); // 3-9s 拟人间隔
     onLog("info", `等待 ${gap}s 后发送第 ${i + 1} 条正文…`);
     await humanGap(3, 9);
+    const chunkPrompt = `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`;
+    mirrorUser(state, chunkPrompt);
     const reply = await deepseekCompleteInSession("", {
-      prompt: `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`,
+      prompt: chunkPrompt,
       chatId,
       expectJson: false,
       site: state.site,
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
     });
+    mirrorAssistant(state, reply);
     const brief = String(reply || "").replace(/\s+/g, "");
     if (brief.length > 30) {
       onLog("warn", `第 ${i + 1} 条正文后模型回复了较长内容（未只回「已收到」），已继续导入`);
@@ -321,15 +358,18 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
   checkCancelled(token);
   // 收尾消息：告知全文发送完毕，等待后续任务指令（不产出任何 JSON）
   await humanGap(3, 6);
-  await deepseekCompleteInSession("", {
-    prompt: `以上 ${total} 条消息就是完整故事全文，现已全部发送完毕。` +
-      `请只回复「已收到」，不要分析、不要总结；后续任务指令马上发出。`,
+  const finalPrompt = `以上 ${total} 条消息就是完整故事全文，现已全部发送完毕。` +
+    `请只回复「已收到」，不要分析、不要总结；后续任务指令马上发出。`;
+  mirrorUser(state, finalPrompt);
+  const finalReply = await deepseekCompleteInSession("", {
+    prompt: finalPrompt,
     chatId,
     expectJson: false,
     site: state.site,
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
   });
+  mirrorAssistant(state, finalReply);
 
   // 导入成功：标记模式；本会话即后续分镜 / 主体 / 音频步骤的上下文载体。
   // 重复执行导入会重建会话：重置分镜会话指针与已产出结果，提示后续步骤需重跑
@@ -628,6 +668,7 @@ export async function runH3Step(
   const askShot = async (prompt) => {
     checkCancelled(token);
     if (state.site && chatId) {
+      mirrorUser(state, prompt);
       const text = await deepseekCompleteInSession("", {
         site: state.site,
         system,
@@ -637,12 +678,14 @@ export async function runH3Step(
         cdpEndpoint: state.cdp,
         timeoutMs: LONG_TIMEOUT_MS,
       });
+      mirrorAssistant(state, text);
       usedInSession += 1;
       return text;
     }
     if (!state.site) {
       return serverComplete(state, { system, prompt, withHistory: true });
     }
+    mirrorUser(state, prompt);
     const resp = await deepseekCompleteNewSession("", {
       site: state.site,
       system,
@@ -652,6 +695,7 @@ export async function runH3Step(
       timeoutMs: LONG_TIMEOUT_MS,
       keepSession: true,
     });
+    mirrorAssistant(state, resp.text);
     if (!resp.chatId) {
       throw new Error("已发送但未能取得新会话 id（无法继续会话轮换）");
     }

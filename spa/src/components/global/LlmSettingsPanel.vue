@@ -19,19 +19,10 @@ import {
   strataServerStop,
   strataServerStatus,
   strataServerLog,
+  LLM_MODES,
 } from "../../utils/llm.js";
 
 const ws = useWorkspace();
-
-const LLM_MODES = [
-  { value: "deepseek-proxy", label: "DeepSeek 代理" },
-  { value: "doubao-proxy", label: "豆包代理" },
-  { value: "qianwen-proxy", label: "千问代理" },
-  { value: "llama-server", label: "llama-server" },
-  { value: "strata", label: "Strata" },
-  { value: "api", label: "API" },
-  { value: "ollama", label: "Ollama" },
-];
 
 // 桥接站点元数据（CDP 端点共用，站点仅决定目标网页与文案）
 const BRIDGE_SITES = {

@@ -1,6 +1,6 @@
 <script setup>
 // 会话 tab 条：每个 tab 定宽 120px，超出横向滚动；右侧"新增会话""历史会话"
-import { ElButton, ElMessageBox } from "element-plus";
+import { ElButton, ElMessage, ElMessageBox } from "element-plus";
 import { useHimo } from "../../stores/himo.js";
 import { Plus, Clock } from "@element-plus/icons-vue";
 
@@ -8,23 +8,43 @@ const himo = useHimo();
 
 const emit = defineEmits(["new", "history"]);
 
-async function closeTab(id) {
+function closeTab(id) {
   const session = himo.openSessions.find((s) => s.id === id);
+  if (!session) return;
   const ids = Object.keys(session.chatIds || {}).length;
-  try {
-    if (ids || session.initialTask?.prompt) {
-      await ElMessageBox.confirm(
-        ids
-          ? `关闭会话将同时删除其关联的 ${ids} 个站点会话（按各自站点归属），删除后不可恢复。继续？`
-          : "关闭该会话？",
-        "关闭会话",
-        { type: "warning", confirmButtonText: "关闭", cancelButtonText: "取消" }
-      );
-    }
-  } catch {
+  // 无关联站点会话且无初始任务：直接关闭，无需确认
+  if (!ids && !session.initialTask?.prompt) {
+    void himo.closeSession(session.id);
     return;
   }
-  himo.closeSession(session.id);
+  ElMessageBox.confirm(
+    ids
+      ? `关闭会话将同时删除其关联的 ${ids} 个站点会话（按各自站点归属），删除后不可恢复。继续？`
+      : "关闭该会话？",
+    "关闭会话",
+    {
+      type: "warning",
+      confirmButtonText: ids ? "关闭并删除站点会话" : "关闭",
+      cancelButtonText: "取消",
+      // 同步关闭：确认后按钮保持 loading，站点会话删除完成才关闭提示框
+      beforeClose: async (action, instance, done) => {
+        if (action !== "confirm") {
+          done();
+          return;
+        }
+        instance.confirmButtonLoading = true;
+        instance.confirmButtonText = "关闭中…";
+        try {
+          await himo.closeSession(session.id);
+        } catch (e) {
+          ElMessage.error(`关闭失败：${e?.message || e}`);
+        } finally {
+          instance.confirmButtonLoading = false;
+          done();
+        }
+      },
+    }
+  ).catch(() => {});
 }
 </script>
 
@@ -50,7 +70,7 @@ async function closeTab(id) {
 </template>
 
 <style scoped>
-.mrd-himo-tabs { position: relative; padding-right: 70px; }
+.mrd-himo-tabs { position: relative; padding-right: 70px; min-height: 40px; }
 .mrd-himo-tabs::after {
   content: " ";
   height: 2px;

@@ -16,6 +16,7 @@ import ExtraSubjects from "../components/storyboard/ExtraSubjects.vue";
 import ShotParams from "../components/storyboard/ShotParams.vue";
 import ShotPreview from "../components/storyboard/ShotPreview.vue";
 import DeepseekImportDialog from "../components/storyboard/DeepseekImportDialog.vue";
+import { setImportSyncHandler } from "../utils/importController.js";
 
 const ws = useWorkspace();
 const selectedId = ref("");
@@ -277,6 +278,9 @@ function afterSyncWrites(firstNewId) {
   ws.saveNow();
 }
 
+// 步骤执行成功 → 经 importController 全局回调写入导演台（HimoTaskList 任务列表触发）
+setImportSyncHandler(onDeepseekSync);
+
 // DeepseekImportDialog 的分类型同步载荷：
 //   { type: "storyboard", segments }   追加新分镜
 //   { type: "subjects", characters, scenes }
@@ -431,8 +435,9 @@ function onDeepseekSync(payload) {
     </el-tabs>
   </el-drawer>
 
-  <!-- 网页分镜导入（DeepSeek / 豆包 / 千问代理模式可见入口） -->
-  <DeepseekImportDialog v-model="showDeepseekImport" @sync="onDeepseekSync" />
+  <!-- 分镜导入入口（阶段一选 LLM / 会话 / 正文；逐步导入在 Himo 聊天任务列表执行） -->
+  <DeepseekImportDialog v-model="showDeepseekImport" />
+
 </template>
 
 <style scoped>

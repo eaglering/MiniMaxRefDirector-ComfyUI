@@ -11,7 +11,8 @@ import { useWorkspace } from "../../stores/workspace.js";
 import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import MediaDropSlot from "./MediaDropSlot.vue";
 import PromptEditor from "../common/PromptEditor.vue";
-import { startEnhanceSession, startGenerateSession } from "../../utils/himoTasks.js";
+import { configureImport } from "../../utils/importController.js";
+import { LLM_MODES } from "../../utils/llm.js";
 
 const props = defineProps({
   segment: { type: Object, required: true },
@@ -98,10 +99,10 @@ function setVideoFile(v) {
   dirty();
 }
 
-// ---- 首帧/尾帧图：图 / 提示词 Tab + 提示词增强/生成 ----
+// ---- 首帧/尾帧图：图 / 提示词 Tab + 生成提示词（任务列表） ----
 // 提示词 Tab 内编辑 seg.firstFramePrompt / seg.lastFramePrompt（支持 <@主体> 引用）。
-// 增强 / 生成：走 Himo 对话精灵会话（himoTasks，图片设计技能文档作为 system），
-// 带回按钮写回对应帧提示词字段。
+// 生成：统一走 configureImport 推入任务列表（图片设计技能文档池在 timeline
+// 技能按钮中多选），生成结果自动写回对应帧提示词字段。
 const FRAME_FIELD = { first: "firstFramePrompt", last: "lastFramePrompt" };
 const FRAME_LABEL = { first: "首帧图", last: "尾帧图" };
 const firstFrameTab = ref("image");
@@ -117,33 +118,28 @@ const mentionTypes = computed(() => {
   return [...all];
 });
 
-function openFrameEnhance(which) {
-  if (!(props.segment[FRAME_FIELD[which]] || "").trim()) {
+function openFrameGen(which, mode) {
+  // 实时读取：优先已有帧提示词，回退本镜用户提示词
+  const getPrompt = () => props.segment[FRAME_FIELD[which]] || props.segment.prompt || "";
+  if (!getPrompt().trim()) {
     ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
     return;
   }
-  startEnhanceSession({
-    title: `提示词增强 · ${FRAME_LABEL[which]}提示词`,
-    text: props.segment[FRAME_FIELD[which]],
-    emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
-    onBringBack: (t) => applyFrameEnhanced(which, t),
-  });
-}
-function applyFrameEnhanced(which, text) {
-  props.segment[FRAME_FIELD[which]] = text;
-  dirty();
-}
-
-function openFrameGen(which) {
-  if (!(props.segment[FRAME_FIELD[which]] || "").trim()) {
-    ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
-    return;
-  }
-  startGenerateSession({
+  configureImport({
+    mode: String(mode || ""),
+    prompt: getPrompt(),
+    getPrompt,
+    useGlobalPrompt: true,
     title: `生成提示词 · ${FRAME_LABEL[which]}`,
-    description: (props.segment[FRAME_FIELD[which]] || "").trim(),
-    docCategory: "图片设计",
-    emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+    kind: "generate",
+    taskList: [{
+      key: "generate",
+      label: "生成提示词",
+      hint: `依据本镜提示词生成${FRAME_LABEL[which]}提示词（图片设计技能文档）`,
+      docCategory: "图片设计",
+      runner: "generate",
+      emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+    }],
     onBringBack: (t) => applyFrameGen(which, t),
   });
 }
@@ -303,10 +299,6 @@ function applyFrameGen(which, text) {
 
     <!-- 首帧图 / 首帧提示词：Tab 切换；提示词 Tab 内编辑与增强/生成 -->
     <div class="mrd-param-col">
-      <div v-if="firstFrameTab==='prompt'" class="mrd-frame-btns">
-        <el-button size="small" link type="success" title="查看/编辑并优化首帧图提示词" @click="openFrameEnhance('first')">提示词增强</el-button>
-        <el-button size="small" link type="primary" title="依据本镜用户提示词生成首帧图提示词" @click="openFrameGen('first')">生成提示词</el-button>
-      </div>
       <el-tabs v-model="firstFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
         <el-tab-pane label="首帧图" name="image">
           <MediaDropSlot
@@ -326,6 +318,17 @@ function applyFrameGen(which, text) {
             only-referencable
             @update:model-value="v => { segment.firstFramePrompt = v; dirty(); }"
           />
+          <div v-if="firstFrameTab==='prompt'" class="mrd-frame-btns">
+            <el-dropdown split-button size="small" trigger="click" @click="openFrameGen('first')" @command="mode => openFrameGen('first', mode)">
+              <span>生成提示词</span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="">跟随全局 LLM 设置</el-dropdown-item>
+                  <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -346,10 +349,6 @@ function applyFrameGen(which, text) {
 
     <!-- 尾帧图 / 尾帧提示词：同理双 Tab -->
     <div class="mrd-param-col">
-      <div v-if="lastFrameTab==='prompt'" class="mrd-frame-btns">
-        <el-button size="small" link type="success" title="查看/编辑并优化尾帧图提示词" @click="openFrameEnhance('last')">提示词增强</el-button>
-        <el-button size="small" link type="primary" title="依据本镜用户提示词生成尾帧图提示词" @click="openFrameGen('last')">生成提示词</el-button>
-      </div>
       <el-tabs v-model="lastFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
         <el-tab-pane label="尾帧图" name="image">
           <MediaDropSlot
@@ -369,6 +368,17 @@ function applyFrameGen(which, text) {
             only-referencable
             @update:model-value="v => { segment.lastFramePrompt = v; dirty(); }"
           />
+          <div v-if="lastFrameTab==='prompt'" class="mrd-frame-btns">
+            <el-dropdown split-button size="small" @click="openFrameGen('last')" trigger="click" @command="mode => openFrameGen('last', mode)">
+              <span>生成提示词</span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="">跟随全局 LLM 设置</el-dropdown-item>
+                  <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -417,7 +427,7 @@ function applyFrameGen(which, text) {
 .mrd-frame-tabs { flex: none; }
 .mrd-frame-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
 .mrd-frame-tabs :deep(.el-tabs__nav-wrap::after) { background-color: #222736; }
-.mrd-frame-tabs :deep(.el-tabs__item) { color: #6b7488; }
+.mrd-frame-tabs :deep(.el-tabs__item) { color: #6b7488; height: 28px; }
 .mrd-frame-tabs :deep(.el-tabs__item.is-active) { color: #8f7ff0; }
 .mrd-frame-tabs :deep(.el-tabs__active-bar) { background-color: #6c5ce7; }
 .mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__header) { background-color: transparent; border-bottom: none; }
@@ -426,14 +436,8 @@ function applyFrameGen(which, text) {
 .mrd-frame-btns {
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
-  margin-bottom: 4px;
-  position: absolute;
-  right: 0;
-  top: 15px;
-  z-index: 99;
+  margin-top: 8px;
 }
-.mrd-frame-btns :deep(.el-button) { padding: 0 2px; height: auto; }
 .mrd-params :deep(.el-select) { width: 100%; }
 .mrd-denoise-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .mrd-denoise-cell { display: flex; flex-direction: column; gap: 3px; }
