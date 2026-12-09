@@ -77,7 +77,8 @@ function isJsonish(text) {
 .bubble-user {
   background: linear-gradient(135deg, rgba(108, 92, 231, 0.85), rgba(77, 107, 254, 0.75));
   color: #fff;
-  border-bottom-right-radius: 4px;
+  border-radius: 4px;
+  padding: 6px 10px;
 }
 .bubble-assistant {
   color: #a9b1c3;

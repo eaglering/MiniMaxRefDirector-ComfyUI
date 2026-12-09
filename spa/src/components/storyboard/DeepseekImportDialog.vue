@@ -162,17 +162,9 @@ const TASK_DOC_TITLES = {
   audio: ["音频设计指南（配音 / 音效 / 音乐）"],
 };
 function buildTaskList() {
-  const withStory = !!storyText.value.trim();
-  return IMPORT_STEPS.map((s) => {
-    const t = { ...s, docs: TASK_DOC_TITLES[s.key] || [] };
-    if (s.key === "outline" && withStory) {
-      t.label = "故事导入";
-      t.hint = `自动新建会话，${storyChunkCount.value} 条消息分片注入全文即完成（后续步骤在此会话内继续）`;
-    } else if (s.key === "storyboard" && withStory) {
-      t.hint = "在故事会话内依据全文做分镜设计（不再依赖大纲）";
-    }
-    return t;
-  });
+  // 「故事导入」由 importController 在提示词非空时自动完成并插入「提示词导入」
+  // 完成态任务，这里只推送原始步骤定义（大纲步骤会被控制器自动移除）
+  return IMPORT_STEPS.map((s) => ({ ...s, docs: TASK_DOC_TITLES[s.key] || [] }));
 }
 
 // 下一步（dropdown 选择 LLM 后新建 Himo 导入对话，LLM 锁定不可变更）：

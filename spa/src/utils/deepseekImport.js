@@ -258,7 +258,7 @@ async function transportIn(state, { system = "", prompt = "", expectJson = false
 // 故事正文分片大小：豆包/千问输入框对超长文本有限制，按段落边界切成约 4000 字/片
 const STORY_CHUNK_SIZE = 4000;
 
-function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
+export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
   const paras = String(text || "").replace(/\r\n/g, "\n").split("\n");
   const chunks = [];
   let cur = "";
@@ -289,7 +289,7 @@ function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
  * 不提取大纲 JSON，故事全文保留在会话上下文中，后续步骤（分镜 / 主体 / 音频）
  * 直接在本会话内依据全文继续。全程在**新会话**内进行，不污染用户原会话。
  */
-async function runStoryImport(state, storyText, { token = null, onLog = () => {} }) {
+export async function runStoryImport(state, storyText, { token = null, onLog = () => {} }) {
   const chunks = splitStoryChunks(storyText);
   if (!chunks.length) throw new Error("故事正文为空，无法导入");
   const total = chunks.length;

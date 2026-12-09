@@ -41,7 +41,7 @@ function openPromptGen(mode) {
     taskList: [{
       key: "generate",
       label: "生成提示词",
-      hint: "依据本镜提示词生成分镜提示词（图片设计技能文档，可多选）",
+      hint: "依据本镜提示词生成分镜提示词（图片设计技能文档，单选）",
       docCategory: "图片设计",
       runner: "generate",
       emptyHint: "请先输入用户提示词",

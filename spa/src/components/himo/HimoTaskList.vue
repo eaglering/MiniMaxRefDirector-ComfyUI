@@ -1,7 +1,7 @@
 <script setup>
 // Himo 任务列表（timeline，字体 11px）：输入框上方，任务定义全部由调用方经
 // configureImport({ taskList }) 推入（key / label / hint / docs 或 docCategory）。
-// - 每个 task 行内技能按钮：技能文档多选（配置阶段从技能文档库解析），执行时
+// - 每个 task 行内技能按钮：技能文档单选（配置阶段从技能文档库解析），执行时
 //   所选文档 md 模板作为 system 注入该步骤；任务之间互不影响
 // - 导入步骤（分镜导入）与生成提示词步骤共用同一 timeline 渲染
 // - 收起/展开（Task List x/y）；完成划线；全部完成显示 all tasks completed
@@ -40,25 +40,18 @@ const doneCount = computed(() => steps.value.filter((s) => s.status === "done").
 const allDone = computed(() => steps.value.length > 0 && doneCount.value === steps.value.length);
 const showBatch = computed(() => props.session?.kind === "import");
 
-// ---- 每个 task 的技能按钮：技能文档多选（来自配置） ----
+// ---- 每个 task 的技能按钮：技能文档单选（来自配置） ----
 function docsOf(key) {
   return taskDocs[key] || [];
 }
-function selectedOf(key) {
-  return taskSelectedDocs[key] || [];
-}
 function isSelected(key, id) {
-  return selectedOf(key).some((x) => String(x) === String(id));
+  return String(taskSelectedDocs[key] || "") === String(id);
 }
 function skillLabel(key) {
-  const sel = selectedOf(key);
-  const docs = docsOf(key);
-  if (!sel.length) return "技能";
-  const names = sel
-    .map((id) => docs.find((d) => String(d.id) === String(id))?.title)
-    .filter(Boolean);
-  if (!names.length) return `技能(${sel.length})`;
-  return names.length === 1 ? names[0] : `技能(${names.length})`;
+  const id = taskSelectedDocs[key];
+  if (!id) return "技能";
+  const doc = docsOf(key).find((d) => String(d.id) === String(id));
+  return doc ? (doc.title || doc.name || doc.id) : "技能";
 }
 </script>
 
@@ -94,7 +87,7 @@ function skillLabel(key) {
       </div>
     </div>
 
-    <!-- timeline 步骤（字体 11px；完成划线；每个 task 行内技能文档多选按钮） -->
+    <!-- timeline 步骤（字体 11px；完成划线；每个 task 行内技能文档单选按钮） -->
     <div v-if="!collapsed" class="mrd-himo-timeline">
       <div
         v-for="(st, idx) in steps"
@@ -109,7 +102,7 @@ function skillLabel(key) {
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>
         <template v-if="st.canRun">
-          <!-- 技能按钮：本 task 可选技能文档（多选） -->
+          <!-- 技能按钮：本 task 可选技能文档（单选，再次点击取消） -->
           <el-dropdown trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
             <el-button
               class="mrd-himo-task-run"
@@ -275,8 +268,7 @@ function skillLabel(key) {
   background: #151821;
 }
 .mrd-himo-task-dot.running { border-color: #6c5ce7; background: #6c5ce7; box-shadow: 0 0 6px rgba(108, 92, 231, 0.7); }
-.mrd-himo-task-dot.synced { border-color: #4ade80; background: #4ade80; }
-.mrd-himo-task-dot.done::after {
+.mrd-himo-task-dot.done::after, .mrd-himo-task-dot.synced::after {
   content: "✔";
   font-size: 12px;
   position: absolute;
@@ -315,12 +307,12 @@ function skillLabel(key) {
 .mrd-himo-task-label.striked { text-decoration: line-through; color: #6b7488; }
 .mrd-himo-task-sub {
   font-size: 10.5px;
-  color: #6b7488;
+  color: #6d768b;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mrd-himo-task-sub.striked { text-decoration: line-through; }
+.mrd-himo-task-sub.striked { text-decoration: line-through; color: #6b7488; }
 .mrd-himo-task-skill { flex: none; max-width: 160px; }
 .mrd-himo-task-badge {
   flex: none;
@@ -383,7 +375,7 @@ function skillLabel(key) {
 </style>
 
 <style>
-/* el-dropdown teleport 到 body：技能文档多选面板需全局样式 */
+/* el-dropdown teleport 到 body：技能文档单选面板需全局样式 */
 .mrd-himo-pop-skill .mrd-himo-ddmenu { padding: 6px 8px; min-width: 220px; max-width: 320px; }
 .mrd-himo-skill-multi { display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; }
 .mrd-himo-skill-empty { font-size: 11px; color: #6b7488; padding: 4px 2px; }

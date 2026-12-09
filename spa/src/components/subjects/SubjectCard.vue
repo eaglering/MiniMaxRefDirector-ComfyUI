@@ -177,7 +177,7 @@ function openVoiceGen(mode) {
     taskList: [{
       key: "generate",
       label: "生成提示词",
-      hint: "依据主体描述生成参考音频提示词（音频设计技能文档，可多选）",
+      hint: "依据主体描述生成参考音频提示词（音频设计技能文档，单选）",
       docCategory: "音频设计",
       runner: "generate",
       emptyHint: "请先输入参考音频提示词或主体描述",
@@ -414,7 +414,7 @@ function openPromptDialog(mode) {
     taskList: [{
       key: "generate",
       label: "生成提示词",
-      hint: `依据主体描述生成提示词（${CATEGORY_OF_TYPE[props.subject.type] || "通用"}技能文档，可多选）`,
+      hint: `依据主体描述生成提示词（${CATEGORY_OF_TYPE[props.subject.type] || "通用"}技能文档，单选）`,
       docCategory: CATEGORY_OF_TYPE[props.subject.type] || "",
       runner: "generate",
       emptyHint: "请先输入主体描述",

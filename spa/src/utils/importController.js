@@ -21,8 +21,10 @@ import {
   runFirstframeStep,
   runH3Step,
   runOutlineStep,
+  runStoryImport,
   runStoryboardStep,
   runSubjectsStep,
+  splitStoryChunks,
 } from "./deepseekImport.js";
 import { ensureImportSession, registerImportClose, setImportContext } from "./himoImportBridge.js";
 
@@ -33,7 +35,8 @@ const STORY_CHUNK_SIZE = 4000;
 const stepState = reactive({}); // key → { status, synced, summary }
 // 每个 task 独立的技能文档选择（来自 configureImport 推入的 docs / docCategory）
 const taskDocs = reactive({}); // key → [{ id, title, key, category }]
-const taskSelectedDocs = reactive({}); // key → [docId]（多选）
+const taskSelectedDocs = reactive({}); // key → docId（单选，空串 = 未选）
+const promptImporting = ref(false); // 提示词导入进行中（防止与后续任务并发）
 const logs = ref([]);
 const runningStep = ref("");
 const runError = ref("");
@@ -70,12 +73,10 @@ let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
 export function setImportSyncHandler(fn) {
   onSync = typeof fn === "function" ? fn : null;
 }
-// 每个 task 的技能文档多选（同一 task 可选多个文档，任务之间互不影响）
+// 每个 task 的技能文档单选：再次点击同一文档则取消选择
 export function selectTaskDoc(key, id) {
-  const arr = Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key] : (taskSelectedDocs[key] = []);
-  const idx = arr.indexOf(id);
-  if (idx >= 0) arr.splice(idx, 1);
-  else arr.push(id);
+  const next = String(taskSelectedDocs[key] || "");
+  taskSelectedDocs[key] = next === String(id || "") ? "" : String(id || "");
 }
 export function getImportState() {
   return stateRef.value;
@@ -124,32 +125,27 @@ function currentPrompt() {
   return String((typeof config.getPrompt === "function" ? config.getPrompt() : config.prompt) || "").trim();
 }
 
-// 本任务所选技能文档（多选）的 md 内容 → system 指令（变量模板填充）
+// 本任务所选技能文档（单选）的 md 内容 → system 指令（变量模板填充）
 async function resolveTaskSystem(task, prompt) {
-  const docs = taskDocs[task.key] || [];
-  const selected = taskSelectedDocs[task.key] || [];
-  let md = "";
-  for (const id of selected) {
-    const d = docs.find((x) => String(x.id) === String(id));
-    if (!d) continue;
-    let content = String(d.content || "");
-    if (!content) {
-      try {
-        const res = await fetchSkillDoc({ id: d.id });
-        if (res?.success) content = String(res?.doc?.content || "");
-      } catch (e) {
-        console.warn("[importController] 技能文档读取失败", e);
-      }
+  const id = taskSelectedDocs[task.key];
+  const doc = (taskDocs[task.key] || []).find((x) => String(x.id) === String(id));
+  if (!doc) return "";
+  let content = String(doc.content || "");
+  if (!content) {
+    try {
+      const res = await fetchSkillDoc({ id: doc.id });
+      if (res?.success) content = String(res?.doc?.content || "");
+    } catch (e) {
+      console.warn("[importController] 技能文档读取失败", e);
     }
-    if (!content.trim()) continue;
-    md += (md ? "\n\n" : "") + fillTemplate(content, {
-      description: prompt,
-      retention: config.subject?.retention || "",
-      type: config.subject?.type || "",
-      duration: "",
-    });
   }
-  return md;
+  if (!content.trim()) return "";
+  return fillTemplate(content, {
+    description: prompt,
+    retention: config.subject?.retention || "",
+    type: config.subject?.type || "",
+    duration: "",
+  });
 }
 
 // 当前任务会话（配置指定优先；兼容旧的「导入专用会话」查找）
@@ -189,6 +185,91 @@ function addLog(level, msg) {
   logToHimo(level, msg);
 }
 
+// 导入状态（懒建）：自动导入提示词与各步骤共用同一份上下文
+function ensureState() {
+  if (stateRef.value) return stateRef.value;
+  const ws = useWorkspace();
+  const segs = ws.timeline.segments || [];
+  const fps = ws.widgets.frame_rate || 24;
+  const digest = segs.length
+    ? segs
+        .map(
+          (s, i) =>
+            `${i + 1}. [约${Math.round((s.length || 0) / fps)}s] ${(
+              s.prompt || s.h3PromptJson?.summary || ""
+            ).slice(0, 60)}`
+        )
+        .join("\n")
+    : "（当前时间线为空）";
+  stateRef.value = createImportState({
+    cdpEndpoint: config.cdp,
+    site: config.site,
+    llm: config.llm || { ...ws.llm },
+    sessionId: config.sessionId,
+    timelineDigest: digest,
+    frameRate: fps,
+    existingSubjects: ws.subjects.subjects || [],
+    storyText: config.prompt,
+  });
+  stateRef.value.mirror = {
+    user: (t) => mirrorToHimo("user", t),
+    assistant: (t) => mirrorToHimo("assistant", t),
+  };
+  return stateRef.value;
+}
+
+/**
+ * 自动导入提示词（配置完成后立即执行，不占任务列表的执行按钮）：
+ * - 分镜导入：复用故事正文导入方法（站点会话分片注入 / 服务端整篇注入）
+ * - 生成提示词：在 Himo 会话内分片注入，超长文本按「每片只回已收到」分批
+ */
+async function autoImportPrompt() {
+  const prompt = String(config.prompt || "").trim();
+  if (!prompt) return;
+  const st = stepState.promptImport;
+  const chunks = splitStoryChunks(prompt);
+  promptImporting.value = true;
+  try {
+    if (config.kind === "generate") {
+      const himo = useHimo();
+      const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
+      if (!session) return;
+      const total = chunks.length;
+      const sys = config.useGlobalPrompt && (useWorkspace().globalPrompt || "").trim()
+        ? `【全局提示词】\n${useWorkspace().globalPrompt.trim()}`
+        : "";
+      for (let i = 0; i < total; i++) {
+        const text = total === 1
+          ? `我给你一段描述，请记住它，不要分析、不要总结；后续我会基于它给出任务指令。\n\n【描述】\n${chunks[i]}`
+          : i === 0
+            ? `我接下来会分 ${total} 条消息发送一段描述。每收到一条只回复「已收到」，不要分析、不要总结；等我明确说发送完毕并给出任务指令后，再开始正式任务。\n\n【第 1/${total} 部分】\n${chunks[i]}`
+            : `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`;
+        await himo.askOnce(session, text, { system: sys, expectJson: false });
+      }
+      if (total > 1) {
+        await himo.askOnce(session, `以上 ${total} 条消息就是完整描述，现已发送完毕。请只回复「已收到」，后续任务指令马上发出。`, { system: sys, expectJson: false });
+      }
+    } else {
+      await runStoryImport(ensureState(), prompt, { token: tokenRef.value, onLog: addLog });
+    }
+    if (st) {
+      st.status = "done";
+      st.synced = true;
+      st.summary = `已导入 ${prompt.length} 字（分 ${chunks.length} 批）`;
+    }
+  } catch (e) {
+    const msg = e?.message || String(e);
+    if (st) {
+      st.status = "error";
+      st.summary = msg;
+    }
+    addLog("error", `提示词导入失败：${msg}`);
+    ElMessage.error(`提示词导入失败：${msg}`);
+  } finally {
+    promptImporting.value = false;
+  }
+}
+
 /**
  * 统一任务配置（导入弹窗「下一步」/ 生成提示词按钮共用；重置既有步骤状态）。
  * taskList: [{ key, label, hint, docs?（技能文档标题/对象列表）, docCategory?（分类名）,
@@ -213,17 +294,35 @@ export function configureImport({
   config.onBringBack = typeof onBringBack === "function" ? onBringBack : null;
   config.kind = String(kind || "");
   resetRun();
-  config.taskList = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
+  const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
+  if (config.prompt) {
+    // 提示词非空：第一步自动导入（完成态）；分镜导入的「故事大纲」由自动导入
+    // 取代（控制器内 runStoryImport 直接把全文注入新会话），不再出现在任务列表
+    const base = config.kind === "generate" ? tasks : tasks.filter((t) => t.key !== "outline");
+    const chunks = splitStoryChunks(config.prompt);
+    const sub = `已导入 ${config.prompt.length} 字（分 ${chunks.length} 批）· 自动完成`;
+    config.taskList = [{
+      key: "promptImport",
+      label: "提示词导入",
+      hint: sub,
+      runner: "promptImport",
+      auto: true,
+    }, ...base];
+    stepState.promptImport = { status: "done", synced: true, summary: sub };
+  } else {
+    config.taskList = tasks;
+  }
   // 可选技能文档池（配置阶段解析；HimoTaskList 仅渲染结果）
   for (const task of config.taskList) {
     taskDocs[task.key] = [];
-    taskSelectedDocs[task.key] = [];
+    taskSelectedDocs[task.key] = "";
+    if (task.auto) continue;
     void resolveTaskDocs(task).then((docs) => {
       if (!config.taskList.some((t) => t.key === task.key)) return;
       taskDocs[task.key] = docs || [];
-      // 生成提示词任务默认选中第一个技能文档（可改选 / 多选 / 取消）
-      if (task.runner === "generate" && docs?.length && !(taskSelectedDocs[task.key] || []).length) {
-        taskSelectedDocs[task.key] = [docs[0].id];
+      // 生成提示词任务默认选中第一个技能文档（单选，可改选 / 取消）
+      if (task.runner === "generate" && docs?.length && !taskSelectedDocs[task.key]) {
+        taskSelectedDocs[task.key] = docs[0].id;
       }
     });
   }
@@ -255,6 +354,8 @@ export function configureImport({
     ElMessage.error(`创建 Himo 会话失败：${e?.message || e}`);
   }
   setImportContext({ getState: () => stateRef.value, log: logToHimo });
+  // 提示词导入异步进行（长正文分批），任务列表首项已置为完成态
+  if (config.prompt) void autoImportPrompt();
 }
 
 function resetRun() {
@@ -269,6 +370,7 @@ function resetRun() {
   stateRef.value = null;
   autoRunning.value = false;
   autoCancelled.value = false;
+  promptImporting.value = false;
 }
 
 function stepOf(key) {
@@ -287,10 +389,14 @@ const STEP_RUNNERS = {
 
 function canRun(task) {
   const key = typeof task === "string" ? task : task?.key;
-  if (runningStep.value) return false;
+  if (runningStep.value || promptImporting.value) return false;
+  if (key === "promptImport") return false; // 自动完成，无需手动执行
   if (typeof task === "object" && task?.runner === "generate") return !!currentPrompt();
   const st = (k) => stepState[k]?.status;
-  if (key === "storyboard" || key === "subjects" || key === "audio") return st("outline") === "done";
+  // 提示词非空时大纲步骤已被自动导入取代
+  if (key === "storyboard" || key === "subjects" || key === "audio") {
+    return !!config.prompt || st("outline") === "done";
+  }
   // 首帧 / H3 均按分镜序号回写，必须已有分镜写入导演台
   if (key === "firstframe" || key === "h3") return st("storyboard") === "done" && storyboardSynced.value;
   return true;
@@ -299,12 +405,14 @@ function canRun(task) {
 function runHint(task) {
   const key = typeof task === "string" ? task : task?.key;
   if (runningStep.value) return "有步骤执行中";
+  if (promptImporting.value) return "提示词导入进行中…";
   if (autoRunning.value) return "一键导入进行中";
+  if (key === "promptImport") return stepState.promptImport?.summary || "自动完成";
   if (typeof task === "object" && task?.runner === "generate") {
     return currentPrompt() ? "点击执行：按所选技能文档生成并写回来源字段" : "请先填写描述";
   }
   const st = (k) => stepState[k]?.status;
-  if ((key === "storyboard" || key === "subjects" || key === "audio") && st("outline") !== "done")
+  if ((key === "storyboard" || key === "subjects" || key === "audio") && !config.prompt && st("outline") !== "done")
     return "请先执行「故事大纲」";
   if (key === "firstframe" || key === "h3") {
     if (st("storyboard") !== "done") return "请先执行「分镜设计」";
@@ -421,7 +529,7 @@ function summarize(key, result) {
   return "";
 }
 
-// 生成提示词任务：所选技能文档（多选）模板 + 描述 → LLM → 写回来源字段
+// 生成提示词任务：所选技能文档（单选）模板 + 描述 → LLM → 写回来源字段
 async function runGenerateTask(task) {
   const himo = useHimo();
   const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
@@ -447,15 +555,13 @@ async function runGenerateTask(task) {
     if (config.useGlobalPrompt && gp) {
       system = `${system ? `${system}\n\n` : ""}【全局提示词】\n${gp}`;
     }
-    // 发送内容与回复入列（askOnce 内部：用户消息 + 剥离思考的回复）
-    await himo.askOnce(session, prompt, { system, expectJson: false });
+    // 描述已在「提示词导入」步骤注入会话：此处只发生成指令，避免重复发送
+    await himo.askOnce(session, "请依据上面已导入的描述和所选技能文档生成最终提示词，只输出提示词正文。", { system, expectJson: false });
     const ok = himo.bringBack(session.id);
     st.status = ok ? "done" : "error";
-    const names = (taskSelectedDocs[task.key] || [])
-      .map((id) => (taskDocs[task.key] || []).find((d) => String(d.id) === String(id))?.title)
-      .filter(Boolean);
+    const doc = (taskDocs[task.key] || []).find((d) => String(d.id) === String(taskSelectedDocs[task.key]));
     st.summary = ok
-      ? `已写回来源字段${names.length ? `（技能：${names.join("、")}）` : ""}`
+      ? `已写回来源字段${doc ? `（技能：${doc.title || doc.name || doc.id}）` : ""}`
       : "生成完成但未能写回（无可用回复）";
   } catch (e) {
     st.status = "error";
@@ -482,37 +588,8 @@ async function runStep(step) {
 // 真实执行（单步与一键导入共用；前置校验由调用方保证）
 async function execStep(step) {
   const key = step.key;
-  if (!stateRef.value) {
-    const ws = useWorkspace();
-    const segs = ws.timeline.segments || [];
-    const fps = ws.widgets.frame_rate || 24;
-    const digest = segs.length
-      ? segs
-          .map(
-            (s, i) =>
-              `${i + 1}. [约${Math.round((s.length || 0) / fps)}s] ${(
-                s.prompt || s.h3PromptJson?.summary || ""
-              ).slice(0, 60)}`
-          )
-          .join("\n")
-      : "（当前时间线为空）";
-    stateRef.value = createImportState({
-      cdpEndpoint: config.cdp,
-      site: config.site,
-      llm: config.llm || { ...ws.llm },
-      sessionId: config.sessionId,
-      timelineDigest: digest,
-      frameRate: fps,
-      existingSubjects: ws.subjects.subjects || [],
-      storyText: config.prompt,
-    });
-    // 发送/回复镜像：导入过程（提示词 / 故事分片 / 回复）展示在 Himo 会话内
-    stateRef.value.mirror = {
-      user: (t) => mirrorToHimo("user", t),
-      assistant: (t) => mirrorToHimo("assistant", t),
-    };
-  }
-  // 本步骤所选技能文档（任务行技能按钮，多选）的 md → system 注入本步骤全部 LLM 调用
+  ensureState();
+  // 本步骤所选技能文档（任务行技能按钮，单选）的 md → system 注入本步骤全部 LLM 调用
   const state0 = stateRef.value;
   state0.systemExtra = await resolveTaskSystem(step, config.prompt);
   if (config.prompt && key === "outline") {
@@ -701,7 +778,7 @@ function hhmmss(ts) {
 export {
   // 状态
   stepState, logs, runningStep, runError, storyboardSynced,
-  autoRunning, autoCancelled, elapsed, stageText, debugTail, h3Fail,
+  autoRunning, autoCancelled, elapsed, stageText, debugTail, h3Fail, promptImporting,
   taskDocs, taskSelectedDocs,
   config as importConfig,
   // 步骤

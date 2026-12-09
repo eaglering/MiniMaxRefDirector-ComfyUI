@@ -102,7 +102,7 @@ function setVideoFile(v) {
 // ---- 首帧/尾帧图：图 / 提示词 Tab + 生成提示词（任务列表） ----
 // 提示词 Tab 内编辑 seg.firstFramePrompt / seg.lastFramePrompt（支持 <@主体> 引用）。
 // 生成：统一走 configureImport 推入任务列表（图片设计技能文档池在 timeline
-// 技能按钮中多选），生成结果自动写回对应帧提示词字段。
+// 技能按钮中单选），生成结果自动写回对应帧提示词字段。
 const FRAME_FIELD = { first: "firstFramePrompt", last: "lastFramePrompt" };
 const FRAME_LABEL = { first: "首帧图", last: "尾帧图" };
 const firstFrameTab = ref("image");
