@@ -14,7 +14,7 @@ import {
   lastAttempt, recoveringLast, recoverLastOutput,
   canRun, runHint, runStep, runAllSteps, cancelRun, cleanupSessions,
   stepBadge, hhmmss,
-  h3Fail, h3FailDecide, h3FailClosed,
+  h3Fail, h3FailDecide,
 } from "../../utils/importController.js";
 
 const props = defineProps({
@@ -174,51 +174,25 @@ function skillLabel(key) {
       </details>
     </template>
 
-    <!-- 生成任务错误 -->
+    <!-- 生成任务错误 / H3 单镜失败：内联决策，不再弹窗 -->
     <el-alert
-      v-if="session.kind === 'generate' && runError && !collapsed"
+      v-if="!collapsed && (h3Fail.info || (session.kind === 'generate' && runError))"
       type="error"
       :closable="false"
       show-icon
-      :title="runError"
+      :title="h3Fail.info ? `镜头 ${h3Fail.info.shotIndex}/${h3Fail.info.total} 处理失败` : runError"
       class="mrd-himo-tasks-alert"
-    />
+    >
+      <template v-if="h3Fail.info">
+        <div class="mrd-himo-task-fail-reason">{{ h3Fail.info.reason }}</div>
+        <div class="mrd-himo-task-fail-actions">
+          <el-button size="small" @click="h3FailDecide('skip')">跳过</el-button>
+          <el-button size="small" type="success" plain @click="h3FailDecide('pull')">拉取最后回复</el-button>
+          <el-button size="small" type="warning" plain @click="h3FailDecide('retry')">重试</el-button>
+        </div>
+      </template>
+    </el-alert>
   </div>
-
-  <!-- H3 回复解析失败（导入专用）：展示原始提示词与最后回复，由用户决定采纳/重试/跳过 -->
-  <el-dialog
-    v-model="h3Fail.visible"
-    title="H3 回复解析失败"
-    width="680px"
-    top="6vh"
-    :close-on-click-modal="false"
-    append-to-body
-    @closed="h3FailClosed"
-  >
-    <el-alert
-      type="warning"
-      :closable="false"
-      show-icon
-      :title="`镜头 ${h3Fail.info?.shotIndex}/${h3Fail.info?.total}：${h3Fail.info?.reason || ''}`"
-      description="疑似风控时可「拉取会话最后回复」（读取会话里最后一条助手回复，不发送任何消息；若拉到的是上一镜的旧回复会被串轮检测拦下）。点「重试」则重发一次提示词（每点一次只重发一条，不会自动连发）。"
-    />
-    <div class="mrd-himo-tasks-h3block">
-      <div class="mrd-himo-tasks-h3label">原始提示词</div>
-      <pre class="mrd-himo-tasks-h3pre">{{ h3Fail.info?.prompt }}</pre>
-    </div>
-    <div class="mrd-himo-tasks-h3block">
-      <div class="mrd-himo-tasks-h3label">站点最后回复</div>
-      <pre class="mrd-himo-tasks-h3pre">{{ h3Fail.info?.reply }}</pre>
-    </div>
-    <template #footer>
-      <el-button @click="h3FailDecide('skip')">跳过该镜</el-button>
-      <el-button v-if="h3Fail.info?.canPull" type="success" plain @click="h3FailDecide('pull')">拉取会话最后回复</el-button>
-      <el-button type="warning" plain @click="h3FailDecide('retry')">
-        {{ h3Fail.info?.reply ? "重试（重发一条纠正提示）" : "重试（重发该镜提示词）" }}
-      </el-button>
-      <el-button v-if="h3Fail.info?.reply" type="primary" @click="h3FailDecide('adopt')">采纳该回复</el-button>
-    </template>
-  </el-dialog>
 </template>
 
 <style scoped>
@@ -366,6 +340,8 @@ function skillLabel(key) {
 }
 .mrd-himo-tasks-elapsed { font-size: 11px; color: #6b7488; }
 .mrd-himo-tasks-alert { border-radius: 8px; }
+.mrd-himo-task-fail-reason { font-size: 11px; line-height: 1.5; word-break: break-all; }
+.mrd-himo-task-fail-actions { display: flex; gap: 6px; margin-top: 8px; }
 .mrd-himo-tasks-log {
   border: 1px solid #222736;
   border-radius: 8px;

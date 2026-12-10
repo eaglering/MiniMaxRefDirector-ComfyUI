@@ -569,13 +569,7 @@ export async function deepseekBridgeStatus(_extensionId, cdpEndpoint = "") {
 export async function generateText(opts, { system = "", prompt = "", image_path = "" } = {}) {
   const mode = opts?.mode || "llama-server";
   const isProxy = mode.endsWith("-proxy");
-  const body = {
-    prompt,
-    system,
-    image_path,
-    vlm_mode: isProxy
-      ? mode
-      : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : mode === "strata" ? "strata" : "llama-server"),
+  const options = {
     gguf_path: opts.gguf_path || "",
     mmproj_path: opts.mmproj_path || "",
     provider: opts.provider || "",
@@ -583,6 +577,17 @@ export async function generateText(opts, { system = "", prompt = "", image_path 
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
     strata_model: opts.strata_model || "",
+  };
+  const body = {
+    prompt,
+    system,
+    image_path,
+    vlm_mode: isProxy
+      ? mode
+      : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : mode === "strata" ? "strata" : "llama-server"),
+    // 扁平字段兼容 /llm/generate_prompt_json 风格；options 供 /llm/generate_text 读取
+    ...options,
+    options,
   };
   const res = await postJSON("/llm/generate_text", body);
   if (!res?.success) throw new Error(res?.error || "生成失败");

@@ -27,14 +27,14 @@ const himo = useHimo();
 // 其余时间可在会话内正常聊天迭代（prompt_enhances 技能经聊天注入）。
 function openPromptGen(mode) {
   const getPrompt = () => props.segment.prompt || "";
-  if (!getPrompt().trim()) {
+  const prompt = getPrompt();
+  if (!prompt.trim()) {
     ElMessage.warning("请先输入用户提示词");
     return;
   }
   configureImport({
     mode: String(mode || ""),
-    prompt: getPrompt(),
-    getPrompt,
+    prompt,
     useGlobalPrompt: true,
     title: "生成提示词 · 分镜",
     kind: "generate",

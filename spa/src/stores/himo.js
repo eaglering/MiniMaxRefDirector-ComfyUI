@@ -53,6 +53,9 @@ function newSessionData(config = {}) {
     modeLocked: !!config.modeLocked,
     messages: [],
     chatIds: {}, // { siteKey: chatId } 站点会话 id 按站点归属记录
+    // 来源会话（导入弹窗从 web-proxy 选定/拉取的站点会话；关闭 Himo 时同步关闭）
+    sourceSite: String(config.sourceSite || ""),
+    sourceChatId: String(config.sourceChatId || ""),
     // 初始任务配置（提示词生成 / 增强 / 导入由调用方传入；LLM 切换重启时重发）
     initialTask: config.initialTask ? { ...config.initialTask } : null,
     taskSent: false,
@@ -272,8 +275,8 @@ export const useHimo = defineStore("himo", () => {
     session.busy = true;
     markDirty();
     try {
-      // 1) 删除旧 chatIds：逐条在各自创建时的站点执行（失败告警不阻塞）
-      const ids = { ...(session.chatIds || {}) };
+      // 1) 删除旧 chatIds 与来源会话：逐条按创建时的站点执行（失败告警不阻塞）
+      const ids = remoteChatIds(session);
       if (Object.keys(ids).length) {
         const results = await deleteChatIds(ids);
         const failed = results.filter((r) => !r.ok);
@@ -284,6 +287,7 @@ export const useHimo = defineStore("himo", () => {
           addMessage(session, "system", `有 ${failed.length} 个站点会话关闭失败（保留 id，稍后可重试关闭会话）`);
         }
         session.chatIds = {};
+        session.sourceChatId = "";
         markDirty();
       }
       // 2) 记录会话级模式（只影响本会话，不改全局设置）
@@ -299,15 +303,25 @@ export const useHimo = defineStore("himo", () => {
     }
   }
 
+  // 需要关闭的远端会话：本会话追问产生的 chatIds + 导入时选定的来源会话
+  function remoteChatIds(session) {
+    const ids = { ...(session.chatIds || {}) };
+    if (session.sourceSite && session.sourceChatId) {
+      ids[session.sourceSite] = session.sourceChatId;
+    }
+    return ids;
+  }
+
   // ---- 关闭会话：删除站点会话 → 执行 onClose 回调 → 归档进历史 ----
   async function closeSession(sessionId) {
     const session = sessionOf(sessionId);
     if (!session) return;
-    const ids = { ...(session.chatIds || {}) };
+    const ids = remoteChatIds(session);
     let report = [];
     if (Object.keys(ids).length) {
       report = await deleteChatIds(ids);
       session.chatIds = {};
+      session.sourceChatId = "";
       session.taskSent = false;
     }
     const cb = callbacks[sessionId];
@@ -340,7 +354,7 @@ export const useHimo = defineStore("himo", () => {
   async function deleteSession(sessionId) {
     const session = sessionOf(sessionId);
     if (!session) return;
-    const ids = { ...(session.chatIds || {}) };
+    const ids = remoteChatIds(session);
     if (Object.keys(ids).length) await deleteChatIds(ids);
     dropCallbacks(sessionId);
     ws.himo.sessions = ws.himo.sessions.filter((s) => s.id !== sessionId);

@@ -352,8 +352,13 @@ export function configureImport({
       });
       if (config.onBringBack) himo.registerCallbacks(s.id, { onBringBack: config.onBringBack });
     } else {
-      s = ensureImportSession({ mode: config.mode, modeLocked: !!config.mode && !!modeLocked });
-      registerImportClose(s.id);
+      s = ensureImportSession({
+        mode: config.mode,
+        modeLocked: !!config.mode && !!modeLocked,
+        sourceSite: config.site,
+        sourceChatId: config.sessionId,
+      });
+      registerImportClose(s.id, { site: config.site, chatId: config.sessionId });
     }
     config.himoSessionId = String(s.id || "");
     himo.activeId = config.himoSessionId;

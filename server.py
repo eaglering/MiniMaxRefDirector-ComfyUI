@@ -536,7 +536,27 @@ async def generate_text_api(request: web.Request) -> web.Response:
         vlm_mode = str(data.get("vlm_mode") or "llama-cpp")
         if vlm_mode == "llama-server":
             vlm_mode = "llama-cpp"  # 新模式名归一化
-        options = data.get("options") if isinstance(data.get("options"), dict) else {}
+        # 兼容两种调用方式：
+        # - /llm/generate_prompt_json 风格的扁平字段（SPA generateText 当前用法）
+        # - 显式 {"options": {...}} 嵌套字段
+        raw_options = data.get("options") if isinstance(data.get("options"), dict) else {}
+        option_keys = (
+            "gguf_path", "mmproj_path", "provider", "api_key",
+            "ollama_model", "ollama_base_url", "strata_model",
+        )
+        options = {
+            k: str(data.get(k) or raw_options.get(k) or "").strip()
+            for k in option_keys
+        }
+        # 全局 spa_llm 兜底：即便前端节点存档未带模型路径，也使用「LLM 设置」里的配置
+        try:
+            cfg = api_config_manager.load_config() or {}
+            spa = cfg.get("spa_llm") if isinstance(cfg.get("spa_llm"), dict) else {}
+            for k in option_keys:
+                if not options.get(k):
+                    options[k] = str(spa.get(k) or "").strip()
+        except Exception:
+            pass
         if not prompt.strip():
             return web.json_response({"success": False, "error": "prompt is required"}, status=400)
         work = lambda: generate_text(

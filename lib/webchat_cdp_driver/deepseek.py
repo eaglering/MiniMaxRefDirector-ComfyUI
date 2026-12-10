@@ -1011,7 +1011,17 @@ class DeepseekDriver(BaseSiteDriver):
                     _json_pending() and deadline - time.monotonic() > 20.0
                 ):
                     return {"ok": True, "text": last_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
-            if not sse.get("active") and not saw_any and time.monotonic() > no_signal_at:
+            # R1 深度思考阶段正文块尚未挂载、SSE 也可能只走 think 路径，
+            # 此时 generating=True 属于正常生成，不能误判为风控静默。
+            # 生成态期间持续顺延「无信号」截止时间，结束后再给一个完整窗口。
+            if dom.get("generating"):
+                no_signal_at = time.monotonic() + NO_SIGNAL_S
+            if (
+                not sse.get("active")
+                and not saw_any
+                and not dom.get("generating")
+                and time.monotonic() > no_signal_at
+            ):
                 return {
                     "ok": False, "text": "", "chat_id": "",
                     "error": (

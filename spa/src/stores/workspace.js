@@ -1,7 +1,7 @@
 // ===== 工作台中央状态：加载 / 防抖保存 / 状态指示 =====
 import { defineStore } from "pinia";
 import { computed, reactive, ref, toRaw } from "vue";
-import { fetchState, saveState, fetchSkillDict } from "../api/client.js";
+import { fetchState, saveState, fetchSkillDict, fetchConfig } from "../api/client.js";
 import { genId } from "../utils/media.js";
 import { isChildSubject, refDefaultRelationship } from "../constants/subject.js";
 
@@ -261,6 +261,7 @@ export const useWorkspace = defineStore("workspace", () => {
       loadSkillDict();
       if (!stateRes.success) throw new Error(stateRes.error || "加载失败");
       applyState(stateRes.state || {});
+      await applyGlobalLlmDefaults();
       loaded.value = true;
       loadError.value = "";
     } catch (e) {
@@ -308,6 +309,20 @@ export const useWorkspace = defineStore("workspace", () => {
       }
     }
     updatedAt.value = state.updated_at || 0;
+  }
+
+  // LLM 全局配置（api_config.json 的 spa_llm 段）跨工作流生效：
+  // 节点存档里的 llm 字段若为空（如存档在 doubao 模式下没有 gguf_path），
+  // 用全局配置补齐，避免「全局配过 llama-server，切换模式后模型丢失」。
+  async function applyGlobalLlmDefaults() {
+    try {
+      const res = await fetchConfig();
+      const spa = res?.config?.spa_llm || {};
+      for (const [k, v] of Object.entries(spa)) {
+        if (v && !llm[k]) llm[k] = v;
+      }
+      if (llm.mode === "llama-cpp") llm.mode = "llama-server";
+    } catch { /* 全局配置不可用时仍使用节点内配置 */ }
   }
 
   // ---- 防抖保存 ----

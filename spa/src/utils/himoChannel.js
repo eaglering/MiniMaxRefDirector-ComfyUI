@@ -5,10 +5,10 @@
 // - 同一站点已有 chatId → 同会话追问；没有 → 新开站点会话并记录
 // - 关闭/删除会话时：按 chatIds 记录的站点逐条删除，绝不使用当前 llm.mode 去关
 //   旧会话——防止中途换站后关错/关不掉
-import { generateText } from "../api/client.js";
 import {
   PROXY_SITES,
   SITE_LABELS,
+  generateText,
   setCdpEndpoint,
   deepseekCompleteNewSession,
   deepseekCompleteInSession,

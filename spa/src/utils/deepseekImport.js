@@ -691,8 +691,9 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
  * 步骤 6：批量分镜转 H3 提示词（不注入 skills guide / skill_notes）。
  * 会话轮换策略：新开会话 → 随机咨询 1-2 个分镜 → 关闭该会话 → 再开新会话，
  * 循环直到全部转换（降低单会话高频连发触发站点风控的概率）。
- * 解析失败 / 缺字段 / 疑似串轮时**不自动追问**，弹出对话框展示原始提示词与
- * 最后回复，由用户决定「采纳 / 重试 / 跳过」；重试必须用户逐次确认。
+ * 调用失败时先直接读取站点最后回复（页面有产出但不代表调用成功）；仍拿不到
+ * 或解析失败 / 缺字段 / 疑似串轮时，在任务列表内联显示「跳过 / 拉取最后回复 /
+ * 重试」三个按钮，重试必须用户逐次确认。
  * 结果写回 state.shots[i].h3。
  */
 export async function runH3Step(
@@ -809,60 +810,74 @@ export async function runH3Step(
     try {
       reply = await askShot(prompt);
     } catch (e) {
-      // 发送层面失败弹窗由用户决定（不自动重发）：
-      // - 疑似风控：可「拉取会话最后回复」——发送可能已上屏但回复流未捕获，
-      //   从 DOM 读最后一条助手回复（不发送任何消息），拉到的旧回复由串轮检测拦截
-      // - 重试 = 重发该镜提示词（内容未上屏或未获回复时，不构成重复内容）
       const isRisk = !!e?.risk || RISK_HINTS.some((w) => String(e?.message || "").includes(w));
-      let reason = isRisk
+      const reason = isRisk
         ? `疑似站点风控（发送未生效 / 未检测到回复）：${e?.message || e}`
         : `发送失败：${e?.message || e}`;
       console.log(`[MRD 导入] 镜头 ${i + 1} ${reason}`);
-      if (!askH3Fail) {
-        failed.push(`#${i + 1} ${reason}`);
-        onLog("warn", `镜头 ${i + 1} ${reason}`);
-        continue;
-      }
-      let decided = false;
-      while (!decided) {
-        const decision = await askH3Fail({
-          shotIndex: i + 1,
-          total,
-          reason,
-          prompt,
-          reply: "",
-          canPull: isRisk,
-        });
-        if (decision === "pull") {
-          onLog("info", "拉取会话最后回复（不发送任何消息）…");
-          const r = await webchatLastReply({
-            site: state.site,
-            chatId,
-            cdpEndpoint: state.cdp,
-          });
+      // 调用失败 ≠ 站点没有产出：先直接读取最后回复，不重发、不弹风控提示。
+      // 只有在确实拉不到时才进入内联「跳过 / 拉取最后回复 / 重试」决策。
+      if (state.site && chatId) {
+        onLog("info", `镜头 ${i + 1} 调用未取到回复，先读取站点最后回复（不重新发送）…`);
+        try {
+          const r = await webchatLastReply({ site: state.site, chatId, cdpEndpoint: state.cdp });
           if (r.ok && String(r.text || "").trim()) {
             reply = r.text;
-            decided = true; // 拿到回复 → 进入解析决策循环（串轮检测拦截陈旧内容）
+            onLog("info", `镜头 ${i + 1} 已读取站点最后回复（${reply.length} 字），直接解析`);
           } else {
-            reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
-            onLog("warn", `镜头 ${i + 1} ${reason}`);
+            onLog("warn", `镜头 ${i + 1} 读取最后回复失败：${r.error || "会话无回复"}`);
           }
-        } else if (decision === "retry") {
-          try {
-            reply = await askShot(prompt);
-            decided = true;
-          } catch (e2) {
-            reason = `重试仍失败：${e2?.message || e2}`;
-            onLog("warn", `镜头 ${i + 1} ${reason}`);
-          }
-        } else {
-          // skip / 关闭对话框
-          failed.push(`#${i + 1} 已跳过（${reason}）`);
-          onLog("warn", `镜头 ${i + 1} 已跳过`);
-          decided = true;
+        } catch (e2) {
+          onLog("warn", `镜头 ${i + 1} 读取最后回复异常：${e2?.message || e2}`);
         }
       }
-      if (!reply) continue;
+      if (!reply) {
+        if (!askH3Fail) {
+          failed.push(`#${i + 1} ${reason}`);
+          onLog("warn", `镜头 ${i + 1} ${reason}`);
+          continue;
+        }
+        let decided = false;
+        while (!decided) {
+          const decision = await askH3Fail({
+            shotIndex: i + 1,
+            total,
+            reason,
+            prompt,
+            reply: "",
+            canPull: isRisk,
+          });
+          if (decision === "pull") {
+            onLog("info", "拉取会话最后回复（不发送任何消息）…");
+            const r = await webchatLastReply({
+              site: state.site,
+              chatId,
+              cdpEndpoint: state.cdp,
+            });
+            if (r.ok && String(r.text || "").trim()) {
+              reply = r.text;
+              decided = true; // 拿到回复 → 进入解析决策循环（串轮检测拦截陈旧内容）
+            } else {
+              reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
+              onLog("warn", `镜头 ${i + 1} ${reason}`);
+            }
+          } else if (decision === "retry") {
+            try {
+              reply = await askShot(prompt);
+              decided = true;
+            } catch (e2) {
+              reason = `重试仍失败：${e2?.message || e2}`;
+              onLog("warn", `镜头 ${i + 1} ${reason}`);
+            }
+          } else {
+            // skip
+            failed.push(`#${i + 1} 已跳过（${reason}）`);
+            onLog("warn", `镜头 ${i + 1} 已跳过`);
+            decided = true;
+          }
+        }
+        if (!reply) continue;
+      }
     }
     // 解析 + 用户决策循环：任何重发都必须经用户确认（防风控封号）
     const prev = i > 0 ? state.shots[i - 1]?.h3 : null;
@@ -895,14 +910,15 @@ export async function runH3Step(
         prompt,
         reply,
       });
-      if (decision === "adopt") {
-        if (!obj) {
-          onLog("warn", `镜头 ${i + 1}：回复中未找到 JSON 结构，无法采纳（已按失败处理）`);
-          failed.push(`#${i + 1} 采纳失败：回复中无 JSON 结构`);
-          obj = null;
+      if (decision === "pull") {
+        onLog("info", `镜头 ${i + 1} 拉取会话最后回复（不发送任何消息）…`);
+        const r = await webchatLastReply({ site: state.site, chatId, cdpEndpoint: state.cdp });
+        if (r.ok && String(r.text || "").trim()) {
+          reply = r.text;
+          continue; // 重新走宽松解析 + 串轮检测
         }
-        // 缺字段时按现状采纳（缺失字段置空），由用户在导演台手动补
-        break;
+        reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
+        onLog("warn", `镜头 ${i + 1} ${reason}`);
       }
       if (decision === "retry") {
         try {
@@ -1012,5 +1028,35 @@ export async function closeStepSessions(state, onLog = () => {}) {
     }
   }
   if (removed) onLog("success", `已关闭大纲之后新建的 ${removed} 个会话（大纲会话保留）`);
+  return { removed, total: targets.length };
+}
+
+/**
+ * 关闭 Himo 导入会话时调用：把本次导入关联的站点会话全部关闭，
+ * 包括来源会话（state.sessionId，可能是 web-proxy 选定的会话或导入时新建的会话）
+ * 与后续步骤新建的会话。skipIds 用于避免与 Himo 会话自身已关闭的来源重复删除。
+ */
+export async function closeAllImportSessions(state, onLog = () => {}, skipIds = []) {
+  if (!state?.site) return { removed: 0, total: 0 };
+  const skip = new Set((skipIds || []).map(String).filter(Boolean));
+  const targets = [];
+  const add = (cid) => {
+    const id = String(cid || "");
+    if (id && !skip.has(id) && !targets.includes(id)) targets.push(id);
+  };
+  add(state.sessionId);
+  for (const cid of state.createdSessions || []) add(cid);
+  let removed = 0;
+  for (const cid of targets) {
+    try {
+      await deepseekDeleteSession("", cid, state.site, state.cdp);
+      removed += 1;
+      state.createdSessions = (state.createdSessions || []).filter((x) => x !== cid);
+      if (state.sessionId === cid) state.sessionId = "";
+    } catch (e) {
+      onLog("warn", `关闭站点会话 ${String(cid).slice(0, 8)}… 失败：${e.message || e}`);
+    }
+  }
+  if (removed) onLog("success", `已关闭本次导入关联的 ${removed} 个站点会话（含来源会话）`);
   return { removed, total: targets.length };
 }
