@@ -641,7 +641,7 @@ class DoubaoDriver(BaseSiteDriver):
         )
 
     async def close_session(self, mgr: Any, page: Any, chat_id: str = "") -> dict:
-        """删除会话：更多按钮 → Ctrl+D → 消失校验（确认弹窗兜底）。"""
+        """删除会话：更多按钮 → Ctrl+Alt+D → 消失校验（确认弹窗兜底）。"""
         if not chat_id:
             raise RuntimeError("缺少 chat_id")
         await self._goto_home_for_sidebar(mgr, page)
@@ -674,7 +674,7 @@ class DoubaoDriver(BaseSiteDriver):
             except Exception as e:
                 raise RuntimeError(f"未能点击豆包会话的「更多」按钮（页面结构可能改版）：{e}")
         await asyncio.sleep(0.8)
-        await page.keyboard.press("Control+d")  # 站点快捷键：删除该会话
+        await page.keyboard.press("Control+Alt+d")  # 站点快捷键：删除该会话
         await asyncio.sleep(0.8)
         return await self._verify_session_gone(page, anchor, "豆包")
 
