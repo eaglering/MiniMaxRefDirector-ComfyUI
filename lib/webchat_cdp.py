@@ -56,6 +56,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 290.0
 REPLY_TIMEOUT_S = 240.0   # 等待回复总时长（与扩展 REPLY_TIMEOUT_MS 一致）
 DEFAULT_CDP_ENDPOINT = "http://127.0.0.1:9222"
+OP_LOCK_WAIT_S = 10.0     # 网页任务串行锁：给上一轮收尾留余量，避免误报「已有任务进行中」
 
 CDP_START_HINT = (
     "无法连接浏览器调试端口（CDP）。请在「全局参数 → LLM 设置」点「启动浏览器」"
@@ -690,8 +691,9 @@ def complete(
     site_id = normalize_site(site)
     image_paths = _images_to_files(images)
     mgr = _manager()
-    if not mgr.op_lock.acquire(timeout=2.0):
+    if not mgr.op_lock.acquire(timeout=OP_LOCK_WAIT_S):
         _cleanup_files(image_paths)
+        log.warning("[WebChatCDP] complete 未取得任务锁（site=%s），已有网页任务进行中", site_id)
         return {"ok": False, "text": "", "error": "已有网页会话任务进行中，请稍后再试"}
     try:
         result = mgr.submit(
@@ -765,7 +767,8 @@ def fetch_last_reply(
     """读取指定会话最后一条助手回复（不发送任何消息；风控失败后的补救拉取）。"""
     site_id = normalize_site(site)
     mgr = _manager()
-    if not mgr.op_lock.acquire(timeout=2.0):
+    if not mgr.op_lock.acquire(timeout=OP_LOCK_WAIT_S):
+        log.warning("[WebChatCDP] fetch_last_reply 未取得任务锁（site=%s），已有网页任务进行中", site_id)
         return {"ok": False, "text": "", "error": "已有网页会话任务进行中，请稍后再试", "risk": False}
     try:
         return mgr.submit(_fetch_last_reply(site_id, chat_id, cdp_endpoint), timeout=timeout_s)

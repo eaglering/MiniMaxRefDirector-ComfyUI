@@ -4,15 +4,16 @@
 // 渲染 timeline；点击执行由本控制器按 runner 分派（导入步骤 / 生成提示词）。
 // - 导入步骤能力与原弹窗完全一致（proxy 网页桥接 / 服务端 generateText）
 // - 执行成功经 setImportSyncHandler 注册的回调写入导演台（Storyboard.vue 注册）
-// - 发送提示词与回复镜像进 Himo 会话（剥离思考过程）；全局提示词由配置决定展示
+// - 发送提示词与回复镜像进 Himo 会话（站点正文块，不含思考）；全局提示词由配置决定展示
 import { reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
 import { useHimo } from "../stores/himo.js";
 import { fetchSkillDocs, fetchSkillDoc } from "../api/client.js";
-import { deepseekAttempt, deepseekCancel, PROXY_SITES } from "./llm.js";
+import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES } from "./llm.js";
 import {
   IMPORT_STEPS,
+  applyLastReply,
   buildSyncPayload,
   cleanupImportSessions,
   createImportState,
@@ -43,11 +44,14 @@ const runError = ref("");
 const stateRef = ref(null); // ImportState（站点会话 / 大纲 / 分镜缓存）
 const tokenRef = ref(null);
 const storyboardSynced = ref(false);
-const autoRunning = ref(false);
+export const autoRunning = ref(false);
 const autoCancelled = ref(false);
 const elapsed = ref(0);
 const stageText = ref("");
 const debugTail = ref([]);
+// 最近一次网页步骤的上下文：失败后可只拉取站点最后回复，不重复发送
+const lastAttempt = ref(null); // { key, site, chatId, error, recoverable }
+const recoveringLast = ref(false);
 // H3 回复解析失败决策对话框（HimoTaskList 渲染）
 const h3Fail = reactive({ visible: false, info: null, resolve: null });
 
@@ -281,10 +285,15 @@ export function configureImport({
   taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
   onBringBack = null, title = "", kind = "", modeLocked = true,
 } = {}) {
-  const effMode = String(mode || useWorkspace().llm.mode || "");
+  // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
+  // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
+  const explicitMode = LLM_MODES.some((m) => m.value === mode) ? String(mode) : "";
+  const wsMode = String(useWorkspace().llm.mode || "");
+  const fallbackMode = LLM_MODES.some((m) => m.value === wsMode) ? wsMode : "deepseek-proxy";
+  const effMode = explicitMode || fallbackMode;
   config.site = String(site || PROXY_SITES[effMode] || "");
-  config.mode = String(mode || "");
-  config.llm = llm ? { ...llm } : { ...useWorkspace().llm, mode: effMode };
+  config.mode = explicitMode;
+  config.llm = llm ? { ...llm, mode: effMode } : { ...useWorkspace().llm, mode: effMode };
   config.sessionId = String(sessionId || "");
   config.prompt = String(prompt || "").trim();
   config.cdp = String(cdpEndpoint || "").trim();
@@ -328,7 +337,7 @@ export function configureImport({
   }
   // 统一在此创建 / 绑定 Himo 任务会话并打开抽屉（导入 / 生成提示词同一入口）：
   // - 生成提示词：每次新建会话；LLM 显式指定才锁定
-  // - 分镜导入：复用水未关闭的导入会话（全程一个对话），LLM 锁定为所选模式
+  // - 分镜导入：每次新建导入会话（全程一个对话），LLM 锁定为显式所选模式
   try {
     const himo = useHimo();
     let s;
@@ -343,7 +352,7 @@ export function configureImport({
       });
       if (config.onBringBack) himo.registerCallbacks(s.id, { onBringBack: config.onBringBack });
     } else {
-      s = ensureImportSession({ mode: config.mode, modeLocked: !!modeLocked });
+      s = ensureImportSession({ mode: config.mode, modeLocked: !!config.mode && !!modeLocked });
       registerImportClose(s.id);
     }
     config.himoSessionId = String(s.id || "");
@@ -371,6 +380,8 @@ function resetRun() {
   autoRunning.value = false;
   autoCancelled.value = false;
   promptImporting.value = false;
+  lastAttempt.value = null;
+  recoveringLast.value = false;
 }
 
 function stepOf(key) {
@@ -602,9 +613,18 @@ async function execStep(step) {
   const st = stepOf(key);
   st.status = "running";
   runError.value = "";
+  // 记录本次网页步骤的会话上下文：调用失败但站点已产出时用于补救读取
+  lastAttempt.value = {
+    key,
+    site: config.site,
+    chatId: state.storyboardChatId || state.sessionId || state.createdSessions?.[state.createdSessions.length - 1] || "",
+    error: "",
+    recoverable: !!config.site && ["outline", "storyboard", "subjects", "firstframe", "audio"].includes(key),
+  };
   startElapsed();
   try {
     const result = await STEP_RUNNERS[key](state, { token, onLog: addLog, askH3Fail });
+    lastAttempt.value = null;
     st.status = "done";
     st.synced = false;
     st.summary = summarize(key, result);
@@ -613,11 +633,47 @@ async function execStep(step) {
   } catch (e) {
     st.status = "error";
     runError.value = e.message || String(e);
+    if (lastAttempt.value) lastAttempt.value.error = runError.value;
     addLog("error", runError.value);
   } finally {
     runningStep.value = "";
     stopElapsed();
     tokenRef.value = null;
+  }
+}
+
+// 站点已有输出、但本次调用失败时：只读取最后一次回复并解析，绝不重新发送
+async function recoverLastOutput() {
+  const a = lastAttempt.value;
+  if (!a || !a.recoverable || recoveringLast.value || runningStep.value || autoRunning.value) return;
+  if (!stateRef.value) {
+    ElMessage.warning("本次导入上下文已重置，请重新执行该步骤");
+    return;
+  }
+  const chatId = a.chatId || stateRef.value.storyboardChatId || stateRef.value.sessionId || "";
+  if (!chatId) {
+    ElMessage.warning("当前步骤尚未取得站点会话 id，无法读取最后回复");
+    return;
+  }
+  recoveringLast.value = true;
+  try {
+    addLog("info", `读取站点最后回复（${a.key} · 会话 ${chatId.slice(0, 8)}…），不重新发送…`);
+    const r = await webchatLastReply({ site: a.site || config.site, chatId, cdpEndpoint: config.cdp });
+    if (!r.ok || !r.text) throw new Error(r.error || "未获取到站点最后回复");
+    applyLastReply(stateRef.value, a.key, r.text, addLog);
+    const st = stepOf(a.key);
+    st.status = "done";
+    st.synced = false;
+    st.summary = `已从站点最后回复恢复（${r.text.length} 字，未重复发送）`;
+    await autoSync(a.key, stepOf(a.key));
+    runError.value = "";
+    lastAttempt.value = null;
+    ElMessage.success("已获取最后一次输出并写入缓存");
+  } catch (e) {
+    runError.value = `获取最后一次输出失败：${e?.message || e}`;
+    addLog("error", runError.value);
+  } finally {
+    recoveringLast.value = false;
   }
 }
 
@@ -778,11 +834,11 @@ function hhmmss(ts) {
 export {
   // 状态
   stepState, logs, runningStep, runError, storyboardSynced,
-  autoRunning, autoCancelled, elapsed, stageText, debugTail, h3Fail, promptImporting,
-  taskDocs, taskSelectedDocs,
+  autoCancelled, elapsed, stageText, debugTail, h3Fail, promptImporting,
+  lastAttempt, recoveringLast, taskDocs, taskSelectedDocs,
   config as importConfig,
   // 步骤
-  IMPORT_STEPS, canRun, runHint, runStep, runAllSteps, cancelRun,
+  IMPORT_STEPS, canRun, runHint, runStep, runAllSteps, cancelRun, recoverLastOutput,
   cleanupSessions, stepBadge, stepLabel, stepHint, hhmmss,
   // H3 失败决策
   askH3Fail, h3FailDecide, h3FailClosed,

@@ -21,7 +21,6 @@ import {
   buildWebChatH3System,
   deepseekCompleteInSession,
   deepseekCompleteNewSession,
-  stripThinking,
   deepseekDeleteSession,
   generateText,
   normalizeH3Json,
@@ -202,12 +201,12 @@ function withExtraSystem(state, system) {
   return system ? `${system}\n\n${extra}` : extra;
 }
 
-// 镜像发送/回复到 Himo 导入会话（对话可追溯：用户消息 + 助手回复，均剥离思考）
+// 镜像发送/回复到 Himo 导入会话（对话可追溯：用户消息 + 助手正文回复）
 function mirrorUser(state, text) {
   try { state.mirror?.user?.(text); } catch { /* 镜像失败不阻塞导入 */ }
 }
 function mirrorAssistant(state, text) {
-  try { state.mirror?.assistant?.(stripThinking(text)); } catch { /* 同上 */ }
+  try { state.mirror?.assistant?.(text); } catch { /* 同上 */ }
 }
 
 async function serverComplete(state, { system = "", prompt = "", withHistory = false }) {
@@ -623,6 +622,69 @@ export async function runAudioStep(state, { token = null, onLog = () => {} } = {
   state.audios = Array.isArray(audioRes.subjects) ? audioRes.subjects : [];
   onLog("success", `音频设计完成：${state.audios.length} 条`);
   return state.audios;
+}
+
+/**
+ * 补救：站点已有输入/输出，但本次调用因风控 / 锁占用 / 前端超时失败时，
+ * 不重复发送，直接把「最后一次助手回复」按步骤解析并写回 state。
+ * 由 HimoTaskList 的「获取最后一次输出」按钮调用。
+ */
+export function applyLastReply(state, stepKey, text, onLog = () => {}) {
+  const raw = String(text || "").trim();
+  if (!raw) throw new Error("最后一次回复为空");
+  const key = String(stepKey || "");
+
+  if (key === "outline") {
+    const outline = parseJsonOrFail(raw, { what: "故事大纲", onLog });
+    return finishOutline(state, outline, onLog);
+  }
+
+  if (key === "storyboard") {
+    const sb = parseJsonOrFail(raw, { what: "分镜设计", onLog });
+    const shots = Array.isArray(sb.segments) && sb.segments.length
+      ? sb.segments
+      : (Array.isArray(sb) ? sb : null);
+    if (!shots) throw new Error("分镜补救失败：最后回复缺少 segments 数组");
+    state.shots = shots;
+    state.globalPrompt = String(sb.global_prompt || "").trim();
+    if (!state.storyboardChatId) state.storyboardChatId = String(state.sessionId || "");
+    if (state.storyboardChatId && !state.createdSessions.includes(state.storyboardChatId)) {
+      state.createdSessions.push(state.storyboardChatId);
+    }
+    onLog("success", `已从最后回复恢复分镜设计：${shots.length} 个镜头（未重复发送）`);
+    return shots;
+  }
+
+  if (key === "subjects") {
+    const res = parseJsonOrFail(raw, { what: "主体设计", onLog });
+    state.characters = Array.isArray(res.subjects) ? res.subjects : [];
+    onLog("success", `已从最后回复恢复主体设计：${state.characters.length} 个主体（未重复发送）`);
+    return state.characters;
+  }
+
+  if (key === "firstframe") {
+    const res = parseJsonOrFail(raw, { what: "首帧图提示词", onLog });
+    const fills = Array.isArray(res.segments) ? res.segments : [];
+    const updated = [];
+    for (const f of fills) {
+      const idx = (f.index || 0) - 1;
+      if (!state.shots[idx]) continue;
+      if (f.first_frame_prompt) state.shots[idx].first_frame_prompt = f.first_frame_prompt;
+      if (f.last_frame_prompt) state.shots[idx].last_frame_prompt = f.last_frame_prompt;
+      updated.push({ index: idx + 1, first: !!f.first_frame_prompt, last: !!f.last_frame_prompt });
+    }
+    onLog("success", `已从最后回复恢复首/尾帧提示词：${updated.length} 个镜头（未重复发送）`);
+    return updated;
+  }
+
+  if (key === "audio") {
+    const res = parseJsonOrFail(raw, { what: "音频设计", onLog });
+    state.audios = Array.isArray(res.subjects) ? res.subjects : [];
+    onLog("success", `已从最后回复恢复音频设计：${state.audios.length} 条（未重复发送）`);
+    return state.audios;
+  }
+
+  throw new Error(`「${key}」暂不支持从最后回复自动恢复，请手动确认后重试`);
 }
 
 /**

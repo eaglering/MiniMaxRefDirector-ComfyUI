@@ -549,7 +549,7 @@ function applyPromptToDescription(text) {
               @update:model-value="v => { subject.voicePrompt = v; changed(); }"
             />
             <div v-if="audioTab==='prompt'" class="mrd-audio-btns">
-              <el-dropdown split-button size="small" trigger="click" @click="openVoiceGen" @command="openVoiceGen">
+              <el-dropdown split-button size="small" trigger="click" @click="openVoiceGen()" @command="openVoiceGen">
                 <span>生成提示词</span>
                 <template #dropdown>
                   <el-dropdown-menu>
@@ -581,7 +581,7 @@ function applyPromptToDescription(text) {
         />
         <div class="mrd-subj-desc-right">
           <span class="mrd-button-group">
-            <el-dropdown v-if="subject.type !== 'Video' && canRemove" size="small" split-button trigger="click" @click="openPromptDialog" @command="openPromptDialog">
+            <el-dropdown v-if="subject.type !== 'Video' && canRemove" size="small" split-button trigger="click" @click="openPromptDialog()" @command="openPromptDialog">
               <span>生成提示词</span>
               <template #dropdown>
                 <el-dropdown-menu>

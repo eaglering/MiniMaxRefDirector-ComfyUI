@@ -22,23 +22,11 @@ export function logImport(level, msg) {
   } catch { /* 会话不可用时静默 */ }
 }
 
-// 确保存在导入专用会话（导入弹窗「下一步」时调用）：未关闭则复用，否则新建。
-// mode + modeLocked：导入会话 LLM 固定为阶段一选定的模式（"" = 跟随全局），
-// 聊天中不允许切换；复用旧会话时若选定模式变化则程序化更新（导入状态由
-// importController.configureImport 重置）。
+// 导入弹窗「下一步」时总是新建一个 Himo 导入会话：
+// 每次导入使用独立会话，避免复用上一轮的故事上下文导致串轮 / 会话污染。
+// mode + modeLocked：LLM 固定为阶段一显式选定的模式（"" = 跟随全局，不锁定）。
 export function ensureImportSession({ mode = "", modeLocked = false } = {}) {
   const himo = useHimo();
-  const existing = himo.sessions.find((s) => s.kind === "import" && !s.archived);
-  if (existing) {
-    himo.activeId = existing.id;
-    if (modeLocked) {
-      existing.modeLocked = true;
-      if (String(existing.mode || "") !== String(mode || "")) {
-        existing.mode = String(mode || "");
-      }
-    }
-    return existing;
-  }
   return himo.createSession({
     title: "分镜导入",
     kind: "import",

@@ -140,10 +140,9 @@ async function send() {
 }
 
 function onKeydown(e) {
-  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-    e.preventDefault();
-    send();
-  }
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  send();
 }
 </script>
 
@@ -151,7 +150,7 @@ function onKeydown(e) {
   <div class="mrd-himo-composer">
     <div class="mrd-himo-cfgline">
       <el-checkbox
-        v-if="session"
+        v-if="session?.useGlobalPrompt"
         v-model="session.useGlobalPrompt"
         size="small"
         title="增强类任务注入全局提示词"
@@ -177,7 +176,7 @@ function onKeydown(e) {
         v-model="input"
         type="textarea"
         class="mrd-himo-input"
-        :placeholder="session ? '输入消息…（Ctrl+Enter 发送）' : '先新增或选择一个会话'"
+        :placeholder="session ? '输入消息…（Enter 发送，Shift+Enter 换行）' : '先新增或选择一个会话'"
         :disabled="!session"
         rows="3"
         @keydown="onKeydown"

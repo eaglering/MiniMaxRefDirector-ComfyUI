@@ -8,7 +8,7 @@ import { genId } from "../utils/media.js";
 import { useWorkspace } from "./workspace.js";
 import { fetchSkillEnhanceContent, fetchSkillEnhances } from "../api/client.js";
 import { himoAsk, deleteChatIds, isProxyMode, scriptSkillsAllowed, siteKeyOf, siteLabelOf } from "../utils/himoChannel.js";
-import { stripThinking } from "../utils/llm.js";
+import { LLM_MODES } from "../utils/llm.js";
 
 function nowTime() {
   return new Date().toLocaleTimeString();
@@ -94,8 +94,12 @@ export const useHimo = defineStore("himo", () => {
     return sessions.value.find((s) => s.id === id) || null;
   }
 
+  function validMode(v) {
+    const m = String(v || "");
+    return LLM_MODES.some((x) => x.value === m) ? m : "";
+  }
   function effectiveMode(session) {
-    return String(session?.mode || ws.llm.mode || "deepseek-proxy");
+    return validMode(session?.mode) || validMode(ws.llm.mode) || "deepseek-proxy";
   }
 
   function effectiveModeLabel(session) {
@@ -127,7 +131,7 @@ export const useHimo = defineStore("himo", () => {
   }
 
   // 会话内一问一答（供初始任务 / 用户发送 / 任务执行共用）：
-  // 发送的提示词以用户消息入列（对话可追溯），回复剥离思考过程后入列；
+  // 发送的提示词以用户消息入列（对话可追溯），站点回复（正文，不含思考）入列；
   // 选中技能 md 注入 system。addUser=false 时不入列发送内容（特殊场景）。
   async function askOnce(session, prompt, { system = "", expectJson = false, addUser = true } = {}) {
     session.busy = true;
@@ -149,9 +153,8 @@ export const useHimo = defineStore("himo", () => {
         session.chatIds = { ...(session.chatIds || {}), [r.site]: r.chatId };
         markDirty();
       }
-      // 剥离思考过程后再入列 / 触发回调（导入解析、带回均基于干净文本）
-      const text = stripThinking(r.text);
-      r.text = text;
+      // 站点正文（blockSel 仅取正文块，不含 .ds-think-content 思考节点）
+      const text = String(r.text || "");
       addMessage(session, "assistant", text);
       const cb = callbacks[session.id];
       if (cb?.onAssistant) {

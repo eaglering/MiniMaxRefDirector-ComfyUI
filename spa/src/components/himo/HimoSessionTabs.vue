@@ -83,5 +83,6 @@ function closeTab(id) {
 }
 .mrd-himo-tabs :deep(.el-tabs__header) { margin: 0; }
 .mrd-himo-tabs :deep(.el-tabs__item) { padding-left: 0; font-size: 11px; }
+.mrd-himo-tabs :deep(.el-tabs--top>.el-tabs__header .el-tabs__item:nth-child(2), .el-tabs--bottom>.el-tabs__header .el-tabs__item:nth-child(2)) { padding-left: 16px; }
 .mrd-himo-tab-actions { display: flex; position: absolute; right: 8px; top: 0; bottom: 0; align-items: center; }
 </style>

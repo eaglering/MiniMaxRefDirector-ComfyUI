@@ -5,12 +5,13 @@
 //   所选文档 md 模板作为 system 注入该步骤；任务之间互不影响
 // - 导入步骤（分镜导入）与生成提示词步骤共用同一 timeline 渲染
 // - 收起/展开（Task List x/y）；完成划线；全部完成显示 all tasks completed
-// - 发送内容与回复已镜像进会话（回复剥离思考过程）
+// - 发送内容与回复已镜像进会话（回复取自站点正文块，不含思考）
 import { computed, ref } from "vue";
 import { CaretBottom } from "@element-plus/icons-vue";
 import {
   importConfig, stepState, taskDocs, taskSelectedDocs, selectTaskDoc,
   runningStep, runError, autoRunning, elapsed, stageText, debugTail, logs,
+  lastAttempt, recoveringLast, recoverLastOutput,
   canRun, runHint, runStep, runAllSteps, cancelRun, cleanupSessions,
   stepBadge, hhmmss,
   h3Fail, h3FailDecide, h3FailClosed,
@@ -37,8 +38,10 @@ const steps = computed(() => (importConfig.taskList || []).map((task) => {
   };
 }));
 const doneCount = computed(() => steps.value.filter((s) => s.status === "done").length);
-const allDone = computed(() => steps.value.length > 0 && doneCount.value === steps.value.length);
 const showBatch = computed(() => props.session?.kind === "import");
+const canRecoverLast = computed(() =>
+  !!lastAttempt.value?.recoverable && !runningStep.value && !autoRunning.value
+);
 
 // ---- 每个 task 的技能按钮：技能文档单选（来自配置） ----
 function docsOf(key) {
@@ -96,14 +99,16 @@ function skillLabel(key) {
         :class="{ running: st.status === 'running', done: st.status === 'done', error: st.status === 'error' }"
         :title="st.hint"
       >
-        <span class="mrd-himo-task-dot" :class="st.badge.cls" />
+        <div class="mrd-himo-task-dot">
+          <span :class="st.badge.cls"></span>
+        </div>
         <span class="mrd-himo-task-body" @click="st.canRun && st.run()">
           <span class="mrd-himo-task-label" :class="{ striked: st.status === 'done' }">{{ st.label }}</span>
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>
-        <template v-if="st.canRun">
+        <template v-if="st.canRun && st.status !== 'done'">
           <!-- 技能按钮：本 task 可选技能文档（单选，再次点击取消） -->
-          <el-dropdown trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
+          <el-dropdown v-if="['idle', 'error'].includes(st.status)" trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
             <el-button
               class="mrd-himo-task-run"
               title="选择本任务技能文档"
@@ -128,13 +133,10 @@ function skillLabel(key) {
             </template>
           </el-dropdown>
           <!-- <span class="mrd-himo-task-badge" :class="st.badge.cls">{{ st.badge.text }}</span> -->
-          <el-button type="primary" link class="mrd-himo-task-run" :disabled="!st.canRun" @click="st.run()">执行</el-button>
+          <el-button type="primary" link class="mrd-himo-task-run" :loading="st.status === 'running'" :disabled="!st.canRun" @click="st.run()">执行</el-button>
         </template>
       </div>
     </div>
-
-    <!-- 全部完成 -->
-    <div v-if="allDone" class="mrd-himo-tasks-alldone">all tasks completed</div>
 
     <!-- 导入：用时 / 阶段 / 错误 / 日志 -->
     <template v-if="showBatch && !collapsed">
@@ -148,6 +150,16 @@ function skillLabel(key) {
           <div v-for="(l, i) in logs" :key="i" class="mrd-himo-tasks-logline" :class="`lv-${l.level}`">
             <span class="mrd-himo-tasks-logtime">{{ l.time }}</span>
             <span class="mrd-himo-tasks-logmsg">{{ l.msg }}</span>
+            <el-button
+              v-if="l.level === 'error' && canRecoverLast && l.msg === lastAttempt.error"
+              class="mrd-himo-task-recover"
+              size="small"
+              link
+              type="primary"
+              :loading="recoveringLast"
+              title="站点已有输出时，只读取最后一次回复并解析，不重新发送请求"
+              @click="recoverLastOutput"
+            >获取最后一次输出</el-button>
           </div>
         </div>
       </details>
@@ -241,7 +253,7 @@ function skillLabel(key) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 8px 5px 5px;
+  padding: 5px 8px 5px 1px;
   font-size: 11px;
 }
 .mrd-himo-task::before {
@@ -257,9 +269,28 @@ function skillLabel(key) {
 .mrd-himo-task:last-child::before { bottom: 50%; }
 .mrd-himo-task:hover { background: rgba(108, 92, 231, 0.06); }
 .mrd-himo-task.running { background: rgba(108, 92, 231, 0.08); }
+@keyframes breathe {
+  0% {
+      opacity: 0.4; /* 初始透明度 */
+      box-shadow: 0 0 3px #0da358;
+  }
+  50% {
+      opacity: 1; /* 最大透明度 */
+      box-shadow: 0 0 8px #0da358;
+  }
+  100% {
+      opacity: 0.4; /* 恢复初始透明度 */
+      box-shadow: 0 0 3px #0da358;
+  }
+}
 .mrd-himo-task-dot {
-  position: relative;
+  padding: 4px;
+  background: #151821;
+  display: flex;
   z-index: 1;
+}
+.mrd-himo-task-dot span {
+  position: relative;
   flex: none;
   width: 13px;
   height: 13px;
@@ -267,8 +298,8 @@ function skillLabel(key) {
   border: 1px solid #464b5a;
   background: #151821;
 }
-.mrd-himo-task-dot.running { border-color: #6c5ce7; background: #6c5ce7; box-shadow: 0 0 6px rgba(108, 92, 231, 0.7); }
-.mrd-himo-task-dot.done::after, .mrd-himo-task-dot.synced::after {
+.mrd-himo-task-dot span.running { border-color: #0da358; background: #0da358; box-shadow: 0 0 6px rgba(108, 92, 231, 0.7); animation: breathe 2s ease-in-out infinite; }
+.mrd-himo-task-dot span.done::after, .mrd-himo-task-dot span.synced::after {
   content: "✔";
   font-size: 12px;
   position: absolute;
@@ -277,12 +308,11 @@ function skillLabel(key) {
   top: 50%;
   transform: translate(-50%, -50%);
 }
-.mrd-himo-task-dot.error { border-color: #f87171; }
-.mrd-himo-task-dot.error::after {
+.mrd-himo-task-dot span.error { border-color: #f87171; }
+.mrd-himo-task-dot span.error::after {
   content: "✖";
   position: absolute;
-  width: 8px;
-  height: 8px;
+  font-size: 12px;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
@@ -353,7 +383,8 @@ function skillLabel(key) {
 .mrd-himo-tasks-logbody { max-height: 140px; overflow: auto; padding: 0 9px 6px; }
 .mrd-himo-tasks-logline { display: flex; gap: 8px; line-height: 1.55; }
 .mrd-himo-tasks-logtime { flex: none; color: #4b5366; }
-.mrd-himo-tasks-logmsg { color: #9aa3b2; word-break: break-all; }
+.mrd-himo-tasks-logmsg { color: #9aa3b2; word-break: break-all; flex: 1; }
+.mrd-himo-task-recover { flex: none; margin-left: auto; font-size: 11px; height: auto; padding: 0; }
 .lv-success .mrd-himo-tasks-logmsg { color: #4ade80; }
 .lv-warn .mrd-himo-tasks-logmsg { color: #facc15; }
 .lv-error .mrd-himo-tasks-logmsg { color: #f87171; }

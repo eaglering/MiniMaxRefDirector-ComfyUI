@@ -336,7 +336,7 @@ async function generateH3(lang) {
                 <span class="mrd-col-hint">输入 @ 可引用主体</span>
               </div>
               <span class="mrd-button-group">
-                <el-dropdown split-button size="small" trigger="click" @click="openPromptGen" @command="openPromptGen">
+                <el-dropdown split-button size="small" trigger="click" @click="openPromptGen()" @command="openPromptGen">
                   <span>生成提示词</span>
                   <template #dropdown>
                     <el-dropdown-menu>

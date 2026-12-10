@@ -194,6 +194,8 @@ _PAGE_JS = r"""
     const clone = el.cloneNode(true);
     clone.querySelectorAll("span.linenumber, [class*='line-number'], [class*='linenumber']").forEach((n) => n.remove());
     clone.querySelectorAll("button, [class*='copy'], [class*='toolbar']").forEach((n) => n.remove());
+    // 深度思考块：正常为正文块同级节点；若站点改版挂到正文块内，这里直接剔除
+    clone.querySelectorAll(".ds-think-content, [class*='think'], [class*='reason']").forEach((n) => n.remove());
     clone.querySelectorAll("pre").forEach((pre) => {
       let box = pre.parentElement;
       for (let i = 0; i < 3 && box && box !== clone; i++) {
@@ -965,14 +967,29 @@ class DeepseekDriver(BaseSiteDriver):
                 )
             except Exception:
                 continue
+            cur = str(dom.get("lastBlockText") or "")
+            # 虚拟列表下 blockCount 恒为挂载上限，新回复判定主要靠与 baseline
+            # before_last 的文本比较（最后一个 assistant-message 内容即最新回复）
+            is_new = bool(cur) and (
+                int(dom.get("blockCount") or 0) > before_count
+                or cur != before_last
+            )
+            def _finish(text: str) -> dict:
+                return {"ok": True, "text": text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+            def _clean_text(fallback: str) -> str:
+                # SSE 主通道会把推理片段混进正文；DOM 正文块（已剔除 think 节点）
+                # 才是用户可见的最终回复，稳定后优先采用。
+                if (not dom.get("generating")) and is_new and cur and (not expect_json or _looks_json_complete(cur)):
+                    return cur
+                return fallback
             sse_text = str(sse.get("text") or "").strip()
             if sse.get("done") and sse_text:
                 if not expect_json or _looks_json_complete(sse_text):
-                    return {"ok": True, "text": sse_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+                    return _finish(_clean_text(sse_text))
                 if not not_json_at:
                     not_json_at = time.monotonic()
                 elif time.monotonic() - not_json_at > NOT_JSON_GRACE_S:
-                    return {"ok": True, "text": sse_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+                    return _finish(_clean_text(sse_text))
             stable_need = 3.0 if not sse.get("active") else 8.0
 
             def _json_pending() -> bool:
@@ -985,13 +1002,6 @@ class DeepseekDriver(BaseSiteDriver):
             if dom.get("generating") and time.monotonic() - stable_since < 60.0:
                 stable_since = time.monotonic()
 
-            cur = str(dom.get("lastBlockText") or "")
-            # 虚拟列表下 blockCount 恒为挂载上限，新回复判定主要靠与 baseline
-            # before_last 的文本比较（最后一个 assistant-message 内容即最新回复）
-            is_new = bool(cur) and (
-                int(dom.get("blockCount") or 0) > before_count
-                or cur != before_last
-            )
             if is_new:
                 saw_any = True
                 if cur != last_text:

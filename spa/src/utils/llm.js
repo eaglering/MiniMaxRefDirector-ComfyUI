@@ -3,16 +3,6 @@
 // SPA 经 HTTP /spa/webchat/* 调用，不再依赖浏览器扩展（extension/ 仅保留向后兼容）。
 import { generatePromptJson, getJSON, postJSON } from "../api/client.js";
 
-// 剥离思考过程：推理型模型（DeepSeek-R1 / Qwen3 等）的回复带 <think>…</think>，
-// 会话内容不捕获该部分（含未闭合的 <think>… 残段整体丢弃）
-export function stripThinking(text) {
-  let t = String(text || "");
-  t = t.replace(/<think>[\s\S]*?<\/think>/gi, "");
-  const openIdx = t.toLowerCase().indexOf("<think>");
-  if (openIdx !== -1) t = t.slice(0, openIdx);
-  return t.trim();
-}
-
 export const LLM_MODES = [
   { value: "deepseek-proxy", label: "DeepSeek 代理" },
   { value: "doubao-proxy", label: "豆包代理" },

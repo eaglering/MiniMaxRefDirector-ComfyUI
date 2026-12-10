@@ -173,7 +173,7 @@ const pulling = ref(false);
 const canGoRun = computed(() => isBridgeSite.value || !!storyText.value.trim());
 async function goRun(mode) {
   if (!canGoRun.value || pulling.value) return;
-  const selMode = String(mode ?? "");
+  const selMode = typeof mode === "string" ? mode : "";
   if (isBridgeSite.value && !storyText.value.trim()) {
     const cid = selectedId.value || manualId.value;
     if (cid) {
@@ -364,7 +364,7 @@ function close() {
         <el-button v-if="isBridgeSite" class="mrd-dsi-diag" :loading="diagLoading" @click="runDiag">页面自检</el-button>
         <el-button @click="close">取消</el-button>
         <!-- 下一步：dropdown 选择 LLM（选定后新建 Himo 导入对话并锁定该 LLM） -->
-        <el-dropdown split-button type="primary" trigger="click" :disabled="!canGoRun || pulling" @click="goRun" @command="goRun">
+        <el-dropdown split-button type="primary" trigger="click" :disabled="!canGoRun || pulling" @click="goRun()" @command="goRun">
           <span>下一步</span>
           <template #dropdown>
             <el-dropdown-menu>
