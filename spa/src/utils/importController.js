@@ -10,7 +10,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
 import { useHimo } from "../stores/himo.js";
 import { fetchSkillDocs, fetchSkillDoc } from "../api/client.js";
-import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES, parseH3Lenient } from "./llm.js";
+import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES, parseH3Lenient, buildWebChatH3System } from "./llm.js";
 import {
   IMPORT_STEPS,
   applyLastReply,
@@ -116,7 +116,9 @@ async function resolveTaskDocs(task) {
         const hit = all.find((d) =>
           d.title === t || String(d.title || "").includes(t) || d.key === t
         );
-        if (hit && !objects.some((x) => String(x.id) === String(hit.id))) objects.push(hit);
+        const byKey = all.find((d) => String(d.builtinKey || d.key || "") === t);
+        const found = hit || byKey;
+        if (found && !objects.some((x) => String(x.id) === String(found.id))) objects.push(found);
       }
     } catch (e) {
       console.error("[importController] 技能文档列表加载失败", e);
@@ -332,8 +334,9 @@ export function configureImport({
     void resolveTaskDocs(task).then((docs) => {
       if (!config.taskList.some((t) => t.key === task.key)) return;
       taskDocs[task.key] = docs || [];
-      // 生成提示词任务默认选中第一个技能文档（单选，可改选 / 取消）
-      if (task.runner === "generate" && docs?.length && !taskSelectedDocs[task.key]) {
+      // 生成提示词 / 单镜转 H3 默认选中第一个技能文档（单选，可改选 / 取消）
+      if ((task.runner === "generate" || task.runner === "shotH3")
+        && docs?.length && !taskSelectedDocs[task.key]) {
         taskSelectedDocs[task.key] = docs[0].id;
       }
     });
@@ -573,8 +576,11 @@ async function runShotH3Task(task) {
   runError.value = "";
   startElapsed();
   try {
+    // 优先用 task 技能文档作为 system；文档异步未就绪时回退到同一份 H3 技能文档
+    let system = await resolveTaskSystem(task, currentPrompt());
+    if (!system) system = await buildWebChatH3System();
     await himo.askOnce(session, String(task.h3Prompt || ""), {
-      system: String(task.h3System || ""),
+      system,
       expectJson: false,
     });
     const data = parseH3Lenient(himo.lastAssistantText(session));

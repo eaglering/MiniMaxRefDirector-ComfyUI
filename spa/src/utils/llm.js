@@ -206,8 +206,8 @@ export async function generateH3Prompt(opts, payload) {
 }
 
 // H3 提示词生成（网页桥接通道）——与后端 generate_h3_prompt 的产出结构对齐。
-// 写作规则单一来源：h3-writing-guide（DB 技能文档，前端经 /spa/skill_doc 拉取），
-// 本常量只保留网页通道特有规则（JSON-only / 标签格式 / 语言跟随）。
+// 单一来源：h3-writing-guide（DB 技能文档，含输出规则 + 四字段写作指南）。
+// 本常量仅作为文档拉取失败时的兜底，不再参与正常拼接。
 // 不预设技能类别，也不申明触发词写法（触发词规则由用户在全局提示词中自行申明）。
 export const WEB_CHAT_H3_SYSTEM = `You are a video prompt engineer. Convert the user's native-language shot description into an H3 prompt JSON object with EXACTLY these keys:
 {"summary": string, "detailed_description": string, "overall_soundscape": string, "non_diegetic_music": string}
@@ -230,25 +230,23 @@ function _cleanGuideText(text) {
 export async function buildWebChatH3System() {
   const now = Date.now();
   if (_h3GuideCache.text && now - _h3GuideCache.at < H3_GUIDE_TTL_MS) {
-    return WEB_CHAT_H3_SYSTEM + "\n\n## Four-Field Writing Guide\n" + _h3GuideCache.text;
+    return _h3GuideCache.text;
   }
-  let guide = "";
+  let system = "";
   try {
-    // /spa/skill_doc 返回 {success, doc: {...}}，正文嵌在 doc 字段
+    // 单一技能文档：核心规则 + 四字段写作指南，前端不再自行拼接
     const resp = await getJSON(`/spa/skill_doc?key=${encodeURIComponent("h3-writing-guide")}`);
     const content = resp?.doc?.content ?? resp?.content ?? "";
-    if (content) guide = _cleanGuideText(content);
+    if (content) system = _cleanGuideText(content);
   } catch (e) {
-    // 指南拉取失败：只用核心规则，不断链（后端未重启 / 文档被删时会出现）
-    console.warn("[MRD] 写作指南拉取失败，网页通道 H3 仅使用核心规则：", e?.message || e);
+    // 文档拉取失败：用内置兜底规则，不断链（后端未重启 / 文档被删时会出现）
+    console.warn("[MRD] 网页 H3 技能文档拉取失败，仅使用内置兜底规则：", e?.message || e);
   }
-  _h3GuideCache = { at: now, text: guide };
-  if (guide) {
-    console.info(`[MRD] 网页通道 H3 system 已注入写作指南（${guide.length} 字符，60s 缓存）`);
+  _h3GuideCache = { at: now, text: system };
+  if (system) {
+    console.info(`[MRD] 网页通道 H3 system 已加载技能文档（${system.length} 字符，60s 缓存）`);
   }
-  return guide
-    ? WEB_CHAT_H3_SYSTEM + "\n\n## Four-Field Writing Guide\n" + guide
-    : WEB_CHAT_H3_SYSTEM;
+  return system || WEB_CHAT_H3_SYSTEM;
 }
 // 旧名保留，避免外部脚本引用失效
 const DEEPSEEK_H3_SYSTEM = WEB_CHAT_H3_SYSTEM;
@@ -629,7 +627,7 @@ export function strataServerStart({ path = "", port = 0, args = "", config = {} 
   return postJSON("/llm/strata/start", { path, port, args, config });
 }
 
-// 停止并回收进程（插件托管实例或当前端口上的外部 strata 进程树）
+// 停止并回收进程（仅回收插件托管的实例，外部 strata App 不受影响）
 export function strataServerStop() {
   return postJSON("/llm/strata/stop", {});
 }

@@ -217,6 +217,7 @@ function onKeydown(e) {
                   :class="{ 'mrd-himo-skillitem': true, selected: selectedIds.includes(s.id) }"
                   :disabled="skillDisabled(s)"
                 >
+                  <el-checkbox :checked="selectedIds.includes(s.id)"></el-checkbox>
                   <span class="mrd-himo-skillname">{{ s.name }}</span>
                   <span v-if="s.hasScript" class="mrd-himo-skilltag">script</span>
                   <span v-if="s.hasDoc" class="mrd-himo-skilltag md">md</span>
@@ -296,13 +297,12 @@ function onKeydown(e) {
 
 <style>
 .mrd-himo-ddmenu .el-dropdown-menu__item.mrd-himo-skillitem.selected { background: rgba(108, 92, 231, 0.18); color: #cfc7ff; }
-.mrd-himo-skillname { flex: 1; font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mrd-himo-skillname { flex: 1; font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-left: 8px; }
 .mrd-himo-skilltag {
   flex: none;
   font-size: 9.5px;
   padding: 3px 5px;
   margin-left: 10px;
-  margin-right: -10px;
   border-radius: 6px;
   color: #facc15;
   border: 1px solid rgba(250, 204, 21, 0.4);

@@ -97,9 +97,8 @@ def image_analysis(gguf_path: str, mmproj_path: str, prompt: str,
 
 # ── H3 skills 模板 ──────────────────────────────────────────────
 # 模板统一放在 resources/skill_flows/h3-prompt-builder/（历史位于 prompt/，已整合）：
-#   prompt.md                       主模板（骨架 + 规则 + 占位符）
-#   h3-writing-guide.md             四字段写作指南（注入 {{skills_guide}}，中英通用；
-#                                   输出语言由 lang_note 控制，不再分中英两份）
+#   prompt.md                       历史旧导演台主模板（depreciate；已内置四字段写作指南）
+#   h3-writing-guide.md             原独立写作指南（正文已并入 prompt.md，保留文件兼容旧调用）
 #   prompt_translate_to_en.md       中→英翻译 skill（_translate_h3_prompt_to_en 加载）
 #   minimaxh3_official_ref2v_prompt_writing.txt  官方原版六段式指南（存档，运行时不读取）
 _H3_SKILLS_DIR = os.path.join(
@@ -121,10 +120,9 @@ _AUDIO_RELATION_TEXT = {
 # 技能定义在 SQLite（类别 render_mode 决定注入方式）；指令块渲染只有一份实现，
 # 服务端三种模式与三种网页桥接共用，本文件不再内置任何类别专用规则。
 def _load_h3_skills_template(lang: str = "en") -> str:
-    """加载四字段写作指南（注入主模板 {{skills_guide}} 占位符）。
+    """加载四字段写作指南（兼容旧调用；历史主模板已内置该指南）。
 
-    中英共用一份（h3-writing-guide）：输出语言由主模板 lang_note 强制，
-    保留 lang 参数仅为兼容旧调用签名；DB 优先（技能文档面板可编辑）。
+    网页通道统一使用 h3-writing-guide 技能文档；本函数仅为旧服务端路径保留。
     """
     return _load_skill_doc("h3-writing-guide", _H3_SKILLS_TEMPLATE_PATH)
 
@@ -132,7 +130,7 @@ def _load_h3_skills_template(lang: str = "en") -> str:
 def _build_h3_prompt(skills: str, prompt: str, has_image: bool, duration_seconds: float = 0, lang: str = "en", skill_notes: str = "") -> str:
     """用通用模板（resources/skill_flows/h3-prompt-builder/prompt.md）组装 H3 生成提示词。
 
-    - skills：四字段写作指南（resources/skill_flows/h3-prompt-builder/h3-writing-guide.md）
+    - skills：兼容参数；历史主模板已内置写作指南，传值仅作兜底
     - skill_notes：分镜技能注入块（lib/skill_notes.py 按 DB 类别 render_mode 渲染；
       服务端与桥接共用同一份）
     - 模板与注入块均不申明触发词写法：camera motion 等触发词由用户写在全局提示词中

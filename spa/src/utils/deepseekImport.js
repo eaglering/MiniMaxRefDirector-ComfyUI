@@ -36,7 +36,7 @@ export const IMPORT_STEPS = [
   { key: "subjects", label: "主体设计", hint: "生成角色 / 场景主体条目" },
   { key: "firstframe", label: "首帧图提示词", hint: "补齐缺失镜头的首/尾帧提示词（需先执行分镜设计）" },
   { key: "audio", label: "音频设计", hint: "生成音频条目" },
-  { key: "h3", label: "批量转H3提示词", hint: "把分镜逐镜转为 H3 提示词（不注入技能指南 / skill_notes）" },
+  { key: "h3", label: "批量转H3提示词", hint: "把分镜逐镜转为 H3 提示词（使用网页 H3 技能文档，不注入 skill_notes）" },
 ];
 
 // 取消令牌：dialog 的「取消」按钮置 token.cancelled = true（并调 deepseekCancel）
@@ -699,7 +699,7 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
 }
 
 /**
- * 步骤 6：批量分镜转 H3 提示词（不注入 skills guide / skill_notes）。
+ * 步骤 6：批量分镜转 H3 提示词（使用 h3-writing-guide 技能文档；不注入 skill_notes）。
  * 会话轮换策略：新开会话 → 随机咨询 1-2 个分镜 → 关闭该会话 → 再开新会话，
  * 循环直到全部转换（降低单会话高频连发触发站点风控的概率）。
  * 调用失败时先直接读取站点最后回复（页面有产出但不代表调用成功）；仍拿不到
@@ -715,7 +715,7 @@ export async function runH3Step(
     throw new Error("请先执行「分镜设计」步骤");
   }
   const total = state.shots.length;
-  // 写作指南整批只拉取一次（60s 缓存），注入每镜的 system
+  // 网页 H3 技能文档整批只拉取一次（60s 缓存），注入每镜的 system
   const system = await buildWebChatH3System();
   onLog("info", `批量转换 ${total} 个镜头为 H3 提示词（始终新开会话，不复用分镜/故事会话 → 随机 1-2 镜 → 关闭会话 → 轮换）…`);
   // 会话轮换状态：chatId 为空表示下次发送要开新会话

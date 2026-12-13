@@ -6,7 +6,7 @@ import { computed, reactive, ref } from "vue";
 import { ElMessage, ElNotification } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
 import { useSplitterMemory } from "../../utils/splitter.js";
-import { buildWebChatH3System, parseH3Lenient } from "../../utils/llm.js";
+import { parseH3Lenient } from "../../utils/llm.js";
 import { addSkillDict, addSkillCategory, fetchSkillNotes } from "../../api/client.js";
 import { framesToSeconds } from "../../utils/media.js";
 import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
@@ -222,7 +222,6 @@ async function generateH3(lang) {
         duration: 0,
       });
     }
-    const system = await buildWebChatH3System();
     const parts = [];
     const secs = framesToSeconds(seg.length, ws.widgets.frame_rate);
     if (secs) parts.push(`Duration: ${secs}s.`);
@@ -243,8 +242,8 @@ async function generateH3(lang) {
         label: "转H3提示词",
         hint: "转换为 H3 提示词并写入右侧四栏",
         runner: "shotH3",
+        docs: ["h3-writing-guide"],
         h3Prompt: prompt,
-        h3System: system,
         lang,
         emptyHint: "请先输入用户提示词",
       }],

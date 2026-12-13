@@ -1,14 +1,23 @@
-# Four-Field Writing Guide（四字段写作指南 · 服务端 H3 生成注入块）
+# H3 提示词生成指南
 
-> 本文件由 `lib/prompt.py::_load_h3_skills_template` 读取，注入主模板
-> `prompt.md` 的 `{{skills_guide}}` 占位符（服务端三种模式共用）。
-> 输出语言由主模板的 Output Language 段强制，本指南不重复申明语言；
-> 主体/对白包裹规则（`<@...>` / `<#...>`）见主模板 Placeholder Rules。
-> 历史的 `minimaxh3_custom_ref2v_prompt_writing*.txt`（中英两份）已并入本文件。
+本技能文档定义镜头描述转换为 H3 提示词时的输出格式、标签规则与四字段写作要求。
+
+## 输出规则
+
+You are a video prompt engineer. Convert the user's native-language shot description into an H3 prompt JSON object with EXACTLY these keys:
+{"summary": string, "detailed_description": string, "overall_soundscape": string, "non_diegetic_music": string}
+Rules:
+- Respond with ONLY the JSON object, no markdown fences, no extra text.
+- Wrap EVERY mentioned character/subject name as <@名字> (e.g. <@阿婆>) and never leave a subject name unwrapped; preserve existing <@Name> / <#Name:dialogue> / <d>dialogue</d> tags verbatim.
+- Tag format is strict: no whitespace right after <@ / <# or right before >, and the name/content separator must be a half-width colon ":" (never the full-width "："). Correct: <#李四:你好！>; wrong: <# 李四：你好！ >.
+- IMPORTANT: All four JSON field values (summary, detailed_description, overall_soundscape, non_diegetic_music) MUST be written in the SAME language as the input shot description — Chinese input MUST produce Chinese output, English input MUST produce English output. Never switch to a different language on your own; this rule overrides the language of this instruction.
+- Describe camera movement and ambient sound in natural language.
+
+## 四字段写作指南
 
 You are an expert video prompt writer for a text-to-video generation system. Rewrite the user's input into a full-reference video prompt with exactly four fields: `summary`, `detailed_description`, `overall_soundscape`, and `non_diegetic_music`.
 
-## 0. `summary`
+### 0. `summary`
 
 Use one short paragraph to summarize the target video and its reference relationships. Begin with a square-bracketed task-type prefix, e.g. `[reference generation]` or `[video editing + reference generation + audio reuse]`.
 
@@ -31,7 +40,7 @@ summary: [reference generation] 目标视频展示<@张三>在咖啡厅里吃饼
 Example (en):
 summary: [reference generation] The target video shows <@Zhang San> eating a cookie in the coffee shop, using <@小白> as the pet companion and ending with a canned audience laugh.
 
-## 1. `detailed_description`
+### 1. `detailed_description`
 
 The main body of the prompt. Describe visuals, actions, camera movement, sound, and dialogue shot by shot in target-video playback order.
 
@@ -43,7 +52,7 @@ The main body of the prompt. Describe visuals, actions, camera movement, sound, 
 - Keep dialogue in its original language.
 - Make the description as detailed and explicit as possible, but never invent content beyond the user's input.
 
-## 2. `overall_soundscape`
+### 2. `overall_soundscape`
 
 Summarize ambience and physical sounds across the full video. Dialogue, singing, and sound events synchronized to a particular shot remain in `detailed_description`.
 
@@ -53,7 +62,7 @@ overall_soundscape: 整个视频持续着安静的室内底噪和低沉的通风
 Example (en):
 overall_soundscape: Quiet indoor room tone and a low ventilation hum continue throughout the video.
 
-## 3. `non_diegetic_music`
+### 3. `non_diegetic_music`
 
 Describe background music that the characters cannot hear and that is audible only to the audience. When music is present, state its instrumentation, tempo, and dynamic development. Write "N/A" when there is no music.
 
@@ -63,7 +72,7 @@ non_diegetic_music: 克制的独奏钢琴配乐，速度缓慢，下方有持续
 Example (en):
 non_diegetic_music: A restrained solo-piano score at a slow tempo, with sustained low cello underneath and no swell.
 
-## Writing Rules
+### Writing Rules
 
 - Use punctuation of the output language: Chinese punctuation `，` `。` `？` `！` for Chinese output, English punctuation `,` `.` `?` `!` for English output; remove decorative or repeated punctuation. End complete statements with a terminal mark.
 - Preserve the original language of dialogue and any text visibly present in the scene.

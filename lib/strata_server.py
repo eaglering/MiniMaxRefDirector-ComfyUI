@@ -151,6 +151,11 @@ def build_launch_args(opts: dict[str, Any] | None, port: int, launch_script: str
         "--mtp", mtp,
         "--tune", tune,
         "--port", str(int(port or DEFAULT_PORT)),
+        # Strata 的 launch 配置名只由模型与上下文推导，两个自定义构建（如
+        # Compact / Compact-v3）会同落到 compact-256k.json 并互相覆盖报错。
+        # --save-preset 实际会设置 Runner.name（报错里的 --name 是错误提示），
+        # 用它生成独立 launch 名，避免共用同一份 launch 配置。
+        "--save-preset", f"{label}-{context}",
         "--access", "local",
         "--no-api-key",
         "--no-tui",
@@ -390,14 +395,9 @@ def status() -> dict:
     cfg_port = _configured_port()
     if not st["running"] and not st["loading"] and cfg_port:
         cfg_ctx = _configured_context()
-        # 先看是否已有同端口 strata 进程在下载/加载引擎（插件重启后仍可能存在）
-        existing = _find_existing_pids(cfg_port)
-        if existing:
-            return {
-                "running": False, "loading": True, "pid": existing[0],
-                "endpoint": endpoint(cfg_port), "model": "", "port": cfg_port,
-                "context": 0, "configured_context": cfg_ctx, "context_mismatch": False,
-            }
+        # 先判健康：外部 Strata 已就绪时，/v1/models 返回 200 即应复用。
+        # 进程发现只用于区分“仍在下载/加载”，不能覆盖健康状态，否则会把
+        # 已就绪的外部实例误报为 loading（提示词导入因此失败）。
         if _health_ok(cfg_port):
             model, ctx = _detect_runtime(cfg_port)
             return {
@@ -406,6 +406,13 @@ def status() -> dict:
                 "model": model, "port": cfg_port,
                 "context": ctx, "configured_context": cfg_ctx,
                 "context_mismatch": bool(ctx and cfg_ctx and _context_tokens(cfg_ctx) != ctx),
+            }
+        existing = _find_existing_pids(cfg_port)
+        if existing:
+            return {
+                "running": False, "loading": True, "pid": existing[0],
+                "endpoint": endpoint(cfg_port), "model": "", "port": cfg_port,
+                "context": 0, "configured_context": cfg_ctx, "context_mismatch": False,
             }
     return st
 
