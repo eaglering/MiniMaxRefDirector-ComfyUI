@@ -221,7 +221,7 @@ async function stopStrata() {
   try {
     await strataServerStop();
     ssStatus.value = null;
-    ElMessage.success("Strata 已停止（本插件托管的实例已回收；外部 App 不受影响）");
+    ElMessage.success("Strata 已停止（当前端口上的 Strata 进程树已回收）");
   } catch (e) {
     ElMessage.error(e.message || String(e));
   } finally {
@@ -526,7 +526,13 @@ async function testConnection() {
           <label>
             服务控制&nbsp;&nbsp;-&nbsp;&nbsp;
             <small class="mrd-ls-status">
-              <template v-if="ssStatus?.running">运行中：{{ ssStatus.model || "default" }}（{{ ssStatus.endpoint }}）</template>
+              <template v-if="ssStatus?.running">
+                运行中：{{ ssStatus.model || "default" }}（{{ ssStatus.endpoint }}）
+                <span v-if="ssStatus.context"> · 实际 {{ ssStatus.context }} tokens</span>
+                <span v-if="ssStatus.context_mismatch" class="mrd-ss-warn">
+                  · 配置 {{ ssStatus.configured_context || "未设置" }} 未生效
+                </span>
+              </template>
               <template v-else-if="ssStatus?.loading">模型加载中…</template>
               <template v-else>已停止</template>
             </small>
@@ -535,6 +541,7 @@ async function testConnection() {
             <el-button type="primary" :loading="ssBusy" :disabled="ssStatus?.running" @click="startStrata">启动</el-button>
             <el-button type="danger" plain :loading="ssBusy" :disabled="!ssStatus?.running && !ssStatus?.loading" @click="stopStrata">停止</el-button>
           </div>
+          <p v-if="ssStatus?.warning" class="mrd-field-hint mrd-ss-warn">{{ ssStatus.warning }}</p>
           <pre v-if="ssLog" class="mrd-ls-log">{{ ssLog }}</pre>
         </div>
       </template>
@@ -651,6 +658,7 @@ async function testConnection() {
 .mrd-bridge-hint { grid-column: 1 / -1; }
 .mrd-ds-row { display: flex; gap: 8px; align-items: center; }
 .mrd-ls-status { color: #6b7488; }
+.mrd-ss-warn { color: #e6a23c; }
 .mrd-ls-log { max-height: 140px; overflow: auto; font-size: 10.5px; line-height: 14px; color: #f87171; background: rgba(248,113,113,0.06); border: 1px dashed rgba(248,113,113,0.35); border-radius: 4px; padding: 6px 8px; margin: 8px 0 0; white-space: pre-wrap; word-break: break-all; }
 .mrd-ds-row .el-input { flex: 1; }
 .mrd-ds-row .el-button { flex: none; }

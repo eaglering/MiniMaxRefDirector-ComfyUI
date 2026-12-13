@@ -9,6 +9,7 @@ cmd.exe，真正的 Python/引擎子进程会残留，因此统一用 taskkill /
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 
 
@@ -51,5 +52,25 @@ def terminate_process_tree(proc: subprocess.Popen, timeout: float = 8.0) -> None
     except Exception:
         try:
             proc.kill()
+        except Exception:
+            pass
+
+
+def terminate_pid_tree(pid: int, timeout: float = 8.0) -> None:
+    """按 PID 终止整棵进程树（句柄丢失时回收外部启动的实例）。"""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/pid", str(int(pid)), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
         except Exception:
             pass

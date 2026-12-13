@@ -342,7 +342,7 @@ async def strata_start_api(request: web.Request) -> web.Response:
 
 @_routes.post(f"{API_PREFIX}/llm/strata/stop")
 async def strata_stop_api(request: web.Request) -> web.Response:
-    """停止 strata 引擎并回收进程（仅回收插件托管的实例，外部 App 不受影响）。"""
+    """停止 strata 引擎并回收进程（含当前端口上的外部 strata 进程树）。"""
     try:
         from .lib.strata_server import stop
 

@@ -17,29 +17,42 @@ function nowTime() {
 // 选中技能 md 内容缓存（key: `${sessionId}:${skillId}`；运行时缓存不落盘）
 const skillMdCache = new Map();
 const skillNotified = new Set();
+const SKILL_MD_TOTAL_MAX = 32_000; // 多选技能合计注入上限（字符），避免挤占 64K 上下文
 
-// 单选技能 md 内容 → system 指令注入（无 doc 的纯 script 技能注入空串）
+// 多选技能 md → system 指令注入（无 doc 的纯 script 技能注入空串）
 // 返回 { md, name, truncated }：truncated 时前端会话里给出可见提示，避免用户误以为技能没发。
 async function resolveSkillMd(session) {
-  const sid = Array.isArray(session?.skills) && session.skills.length
-    ? String(session.skills[0] || "")
-    : "";
-  if (!sid) return { md: "", name: "", truncated: false };
-  const key = `${session.id}:${sid}`;
-  if (skillMdCache.has(key)) return skillMdCache.get(key);
-  try {
-    const res = await fetchSkillEnhanceContent(sid);
-    const info = res?.success ? {
-      md: String(res.content || ""),
-      name: String(res.skill?.name || sid),
-      truncated: !!res.truncated,
-    } : { md: "", name: "", truncated: false };
-    skillMdCache.set(key, info);
-    return info;
-  } catch (e) {
-    console.warn("[Himo] 技能文档读取失败：", sid, e);
-    return { md: "", name: "", truncated: false };
-  }
+  const ids = (Array.isArray(session?.skills) ? session.skills : [])
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+  if (!ids.length) return { md: "", name: "", truncated: false };
+  const infos = await Promise.all(ids.map(async (sid) => {
+    const key = `${session.id}:${sid}`;
+    if (skillMdCache.has(key)) return skillMdCache.get(key);
+    try {
+      const res = await fetchSkillEnhanceContent(sid);
+      const info = res?.success ? {
+        md: String(res.content || ""),
+        name: String(res.skill?.name || sid),
+        truncated: !!res.truncated,
+      } : { md: "", name: "", truncated: false };
+      skillMdCache.set(key, info);
+      return info;
+    } catch (e) {
+      console.warn("[Himo] 技能文档读取失败：", sid, e);
+      return { md: "", name: "", truncated: false };
+    }
+  }));
+  const usable = infos.filter((x) => x.md);
+  if (!usable.length) return { md: "", name: ids.join("、"), truncated: false };
+  const combined = usable
+    .map((x) => `【增强技能：${x.name}】\n${x.md}`)
+    .join("\n\n");
+  return {
+    md: combined.slice(0, SKILL_MD_TOTAL_MAX),
+    name: usable.map((x) => x.name).join("、"),
+    truncated: usable.some((x) => x.truncated) || combined.length > SKILL_MD_TOTAL_MAX,
+  };
 }
 
 function newSessionData(config = {}) {
@@ -149,8 +162,9 @@ export const useHimo = defineStore("himo", () => {
     try {
       const skill = await resolveSkillMd(session);
       const skillMd = skill.md;
-      if (skillMd && !skillNotified.has(session.id)) {
-        skillNotified.add(session.id);
+      const notifyKey = `${session.id}:${(session.skills || []).join(",")}`;
+      if (skillMd && !skillNotified.has(notifyKey)) {
+        skillNotified.add(notifyKey);
         addMessage(session, "system",
           `已注入增强技能：${skill.name}${skill.truncated ? "（文档已按 64K 上下文限制截断）" : ""}`);
       }
@@ -247,23 +261,24 @@ export const useHimo = defineStore("himo", () => {
     void sendInitialTask(session);
   }
 
-  // 用户发送（composer 输入）
+  // 用户发送（composer 输入）：空输入 + 已选技能 = 仅按所选技能执行
   async function sendMessage(sessionId, text) {
     const session = sessionOf(sessionId);
     if (!session || session.busy) return;
-    const prompt = String(text || "").trim();
-    if (!prompt) return;
-    // 输入框内容与待发送任务原文一致（composer 预填后直接点发送）：
-    // 按初始任务发送，避免同一提示词发两轮
-    if (session.initialTask?.prompt && !session.taskSent
-      && prompt === String(session.initialTask.prompt).trim()) {
-      await sendInitialTask(session);
-      return;
-    }
-    // 初始任务尚未发出：用户第一条消息视为对初始任务的补充说明，先发初始任务
+    let prompt = String(text || "").trim();
+    const hasSkills = Array.isArray(session.skills) && session.skills.length > 0;
+    if (!prompt && !hasSkills) return;
+    // 待发送初始任务：空输入或输入与任务原文一致时，只发初始任务（技能随同注入）
     if (session.initialTask?.prompt && !session.taskSent) {
+      const initial = String(session.initialTask.prompt).trim();
+      if (!prompt || prompt === initial) {
+        await sendInitialTask(session);
+        return;
+      }
+      // 用户补充了新内容：先发初始任务，再发补充说明
       await sendInitialTask(session);
     }
+    if (!prompt) prompt = "请按所选技能执行。";
     let system = "";
     if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
       system = `【全局提示词】\n${ws.globalPrompt.trim()}`;
@@ -376,14 +391,15 @@ export const useHimo = defineStore("himo", () => {
     markDirty();
   }
 
-  // 带回：把最后一条助手回复交回调写回原提示词框（点击后按钮消失）
-  function bringBack(sessionId) {
+  // 带回：把指定助手回复（不传则最后一条）交回调写回来源字段。
+  // 每条回复后的带回图标会传入该条文本；自动任务仍走无参调用取最后回复。
+  function bringBack(sessionId, text = null) {
     const session = sessionOf(sessionId);
     if (!session) return false;
     const cb = callbacks[sessionId];
-    const text = lastAssistantText(session);
-    if (!text || !cb?.onBringBack) return false;
-    cb.onBringBack(text, session);
+    const content = text == null ? lastAssistantText(session) : String(text || "");
+    if (!content || !cb?.onBringBack) return false;
+    cb.onBringBack(content, session);
     session.bringBackUsed = true;
     markDirty();
     return true;

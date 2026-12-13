@@ -277,7 +277,7 @@ function close() {
         type="info"
         :closable="false"
         show-icon
-        title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：无需选择站点会话，直接在下方「故事正文」粘贴或读入整本故事，导入流程与网页代理模式一致。"
+        title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：直接在下方「故事正文」粘贴或读入整本故事。"
         class="mrd-dsi-alert"
       />
       <el-alert

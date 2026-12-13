@@ -32,7 +32,11 @@ from typing import Any
 
 import folder_paths
 
-from .proc_util import build_external_command, terminate_process_tree
+from .proc_util import (
+    build_external_command,
+    terminate_pid_tree,
+    terminate_process_tree,
+)
 
 log = logging.getLogger(__name__)
 
@@ -219,19 +223,74 @@ def _health_ok(port: int, timeout: float = 2.0) -> bool:
     return status == 200
 
 
-def _detect_model(port: int) -> str:
-    """读取 /v1/models 首个模型 id 作为当前模型名（失败回落空串）。"""
+_CTX_TOKENS = {
+    "32k": 32768, "64k": 65536, "128k": 131072,
+    "256k": 262144, "512k": 524288, "1m": 1048576,
+}
+
+
+def _context_tokens(value: Any) -> int:
+    """把 64k / 65536 等写法统一成 token 数（解析失败返回 0）。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    s = str(value or "").strip().lower()
+    if not s:
+        return 0
+    if s in _CTX_TOKENS:
+        return _CTX_TOKENS[s]
+    try:
+        if s.endswith("k"):
+            return int(float(s[:-1]) * 1024)
+        if s.endswith("m"):
+            return int(float(s[:-1]) * 1024 * 1024)
+        return int(s)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _configured_context() -> str:
+    """读取 SPA 全局配置中的 strata_context（仅用于展示/比对）。"""
+    try:
+        from ..api_config import api_config_manager
+
+        cfg = api_config_manager.load_config() or {}
+        return _norm_choice(
+            (cfg.get("spa_llm") or {}).get("strata_context"),
+            STRATA_CONTEXTS, "",
+        )
+    except Exception:
+        return ""
+
+
+def _detect_runtime(port: int) -> tuple[str, int]:
+    """读取运行中实例的模型名与实际上下文长度（不依赖插件自己的 Popen 句柄）。"""
     status, body = _http_get(f"{endpoint(port)}/v1/models", timeout=4.0)
     if status != 200 or not body:
-        return ""
+        return "", 0
     try:
         data = json.loads(body)
         models = data.get("data") or []
-        if isinstance(models, list) and models:
-            return str(models[0].get("id") or "")
+        if not isinstance(models, list) or not models:
+            return "", 0
+        first = models[0] or {}
+        model = str(first.get("id") or "")
+        context = 0
+        for key in ("max_model_len", "context_length", "max_context_length"):
+            context = _context_tokens(first.get(key))
+            if context:
+                break
+        if not context:
+            context = _context_tokens((first.get("meta") or {}).get("n_ctx"))
+        return model, context
     except (json.JSONDecodeError, AttributeError, TypeError):
-        pass
-    return ""
+        return "", 0
+
+
+def _detect_model(port: int) -> str:
+    """读取 /v1/models 首个模型 id 作为当前模型名（失败回落空串）。"""
+    return _detect_runtime(port)[0]
 
 
 def _alive(proc: subprocess.Popen | None) -> bool:
@@ -241,35 +300,79 @@ def _alive(proc: subprocess.Popen | None) -> bool:
 _EXISTING_PID_CACHE: tuple[float, list[int]] = (0.0, [])
 
 
-def _find_existing_pids(port: int) -> list[int]:
-    """探测已在运行的 strata launch 进程（ComfyUI 重启后内存记录会丢失）。
+def _strata_pids_for_port(port: int) -> list[int]:
+    """按端口找到 strata 进程树（launch / serve.server / 引擎 / runtime 父进程）。
 
-    首次启动可能要下载引擎数分钟；若此时重启 ComfyUI，旧进程仍在下载而插件
-    不知道它，再拉起一个会触发 "another update is already running"。这里用
-    WMI 命令行匹配同端口的 strata.py launch 进程，短缓存避免频繁调用。
+    ComfyUI 重启后内存 Popen 句柄会丢失，但外部 strata 仍占着端口。旧实现只
+    匹配 ``strata.py launch``，实际常见形态是 ``python -m serve.server --engine
+    strata --config ... --port 8080`` + ``strata-q4-lite.exe --serve``，导致
+    status 能看到“运行中”却拿不到 pid，stop 也无法回收。
     """
+    if os.name != "nt" or not port:
+        return []
+    ps = (
+        "$p=" + str(int(port)) + "; "
+        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and ("
+        "$_.CommandLine -like '*strata.py*launch*' -or "
+        "$_.CommandLine -like '*serve.server*--engine*strata*' -or "
+        "$_.CommandLine -like '*strata-q4-lite*--serve*' -or "
+        "$_.CommandLine -like '*strata_control.runtime*--host*'"
+        ") } | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, timeout=8,
+        )
+        rows = json.loads(r.stdout or "[]")
+    except Exception:
+        return []
+    if isinstance(rows, dict):
+        rows = [rows]
+    procs: dict[int, tuple[int, str]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            pid = int(row.get("ProcessId") or 0)
+            ppid = int(row.get("ParentProcessId") or 0)
+            cmd = str(row.get("CommandLine") or "")
+        except Exception:
+            continue
+        if pid:
+            procs[pid] = (ppid, cmd)
+    seeds = [
+        pid for pid, (_, cmd) in procs.items()
+        if f"--port {port}" in cmd or f"--port={port}" in cmd
+    ]
+    if not seeds:
+        return []
+    result = set(seeds)
+    # 纳入同端口进程的祖先与后代（runtime -> serve.server -> q4-lite 引擎）
+    for _ in range(len(procs) + 1):
+        changed = False
+        for pid, (ppid, _) in procs.items():
+            if pid in result:
+                continue
+            is_parent = ppid in result
+            is_ancestor = any(
+                child in result and parent == pid
+                for child, (parent, _) in procs.items()
+            )
+            if is_parent or is_ancestor:
+                result.add(pid)
+                changed = True
+        if not changed:
+            break
+    return sorted(result)
+
+
+def _find_existing_pids(port: int) -> list[int]:
+    """探测已在运行的 strata 进程（ComfyUI 重启后内存记录会丢失），短缓存。"""
     global _EXISTING_PID_CACHE
     now = time.monotonic()
     cached_at, cached = _EXISTING_PID_CACHE
     if cached and now - cached_at < 5.0:
         return cached
-    pids: list[int] = []
-    if os.name == "nt" and port:
-        ps = (
-            "$p=" + str(int(port)) + "; "
-            "Get-CimInstance Win32_Process | Where-Object { "
-            "$_.CommandLine -like '*strata.py*launch*' -and "
-            "$_.CommandLine -like ('*--port '+$p+'*') } | "
-            "Select-Object -ExpandProperty ProcessId"
-        )
-        try:
-            r = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps],
-                capture_output=True, text=True, timeout=8,
-            )
-            pids = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
-        except Exception:
-            pids = []
+    pids = _strata_pids_for_port(port)
     _EXISTING_PID_CACHE = (now, pids)
     return pids
 
@@ -286,18 +389,23 @@ def status() -> dict:
     st = _status_of(proc, port, model)
     cfg_port = _configured_port()
     if not st["running"] and not st["loading"] and cfg_port:
-        # 先看是否已有同端口 launch 进程在下载/加载引擎（插件重启后仍可能存在）
+        cfg_ctx = _configured_context()
+        # 先看是否已有同端口 strata 进程在下载/加载引擎（插件重启后仍可能存在）
         existing = _find_existing_pids(cfg_port)
         if existing:
             return {
                 "running": False, "loading": True, "pid": existing[0],
                 "endpoint": endpoint(cfg_port), "model": "", "port": cfg_port,
+                "context": 0, "configured_context": cfg_ctx, "context_mismatch": False,
             }
         if _health_ok(cfg_port):
+            model, ctx = _detect_runtime(cfg_port)
             return {
                 "running": True, "loading": False, "pid": None,
                 "endpoint": endpoint(cfg_port),
-                "model": _detect_model(cfg_port), "port": cfg_port,
+                "model": model, "port": cfg_port,
+                "context": ctx, "configured_context": cfg_ctx,
+                "context_mismatch": bool(ctx and cfg_ctx and _context_tokens(cfg_ctx) != ctx),
             }
     return st
 
@@ -320,13 +428,19 @@ def _status_of(proc, port, model) -> dict:
     """
     alive = _alive(proc)
     healthy = _health_ok(port) if (alive and port) else False
+    runtime_model, runtime_ctx = _detect_runtime(port) if (alive or not proc) and port else ("", 0)
+    cfg_ctx = _configured_context()
+    mismatch = bool(runtime_ctx and cfg_ctx and _context_tokens(cfg_ctx) != runtime_ctx)
     return {
         "running": bool(alive and healthy),
         "loading": bool(alive and not healthy),
         "pid": proc.pid if alive else None,
         "endpoint": endpoint(port) if alive else "",
-        "model": model if alive else "",
+        "model": runtime_model or (model if alive else ""),
         "port": port if alive else None,
+        "context": runtime_ctx,
+        "configured_context": cfg_ctx,
+        "context_mismatch": mismatch,
     }
 
 
@@ -463,10 +577,18 @@ def stop() -> dict:
     if proc is not None and proc.poll() is None:
         log.info("[strata] 停止（pid=%s）", proc.pid)
         _terminate(proc)
-    elif proc is None:
-        # 兜底：ComfyUI 重启后句柄丢失，但旧 strata 进程可能仍在
+        return {"running": False, "stopped": True, "managed": True}
+    if proc is None:
+        # 句柄丢失（ComfyUI 重启 / 外部启动）：按配置端口兜底回收同端口进程树
+        port = _configured_port()
+        pids = _strata_pids_for_port(port) if port else []
+        if pids:
+            log.info("[strata] 无托管句柄，回收外部实例 pid=%s", pids)
+            for pid in pids:
+                terminate_pid_tree(pid)
+            return {"running": False, "stopped": True, "managed": False, "pids": pids}
         log.info("[strata] 无运行中的实例句柄")
-    return {"running": False, "stopped": proc is not None}
+    return {"running": False, "stopped": False, "managed": proc is not None}
 
 
 def mark_activity() -> None:
@@ -533,6 +655,13 @@ def ensure_running() -> dict:
     global _LAST_USE
     st = status()
     if st.get("running"):
+        if st.get("context_mismatch"):
+            st["warning"] = (
+                f"运行实例上下文 {st.get('context') or '未知'} 与配置 "
+                f"{st.get('configured_context') or '未知'} 不一致；已复用现有实例。"
+                "128k/256k 在当前 q4_lite 引擎已知崩溃，请先用 64k 并重启引擎。"
+            )
+            log.warning("[strata] %s", st["warning"])
         mark_activity()
         _ensure_watchdog()
         return st
@@ -567,13 +696,24 @@ def ensure_running() -> dict:
     _LAST_USE = time.monotonic()
     if not path:
         # 外部运行模式（strata 桌面 App / 手动启动）：只探测，不接管进程
-        model = _detect_model(port)
+        model, ctx = _detect_runtime(port)
+        cfg_ctx = _configured_context()
+        mismatch = bool(ctx and cfg_ctx and _context_tokens(cfg_ctx) != ctx)
         if _health_ok(port):
-            log.info("[strata] 复用外部运行实例：%s（model=%s）", endpoint(port), model or "default")
-            return {
+            log.info("[strata] 复用外部运行实例：%s（model=%s, ctx=%s）", endpoint(port), model or "default", ctx or "?")
+            st = {
                 "running": True, "loading": False, "pid": None,
                 "endpoint": endpoint(port), "model": model, "port": port,
+                "context": ctx, "configured_context": cfg_ctx,
+                "context_mismatch": mismatch,
             }
+            if mismatch:
+                st["warning"] = (
+                    f"运行实例上下文 {ctx or '未知'} 与配置 {cfg_ctx or '未知'} 不一致；"
+                    "已复用现有实例，128k/256k 当前引擎已知崩溃。"
+                )
+                log.warning("[strata] %s", st["warning"])
+            return st
         raise ValueError(
             "未配置 strata 可执行文件路径，且本地探测 "
             f"{endpoint(port)}/v1/models 未就绪：请先启动 strata（桌面 App / "

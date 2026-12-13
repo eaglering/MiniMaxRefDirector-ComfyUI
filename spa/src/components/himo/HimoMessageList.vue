@@ -1,6 +1,8 @@
 <script setup>
 // 消息区：用户右对齐紫色气泡 / 助手左对齐深灰气泡 / system 提示居中灰字
 import { nextTick, ref, watch } from "vue";
+import { ElMessage } from "element-plus";
+import { Back, Connection, CopyDocument, HelpFilled, Share } from "@element-plus/icons-vue";
 import { useHimo } from "../../stores/himo.js";
 
 const props = defineProps({
@@ -22,6 +24,21 @@ watch(
 function isJsonish(text) {
   return /^\s*[{[]/.test(String(text || ""));
 }
+
+function copyText(text) {
+  navigator.clipboard.writeText(text || "").then(
+    () => ElMessage.success("已复制到剪贴板"),
+    () => ElMessage.error("复制失败")
+  );
+}
+function bringBackMessage(m) {
+  if (!props.session || !props.session.bringBack) return;
+  if (himo.bringBack(props.session.id, m.text)) {
+    ElMessage.success("已带回该条回复");
+  } else {
+    ElMessage.info("该会话暂无带回目标");
+  }
+}
 </script>
 
 <template>
@@ -35,7 +52,26 @@ function isJsonish(text) {
           <pre v-if="isJsonish(m.text)" class="mrd-himo-pre">{{ m.text }}</pre>
           <template v-else>{{ m.text }}</template>
         </div>
-        <div v-if="m.role !== 'system'" class="mrd-himo-time">{{ m.time }}</div>
+        <div v-if="m.role !== 'system'" class="mrd-himo-time">
+          <span>{{ m.time }}</span>
+          <el-button
+            class="mrd-himo-bringback-icon"
+            link
+            title="复制"
+            @click.stop="copyText(m.text)"
+          >
+            <el-icon :size="14"><CopyDocument /></el-icon>
+          </el-button>
+          <el-button
+            v-if="m.role === 'assistant' && session?.bringBack"
+            class="mrd-himo-bringback-icon"
+            link
+            title="把这条回复带回原提示词框"
+            @click.stop="bringBackMessage(m)"
+          >
+            <el-icon :size="14"><Connection /></el-icon>
+          </el-button>
+        </div>
       </div>
       <div v-if="session.busy" class="mrd-himo-row">
         <div class="mrd-himo-bubble bubble-assistant mrd-himo-waiting">思考中…</div>
@@ -100,7 +136,20 @@ function isJsonish(text) {
   border-radius: 10px;
   background: rgba(127, 127, 127, 0.08);
 }
-.mrd-himo-time { font-size: 10px; color: #4b5366; }
+.mrd-himo-time {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: #4b5366;
+}
+.mrd-himo-bringback-icon {
+  padding: 0;
+  height: auto;
+  margin-left: 2px;
+  color: #4b5366;
+}
+.mrd-himo-bringback-icon:hover { color: #a9b1c3; }
 .mrd-himo-waiting { color: #6b7488; animation: mrd-himo-pulse 1.2s infinite; }
 @keyframes mrd-himo-pulse {
   0%, 100% { opacity: 1; }

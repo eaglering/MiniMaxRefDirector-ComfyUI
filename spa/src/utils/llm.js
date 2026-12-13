@@ -629,7 +629,7 @@ export function strataServerStart({ path = "", port = 0, args = "", config = {} 
   return postJSON("/llm/strata/start", { path, port, args, config });
 }
 
-// 停止并回收进程（仅回收插件托管的实例，外部 strata App 不受影响）
+// 停止并回收进程（插件托管实例或当前端口上的外部 strata 进程树）
 export function strataServerStop() {
   return postJSON("/llm/strata/stop", {});
 }

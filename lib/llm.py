@@ -96,8 +96,10 @@ def list_strata_files() -> list[str]:
         for f in entries:
             if f.lower().endswith(".strata"):
                 full = os.path.join(d, f)
-                if full not in seen:
-                    seen.add(full)
+                # 同一物理文件可能因 llm/LLM 两种路径写法出现两次，按真实路径去重
+                key = os.path.normcase(os.path.realpath(full))
+                if key not in seen:
+                    seen.add(key)
                     out.append(full.replace("\\", "/"))
     return sorted(out)
 

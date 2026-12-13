@@ -299,6 +299,9 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
       prompt:
         `我给你一篇完整故事的全文。请通读并记住全部内容，不要分析、不要总结；` +
         `后续我会基于全文给出分镜 / 主体 / 音频等任务指令。\n\n【故事全文】\n${storyText}`,
+      // 服务端模式没有站点会话，必须把全文留在 localMessages，
+      // 否则后续分镜/主体/音频步骤拿不到导入的上下文。
+      withHistory: true,
     });
     finishStoryImport(state, storyText, "", onLog);
     return null;
@@ -458,13 +461,21 @@ function finishOutline(state, outline, onLog) {
 export async function runStoryboardStep(state, { token = null, onLog = () => {} } = {}) {
   // 正文模式（故事已导入）：复用导入会话，直接依据会话上下文中的故事全文分镜
   if (state.storyImported) {
-    if (!state.sessionId) throw new Error("请先执行「故事导入」步骤");
+    // 服务端模式（strata/llama-server/api/ollama）没有站点会话 id，
+    // 故事全文保存在 localMessages / state.storyText 中，不应再被 sessionId 拦截。
+    if (state.site && !state.sessionId) throw new Error("请先执行「故事导入」步骤");
     checkCancelled(token);
-    onLog("info", "在故事会话内依据全文进行分镜设计（storyboard-design，通常 40-120s）…");
+    onLog("info", state.site
+      ? "在故事会话内依据全文进行分镜设计（storyboard-design，通常 40-120s）…"
+      : "服务端模式：依据已导入的故事全文进行分镜设计（storyboard-design，通常 40-120s）…");
     const sbTpl = await loadSkill("storyboard-design");
+    const storyContext = state.site
+      ? ""
+      : `【故事全文】\n${state.storyText || ""}\n\n`;
     const sbPrompt = fillTemplate(sbTpl, {
       input:
-        "（分镜指令）本会话上方已完整发送故事全文。请通读全文，依据故事全文做分镜设计，" +
+        storyContext +
+        "（分镜指令）上方已完整提供故事全文。请通读全文，依据故事全文做分镜设计，" +
         "不要遗漏主线与关键情节；全文中的台词、字幕、音效/环境音、运镜等制作要素" +
         "必须逐场原样保留，台词保留原句全文与说话人，一句都不许丢；无台词的场次显式写「无台词」。",
       timeline_digest: state.timelineDigest,
@@ -474,7 +485,7 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
       prompt: sbPrompt,
       expectJson: true,
     });
-    state.storyboardChatId = state.sessionId;
+    state.storyboardChatId = state.site ? state.sessionId : "";
     const sb = parseJsonOrFail(sbText, { what: "分镜设计", onLog });
     const shots = Array.isArray(sb.segments) && sb.segments.length
       ? sb.segments

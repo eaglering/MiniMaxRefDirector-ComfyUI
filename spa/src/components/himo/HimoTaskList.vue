@@ -102,7 +102,7 @@ function skillLabel(key) {
         <div class="mrd-himo-task-dot">
           <span :class="st.badge.cls"></span>
         </div>
-        <span class="mrd-himo-task-body" @click="st.canRun && st.run()">
+        <span class="mrd-himo-task-body">
           <span class="mrd-himo-task-label" :class="{ striked: st.status === 'done' }">{{ st.label }}</span>
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>

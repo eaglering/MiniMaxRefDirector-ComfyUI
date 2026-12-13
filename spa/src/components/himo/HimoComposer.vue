@@ -8,7 +8,7 @@ import { useHimo } from "../../stores/himo.js";
 import { useWorkspace } from "../../stores/workspace.js";
 import { isProxyMode, scriptSkillsAllowed } from "../../utils/himoChannel.js";
 import { LLM_MODES } from "../../utils/llm.js";
-import { Back, Calendar, CaretBottom, Cpu, Grid, Promotion } from "@element-plus/icons-vue";
+import { Calendar, CaretBottom, Cpu, Grid, Promotion } from "@element-plus/icons-vue";
 
 const props = defineProps({
   session: { type: Object, default: null },
@@ -99,9 +99,11 @@ function toggleSkill(s) {
     ElMessage.info("带脚本的技能仅 llama-server / Strata / Ollama 模式支持");
     return;
   }
-  // 单选：再次点击已选技能取消选择
+  // 多选：点击切换；再次点击已选技能则取消该项
   const cur = selectedIds.value;
-  selectedIds.value = cur.includes(s.id) ? [] : [s.id];
+  selectedIds.value = cur.includes(s.id)
+    ? cur.filter((id) => id !== s.id)
+    : [...cur, s.id];
 }
 
 // dropdown command → 技能条目
@@ -110,21 +112,14 @@ function onSkillCommand(id) {
   if (s) toggleSkill(s);
 }
 
-// 当前选中技能名（按钮展示）
+// 当前选中技能名（按钮展示）：多个时显示首个 + 数量
 const selectedSkillName = computed(() => {
-  const id = selectedIds.value[0];
-  return skills.value.find((x) => x.id === id)?.name || "";
+  const ids = selectedIds.value;
+  if (!ids.length) return "";
+  const names = ids.map((id) => skills.value.find((x) => x.id === id)?.name).filter(Boolean);
+  if (!names.length) return ids[0];
+  return names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`;
 });
-
-// ---- 带回结果：把最后一条助手回复写回来源字段（增强/生成会话） ----
-function bringBackResult() {
-  if (!props.session) return;
-  if (himo.bringBack(props.session.id)) {
-    ElMessage.success("已把最后回复带回原提示词框");
-  } else {
-    ElMessage.info("暂无可带回的回复");
-  }
-}
 
 // ---- 发送 ----
 async function send() {
@@ -134,7 +129,10 @@ async function send() {
     return;
   }
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && !selectedIds.value.length) {
+    ElMessage.info("请输入消息，或先选择至少一个技能");
+    return;
+  }
   input.value = "";
   await himo.sendMessage(props.session.id, text);
 }
@@ -158,25 +156,13 @@ function onKeydown(e) {
         label="全局提示词"
         border
       />
-      <!-- 带回结果（增强/生成会话，未使用时展示）：与全局提示词同级 -->
-      <el-button
-        v-if="session?.bringBack && !session?.bringBackUsed"
-        class="mrd-himo-bringback-btn"
-        size="small"
-        :icon="Back"
-        plain
-        title="把最后一条助手回复带回原提示词框"
-        @click="bringBackResult"
-      >
-        带回结果
-      </el-button>
     </div>
     <div class="mrd-himo-input-area">
       <el-input
         v-model="input"
         type="textarea"
         class="mrd-himo-input"
-        :placeholder="session ? '输入消息…（Enter 发送，Shift+Enter 换行）' : '先新增或选择一个会话'"
+        :placeholder="session ? '输入消息…（选技能后可直接发送；Enter 发送，Shift+Enter 换行）' : '先新增或选择一个会话'"
         :disabled="!session"
         rows="3"
         @keydown="onKeydown"
@@ -217,7 +203,7 @@ function onKeydown(e) {
             :disabled="!session"
             @command="onSkillCommand"
           >
-            <button class="mrd-himo-bar-btn" title="选择技能（单选）" :disabled="!session">
+            <button class="mrd-himo-bar-btn" title="选择技能（可多选）" :disabled="!session">
               <el-icon :size="10"><Grid /></el-icon>
               <span>{{ selectedSkillName || "技能" }}<el-icon><CaretBottom /></el-icon></span>
             </button>
@@ -245,8 +231,8 @@ function onKeydown(e) {
             type="primary"
             :loading="sending"
             :icon="Promotion"
-            :disabled="!session || sending || !input.trim() || skillRequiredMissing"
-            :title="skillRequiredMissing ? '技能必选：请先选择一个技能' : ''"
+            :disabled="!session || sending || (!input.trim() && !selectedIds.length) || skillRequiredMissing"
+            :title="skillRequiredMissing ? '技能必选：请先选择一个技能' : '输入消息，或仅选择技能后发送'"
             @click="send"
           ></el-button>
         </div>
