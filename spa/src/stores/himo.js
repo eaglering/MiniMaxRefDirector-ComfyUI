@@ -17,10 +17,8 @@ function nowTime() {
 // 选中技能 md 内容缓存（key: `${sessionId}:${skillId}`；运行时缓存不落盘）
 const skillMdCache = new Map();
 const skillNotified = new Set();
-const SKILL_MD_TOTAL_MAX = 32_000; // 多选技能合计注入上限（字符），避免挤占 64K 上下文
 
 // 多选技能 md → system 指令注入（无 doc 的纯 script 技能注入空串）
-// 返回 { md, name, truncated }：truncated 时前端会话里给出可见提示，避免用户误以为技能没发。
 async function resolveSkillMd(session) {
   const ids = (Array.isArray(session?.skills) ? session.skills : [])
     .map((x) => String(x || "").trim())
@@ -49,9 +47,9 @@ async function resolveSkillMd(session) {
     .map((x) => `【增强技能：${x.name}】\n${x.md}`)
     .join("\n\n");
   return {
-    md: combined.slice(0, SKILL_MD_TOTAL_MAX),
+    md: combined,
     name: usable.map((x) => x.name).join("、"),
-    truncated: usable.some((x) => x.truncated) || combined.length > SKILL_MD_TOTAL_MAX,
+    truncated: usable.some((x) => x.truncated),
   };
 }
 
@@ -165,8 +163,7 @@ export const useHimo = defineStore("himo", () => {
       const notifyKey = `${session.id}:${(session.skills || []).join(",")}`;
       if (skillMd && !skillNotified.has(notifyKey)) {
         skillNotified.add(notifyKey);
-        addMessage(session, "system",
-          `已注入增强技能：${skill.name}${skill.truncated ? "（文档已按 64K 上下文限制截断）" : ""}`);
+        addMessage(session, "system", `已注入增强技能：${skill.name}`);
       }
       const fullSystem = [system, skillMd]
         .filter((x) => String(x || "").trim())
@@ -278,7 +275,9 @@ export const useHimo = defineStore("himo", () => {
       // 用户补充了新内容：先发初始任务，再发补充说明
       await sendInitialTask(session);
     }
-    if (!prompt) prompt = "请按所选技能执行。";
+    if (!prompt) {
+      prompt = "请严格依据上方对话中的参考内容（如有）和所选技能文档执行，只输出最终结果，不要复述技能文档。";
+    }
     let system = "";
     if (session.useGlobalPrompt && (ws.globalPrompt || "").trim()) {
       system = `【全局提示词】\n${ws.globalPrompt.trim()}`;

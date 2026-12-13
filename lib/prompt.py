@@ -606,8 +606,8 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
                   vlm_mode: str = "llama-cpp", options: dict | None = None) -> str:
     """纯文本生成（技能文档「生成提示词」等场景；与 H3 四字段 JSON 约束解耦）。
 
-    - system：技能文档内容（md 全文，作为指令前置）；prompt：渲染后的用户描述。
-      两者以分隔线拼接后作为完整提示词送入模型。
+    - system：技能文档/参考资料，只作为执行依据，不直接输出；prompt：用户请求。
+      两段显式分区并加执行规则，避免模型把技能文档当成结果复述。
     - vlm_mode：api / ollama / llama-cpp（外部 llama-server）/ *-proxy 网页会话，
       复用 generate_prompt_with_* 的超时与错误语义；返回原始文本，解析交给调用方。
     """
@@ -617,7 +617,21 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
     body = str(prompt or "").strip()
     if not body:
         raise ValueError("prompt is empty")
-    full_prompt = f"{system}\n\n---\n\n{body}" if system else body
+    if system:
+        full_prompt = (
+            "【执行规则】\n"
+            "下面的「参考资料/技能规范」仅作为完成任务的依据，不是要输出的内容。\n"
+            "- 严格参考其中的规则，完成最后的【用户请求】。\n"
+            "- 只输出最终成稿/结果，不要复述、摘录、总结或解释参考资料本身。\n"
+            "- 若参考资料与用户当前要求冲突，以用户当前要求为准。\n"
+            "Use the reference only as instructions/context. Output the final answer only; "
+            "do NOT quote, summarize or explain the reference itself.\n\n"
+            f"【参考资料/技能规范】\n{system}\n\n"
+            "---\n\n"
+            f"【用户请求】\n{body}"
+        )
+    else:
+        full_prompt = body
     if vlm_mode == "api":
         return generate_prompt_with_api(
             image=image, prompt=full_prompt, provider=opts.get("provider", "GLM"),

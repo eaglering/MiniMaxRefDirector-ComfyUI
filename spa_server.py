@@ -388,7 +388,6 @@ async def spa_skill_doc_delete(request: web.Request) -> web.Response:
 # 安装、中间代理共用）。
 
 _SKILL_ENHANCES_DIR = enhance_exec.skill_enhances_dir()
-_ENHANCE_DOC_MAX = enhance_exec.ENHANCE_DOC_MAX
 _ENHANCE_SCRIPT_TIMEOUT = enhance_exec.ENHANCE_SCRIPT_TIMEOUT
 
 
@@ -416,7 +415,7 @@ async def spa_skill_enhances(request: web.Request) -> web.Response:
 
 @_routes.get(f"{API_PREFIX}/spa/skill_enhance/content")
 async def spa_skill_enhance_content(request: web.Request) -> web.Response:
-    """单个增强技能的 md 全文：?id=（超出上限截断并标记 truncated）。"""
+    """单个增强技能的 md 全文。"""
     sid = (request.query.get("id") or "").strip()
     item = next((s for s in _skill_enhances_manifest() if s["id"] == sid), None)
     if item is None:
