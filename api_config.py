@@ -76,21 +76,35 @@ DEFAULT_CONFIG = {
         "port": 8321,  # 监听端口
     },
     # strata 进程配置（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；默认端口 8080）
+    # 这里只保存启动入口与端口；模型/上下文等启动参数统一由 SPA LLM 设置结构化配置。
     "strata": {
-        "path": "",   # strata 可执行文件 / 启动脚本完整路径（如 strata.exe、run-*.sh / 启动 bat）
+        "path": "",   # strata 可执行文件 / 启动脚本完整路径（如 strata.cmd）
         "port": 8080,  # 引擎监听端口（OpenAI 兼容 API 在 http://127.0.0.1:<port>/v1）
-        "args": "",   # 附加启动参数（原样拼接在可执行文件之后）
+        "args": "",   # 旧配置兼容字段；新版本不再从 UI 展示，也不再作为主启动参数
     },
     # SPA LLM 设置的全局默认（跨工作流持久化；节点内设置优先，空缺字段回落此处）
     "spa_llm": {
         "mode": "",
         "gguf_path": "",
         "mmproj_path": "",
+        # llama-server 结构化启动参数（ComfyUI 设置只提供 path/port）
+        "llama_ctx": "8k",
+        "llama_ngl": "999",
+        "llama_threads": "0",
+        # Strata 结构化启动参数（launch 命令由后端自动生成）
+        "strata_model_path": "",
+        "strata_context": "256k",
+        "strata_kv": "int8",
+        "strata_ple": "q4",
+        "strata_parallel": "1",
+        "strata_vision": "off",
+        "strata_mtp": "on",
+        "strata_tune": "skip",
+        "strata_model": "",
         "provider": "",
         "api_key": "",
         "ollama_model": "",
         "ollama_base_url": "",
-        "strata_model": "",
         "cdp_endpoint": "",
         "browser": "",
         "browser_path": "",

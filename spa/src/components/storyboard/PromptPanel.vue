@@ -5,7 +5,6 @@
 import { computed, reactive, ref } from "vue";
 import { ElMessage, ElNotification } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
-import { useHimo } from "../../stores/himo.js";
 import { useSplitterMemory } from "../../utils/splitter.js";
 import { buildWebChatH3System, parseH3Lenient } from "../../utils/llm.js";
 import { addSkillDict, addSkillCategory, fetchSkillNotes } from "../../api/client.js";
@@ -20,11 +19,9 @@ const props = defineProps({
   segment: { type: Object, required: true },
 });
 const ws = useWorkspace();
-const himo = useHimo();
 
-// ---- 生成提示词：Himo 任务列表（timeline）中执行（图片设计技能文档池） ----
-// 依据本镜用户提示词生成分镜提示词，完成后自动写回原提示词框；
-// 其余时间可在会话内正常聊天迭代（prompt_enhances 技能经聊天注入）。
+// ---- 提示词增强：只把本镜用户提示词推入 Himo，任务列表仅「提示词导入」 ----
+// 导入完成后在会话内继续聊天迭代；不再自动生成提示词，也不显示带回按钮。
 function openPromptGen(mode) {
   const getPrompt = () => props.segment.prompt || "";
   const prompt = getPrompt();
@@ -36,24 +33,17 @@ function openPromptGen(mode) {
     mode: String(mode || ""),
     prompt,
     useGlobalPrompt: true,
-    title: "生成提示词 · 分镜",
+    title: "提示词增强 · 分镜",
     kind: "generate",
-    taskList: [{
-      key: "generate",
-      label: "生成提示词",
-      hint: "依据本镜提示词生成分镜提示词（图片设计技能文档，单选）",
-      docCategory: "图片设计",
-      runner: "generate",
-      emptyHint: "请先输入用户提示词",
-    }],
-    onBringBack(text) {
-      props.segment.prompt = text;
-      ws.markDirty();
-      ElMessage.success("已写回分镜提示词");
-    },
+    taskList: [],
+    onBringBack: (t) => applyPromptGen(t),
   });
 }
 
+function applyPromptGen(text) {
+  props.segment.prompt = text;
+  dirty();
+}
 // 分栏尺寸记忆（左右分栏 / 左栏内部纵向，拖拽后写 localStorage）
 const hSplit = useSplitterMemory("mrd-prompt-split-h", [46, 54]);
 const vSplit = useSplitterMemory("mrd-prompt-split-v", [40, 60]);
@@ -207,12 +197,11 @@ function ensureH3() {
 
 const h3 = computed(() => ensureH3());
 
-// ---- 原生 → H3 生成（中 / 英）：在 Himo 新增会话中完成 ----
-// 技能注入块由后端 /spa/skill_notes 统一渲染（服务端与三种网页桥接共用）；
-// 分镜选择统一来自 seg.skills = { 类别名: [key] }，已删除的技能会被跳过并提示。
-// 初始任务 = H3 系统指令（含写作指南）+ 镜头描述/技能块；会话内回复经
-// parseH3Lenient 解析写回四字段，失败时在会话内追问。会话中途切换 LLM 会
-// 重发初始任务重开（himo store 处理），写回回调始终保留。
+// ---- 原生 → H3 生成（中 / 英）：走 Himo 任务列表 ----
+// 1) 先把本镜描述作为「提示词导入」任务推入 Himo 并自动执行；
+// 2) 任务列表最后一步「转H3提示词」点击后发送转换指令，解析出的四段 JSON
+//    直接写入右侧 H3 输出框（不显示带回结果按钮）。
+// 技能注入块仍由后端 /spa/skill_notes 统一渲染。
 async function generateH3(lang) {
   const seg = props.segment;
   if (!(seg.prompt || "").trim()) {
@@ -227,7 +216,6 @@ async function generateH3(lang) {
       const nr = await fetchSkillNotes(selections, lang);
       if (!nr.success) throw new Error(nr.error || "技能注入块渲染失败");
       skillNotes = nr.notes || "";
-      // 所选技能必须出现：后端返回的必选关键词（术语中文名 / 英文对照）
       requiredTerms = Array.isArray(nr.required) ? nr.required : [];
       if (nr.warnings?.length) ElNotification.warning({
         message: nr.warnings.join("；"),
@@ -238,7 +226,6 @@ async function generateH3(lang) {
     const parts = [];
     const secs = framesToSeconds(seg.length, ws.widgets.frame_rate);
     if (secs) parts.push(`Duration: ${secs}s.`);
-    // 技能注入块（后端唯一渲染源）
     if (skillNotes) parts.push(`Skill notes:\n${skillNotes}`);
     else if (Object.keys(selections).length) parts.push(`Selected skills: ${JSON.stringify(selections)}`);
     if (requiredTerms.length) parts.push(`Required skills (must appear verbatim in detailed_description): ${requiredTerms.join(", ")}`);
@@ -246,31 +233,32 @@ async function generateH3(lang) {
     const prompt =
       parts.join("\n\n") +
       "\n\n请把上面的镜头描述转换为 H3 提示词 JSON（只输出 JSON 对象本身）。";
-    const session = himo.createSession({
-      title: `转H3·${(seg.summary || "镜头").slice(0, 10)}`,
-      kind: "h3",
-      mustUseSkills: true, // 提示词生成场景：必须使用 skills
-      initialTask: { prompt, system },
-    });
-    himo.drawerVisible = true;
-    himo.registerCallbacks(session.id, {
-      onAssistant(text) {
-        const data = parseH3Lenient(text);
-        if (!data) {
-          himo.addMessage(session, "system",
-            "未能从回复中解析出 H3 JSON：请让模型重新输出仅含 JSON 对象的回复（或手动复制字段填入右侧四栏）");
-          return;
-        }
+    configureImport({
+      prompt: seg.prompt,
+      useGlobalPrompt: false,
+      title: `转H3提示词 · ${(seg.summary || "镜头").slice(0, 10)}`,
+      kind: "generate",
+      taskList: [{
+        key: "shotH3",
+        label: "转H3提示词",
+        hint: "转换为 H3 提示词并写入右侧四栏",
+        runner: "shotH3",
+        h3Prompt: prompt,
+        h3System: system,
+        lang,
+        emptyHint: "请先输入用户提示词",
+      }],
+      onShotH3(data, outLang) {
         h3.value.summary = data.summary ?? h3.value.summary;
         h3.value.detailed_description = data.detailed_description ?? h3.value.detailed_description;
         h3.value.overall_soundscape = data.overall_soundscape ?? h3.value.overall_soundscape;
         h3.value.non_diegetic_music = data.non_diegetic_music ?? h3.value.non_diegetic_music;
         ws.markDirty();
-        ElMessage.success(lang === "zh" ? "中文 H3 提示词已写回（可在会话内继续追问调整）" : "英文 H3 提示词已写回（可在会话内继续追问调整）");
+        ElMessage.success(outLang === "zh" ? "中文 H3 提示词已写入（可在会话内继续追问调整）" : "英文 H3 提示词已写入（可在会话内继续追问调整）");
       },
     });
   } catch (e) {
-    ElMessage.error(`生成准备失败：${e.message || e}`);
+    ElMessage.error(`转H3准备失败：${e.message || e}`);
   }
 }
 </script>
@@ -337,7 +325,7 @@ async function generateH3(lang) {
               </div>
               <span class="mrd-button-group">
                 <el-dropdown split-button size="small" trigger="click" @click="openPromptGen()" @command="openPromptGen">
-                  <span>生成提示词</span>
+                  <span>提示词增强</span>
                   <template #dropdown>
                     <el-dropdown-menu>
                       <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>

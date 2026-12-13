@@ -597,12 +597,13 @@ export async function generateText(opts, { system = "", prompt = "", image_path 
 // ---------------- llama-server 进程管理（设置面板手动启停） ----------------
 
 // 启动（先卸载 ComfyUI 显存模型再拉起进程，就绪轮询在服务端）→ { running, model, ... }
-export function llamaServerStart({ path = "", ggufPath = "", mmprojPath = "", port = 0 } = {}) {
+export function llamaServerStart({ path = "", ggufPath = "", mmprojPath = "", port = 0, config = {} } = {}) {
   return postJSON("/llm/llama_server/start", {
     path,
     gguf_path: ggufPath,
     mmproj_path: mmprojPath,
     port,
+    config,
   });
 }
 
@@ -624,8 +625,8 @@ export function llamaServerLog(lines = 60) {
 // ---------------- strata 引擎进程管理（与 llama-server 同架构） ----------------
 
 // 启动（先卸载 ComfyUI 显存模型再拉起进程，就绪轮询在服务端）→ { running, model, ... }
-export function strataServerStart({ path = "", port = 0, args = "" } = {}) {
-  return postJSON("/llm/strata/start", { path, port, args });
+export function strataServerStart({ path = "", port = 0, args = "", config = {} } = {}) {
+  return postJSON("/llm/strata/start", { path, port, args, config });
 }
 
 // 停止并回收进程（仅回收插件托管的实例，外部 strata App 不受影响）

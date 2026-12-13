@@ -10,7 +10,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
 import { useHimo } from "../stores/himo.js";
 import { fetchSkillDocs, fetchSkillDoc } from "../api/client.js";
-import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES } from "./llm.js";
+import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES, parseH3Lenient } from "./llm.js";
 import {
   IMPORT_STEPS,
   applyLastReply,
@@ -69,6 +69,7 @@ const config = reactive({
   subject: null,
   getPrompt: null, // 实时读取输入字段（生成场景取最新值）
   onBringBack: null,
+  onShotH3: null, // 单镜转 H3：解析后的四段 JSON 写回 H3 输出框
   kind: "", // "generate" = 生成提示词（由 configureImport 创建会话）
 });
 
@@ -277,13 +278,14 @@ async function autoImportPrompt() {
 /**
  * 统一任务配置（导入弹窗「下一步」/ 生成提示词按钮共用；重置既有步骤状态）。
  * taskList: [{ key, label, hint, docs?（技能文档标题/对象列表）, docCategory?（分类名）,
- *              runner?（"generate" = 生成提示词任务） }]
- * kind="generate" 时由本函数创建 Himo 会话、注册带回回调并打开抽屉。
+ *              runner?（"generate" = 生成提示词任务；"shotH3" = 单镜转 H3） }]
+ * kind="generate" 时由本函数创建 Himo 会话、注册回调并打开抽屉；onShotH3
+ * 用于把单镜 H3 结果直接写回输出框（不经过带回按钮）。
  */
 export function configureImport({
   site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
   taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
-  onBringBack = null, title = "", kind = "", modeLocked = true,
+  onBringBack = null, onShotH3 = null, title = "", kind = "", modeLocked = true,
 } = {}) {
   // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
   // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
@@ -301,6 +303,7 @@ export function configureImport({
   config.subject = subject || null;
   config.getPrompt = typeof getPrompt === "function" ? getPrompt : null;
   config.onBringBack = typeof onBringBack === "function" ? onBringBack : null;
+  config.onShotH3 = typeof onShotH3 === "function" ? onShotH3 : null;
   config.kind = String(kind || "");
   resetRun();
   const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
@@ -407,7 +410,9 @@ function canRun(task) {
   const key = typeof task === "string" ? task : task?.key;
   if (runningStep.value || promptImporting.value) return false;
   if (key === "promptImport") return false; // 自动完成，无需手动执行
-  if (typeof task === "object" && task?.runner === "generate") return !!currentPrompt();
+  if (typeof task === "object" && (task?.runner === "generate" || task?.runner === "shotH3")) {
+    return !!currentPrompt();
+  }
   const st = (k) => stepState[k]?.status;
   // 提示词非空时大纲步骤已被自动导入取代
   if (key === "storyboard" || key === "subjects" || key === "audio") {
@@ -426,6 +431,9 @@ function runHint(task) {
   if (key === "promptImport") return stepState.promptImport?.summary || "自动完成";
   if (typeof task === "object" && task?.runner === "generate") {
     return currentPrompt() ? "点击执行：按所选技能文档生成并写回来源字段" : "请先填写描述";
+  }
+  if (typeof task === "object" && task?.runner === "shotH3") {
+    return currentPrompt() ? "点击执行：转换为 H3 提示词并写入右侧四栏" : "请先输入用户提示词";
   }
   const st = (k) => stepState[k]?.status;
   if ((key === "storyboard" || key === "subjects" || key === "audio") && !config.prompt && st("outline") !== "done")
@@ -545,6 +553,49 @@ function summarize(key, result) {
   return "";
 }
 
+// 单镜转 H3 任务：描述已由「提示词导入」注入会话，此处只发转换指令；
+// 解析出的四段 JSON 直接写回 H3 输出框（不走带回结果按钮）。
+async function runShotH3Task(task) {
+  const himo = useHimo();
+  const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
+  if (!session) {
+    ElMessage.warning("Himo 任务会话不存在，请重新点击转H3提示词");
+    return;
+  }
+  if (!currentPrompt()) {
+    ElMessage.warning(task.emptyHint || "请先输入用户提示词");
+    return;
+  }
+  runningStep.value = task.key;
+  const st = stepOf(task.key);
+  st.status = "running";
+  st.summary = "";
+  runError.value = "";
+  startElapsed();
+  try {
+    await himo.askOnce(session, String(task.h3Prompt || ""), {
+      system: String(task.h3System || ""),
+      expectJson: false,
+    });
+    const data = parseH3Lenient(himo.lastAssistantText(session));
+    if (!data) {
+      himo.addMessage(session, "system",
+        "未能从回复中解析出 H3 JSON：请重新输出仅含 JSON 对象的回复；完成后可再次点击「转H3提示词」任务。");
+      throw new Error("未能解析 H3 JSON，请在会话内追问后重试该任务");
+    }
+    if (typeof config.onShotH3 === "function") config.onShotH3(data, String(task.lang || "zh"));
+    st.status = "done";
+    st.summary = "已写入 H3 提示词四栏";
+  } catch (e) {
+    st.status = "error";
+    runError.value = e?.message || String(e);
+    addLog("error", runError.value);
+  } finally {
+    runningStep.value = "";
+    stopElapsed();
+  }
+}
+
 // 生成提示词任务：所选技能文档（单选）模板 + 描述 → LLM → 写回来源字段
 async function runGenerateTask(task) {
   const himo = useHimo();
@@ -595,6 +646,10 @@ async function runStep(step) {
   if (!canRun(step)) return;
   if (step.runner === "generate") {
     await runGenerateTask(step);
+    return;
+  }
+  if (step.runner === "shotH3") {
+    await runShotH3Task(step);
     return;
   }
   if (!config.site && step.key === "outline" && !config.prompt) return;

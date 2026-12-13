@@ -47,8 +47,53 @@ const BRIDGE_SITES = {
 const NORMALIZED_MODE = (mode) =>
   mode === "qwen-proxy" ? "qianwen-proxy" : mode === "llama-cpp" ? "llama-server" : mode;
 
+// 选择 Strata 模型文件时自动派生请求用的 model id，用户无需手输
+function onStrataModelChange() {
+  const path = String(ws.llm.strata_model_path || "");
+  const name = path.split(/[\\/]/).pop() || "";
+  ws.llm.strata_model = name.replace(/\.strata$/i, "");
+  dirty();
+}
+
+// 本地引擎结构化选项（全部通过下拉选择，用户不输入原始命令行参数）
+const LLAMA_CTX_OPTIONS = [
+  { value: "4k", label: "4K（4096）" },
+  { value: "8k", label: "8K（8192，默认）" },
+  { value: "16k", label: "16K（16384）" },
+  { value: "32k", label: "32K（32768）" },
+  { value: "64k", label: "64K（65536）" },
+  { value: "128k", label: "128K（131072）" },
+  { value: "256k", label: "256K（262144）" },
+];
+const LLAMA_NGL_OPTIONS = [
+  { value: "0", label: "0（纯 CPU）" },
+  { value: "8", label: "8 层" },
+  { value: "16", label: "16 层" },
+  { value: "32", label: "32 层" },
+  { value: "999", label: "999（全部进 GPU，默认）" },
+];
+const LLAMA_THREAD_OPTIONS = [
+  { value: "0", label: "自动（默认）" },
+  { value: "2", label: "2 线程" },
+  { value: "4", label: "4 线程" },
+  { value: "8", label: "8 线程" },
+  { value: "16", label: "16 线程" },
+];
+const STRATA_CONTEXT_OPTIONS = ["32k", "64k", "128k", "256k", "512k", "1m"];
+const STRATA_KV_OPTIONS = ["int8", "q4_0", "k8v4", "fp16"];
+// PLE 表与权重配套使用的 n-gram 数据：q4 约 11.5GB，q8 约 21.8GB
+const STRATA_PLE_OPTIONS = [
+  { value: "q4", label: "q4（11.5GB，默认）" },
+  { value: "q8", label: "q8（21.8GB，更精确）" },
+];
+const STRATA_PARALLEL_OPTIONS = [1, 2, 4, 8];
+const STRATA_VISION_OPTIONS = ["off", "on", "cpu", "gpu"];
+const STRATA_MTP_OPTIONS = ["on", "off"];
+const STRATA_TUNE_OPTIONS = ["skip", "quick", "thorough"];
+
 const ggufFiles = ref([]);
 const mmprojFiles = ref([]);
+const strataFiles = ref([]);
 const providers = ref([]);
 const browsers = ref([]); // [{id,name,installed,path}]
 const launching = ref(false);
@@ -82,6 +127,7 @@ async function startLlamaServer() {
       ggufPath: ws.llm.gguf_path,
       mmprojPath: ws.llm.mmproj_path,
       port: Number(lsCfgPort.value) || 0,
+      config: { ...ws.llm },
     });
     lsStatus.value = res;
     ElMessage.success(`llama-server 已就绪：${res.model || ""}（${res.endpoint || ""}）`);
@@ -146,7 +192,7 @@ async function startStrata() {
     const res = await strataServerStart({
       path: ssCfgPath.value || "",
       port: Number(ssCfgPort.value) || 0,
-      args: ssCfgArgs.value || "",
+      config: { ...ws.llm },
     });
     ssStatus.value = res;
     ElMessage.success(`Strata 已就绪：${res.model || "default"}（${res.endpoint || ""}）`);
@@ -191,6 +237,7 @@ onMounted(async () => {
     if (res.success) {
       ggufFiles.value = res.gguf || [];
       mmprojFiles.value = res.mmproj || [];
+      strataFiles.value = res.strata || [];
     }
   } catch { /* ignore */ }
   try {
@@ -208,11 +255,19 @@ onMounted(async () => {
       const st = res.config.strata || {};
       ssCfgPath.value = st.path || "";
       ssCfgPort.value = Number(st.port) || 8080;
-      ssCfgArgs.value = st.args || "";
       // LLM 设置全局默认：节点内空缺字段回落 spa_llm（跨工作流保存）
       const spa = res.config.spa_llm || {};
       for (const [k, v] of Object.entries(spa)) {
         if (v && !ws.llm[k]) ws.llm[k] = v;
+      }
+      // 本地引擎下拉默认值（旧存档没有这些字段时补齐）
+      const defaults = {
+        llama_ctx: "8k", llama_ngl: "999", llama_threads: "0",
+        strata_context: "256k", strata_kv: "int8", strata_ple: "q4",
+        strata_parallel: 1, strata_vision: "off", strata_mtp: "on", strata_tune: "skip",
+      };
+      for (const [k, v] of Object.entries(defaults)) {
+        if (ws.llm[k] === undefined || ws.llm[k] === null || ws.llm[k] === "") ws.llm[k] = v;
       }
     }
   } catch { /* ignore */ }
@@ -241,10 +296,9 @@ const isBridgeMode = computed(() => !!bridgeSite.value);
 // API 管理器中的 llama-server 配置（路径/端口在 ComfyUI 设置里维护，此处只读展示）
 const lsCfgPath = ref("");
 const lsCfgPort = ref(8321);
-// API 管理器中的 strata 配置（路径/端口/附加参数在 ComfyUI 设置里维护，此处只读展示）
+// API 管理器中的 strata 配置（路径/端口在 ComfyUI 设置里维护，此处只读展示）
 const ssCfgPath = ref("");
 const ssCfgPort = ref(8080);
-const ssCfgArgs = ref("");
 
 // LLM 设置全局持久化（api_config.json 的 spa_llm 段）：节点内已设置的字段优先，
 // 空缺字段回落全局默认；修改后防抖写回，跨工作流/刷新不丢失，无需每次重选。
@@ -258,10 +312,21 @@ async function persistLlmConfig() {
       mode: ws.llm.mode || "",
       gguf_path: ws.llm.gguf_path || "",
       mmproj_path: ws.llm.mmproj_path || "",
+      llama_ctx: ws.llm.llama_ctx || "8k",
+      llama_ngl: String(ws.llm.llama_ngl ?? "999"),
+      llama_threads: String(ws.llm.llama_threads ?? "0"),
       provider: ws.llm.provider || "",
       api_key: ws.llm.api_key || "",
       ollama_model: ws.llm.ollama_model || "",
       ollama_base_url: ws.llm.ollama_base_url || "",
+      strata_model_path: ws.llm.strata_model_path || "",
+      strata_context: ws.llm.strata_context || "256k",
+      strata_kv: ws.llm.strata_kv || "int8",
+      strata_ple: ws.llm.strata_ple || "q4",
+      strata_parallel: String(ws.llm.strata_parallel || 1),
+      strata_vision: ws.llm.strata_vision || "off",
+      strata_mtp: ws.llm.strata_mtp || "on",
+      strata_tune: ws.llm.strata_tune || "skip",
       strata_model: ws.llm.strata_model || "",
       cdp_endpoint: ws.llm.cdp_endpoint || "",
       browser: ws.llm.browser || "",
@@ -341,24 +406,42 @@ async function testConnection() {
         <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
           <template #title>
             可执行文件与端口在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（llama-server 页）中配置并保存，
-            此处自动使用，无需重复填写；GGUF / mmproj 模型在本页选择。
-            生成时若未运行会自动拉起，空闲 5 分钟自动停止；工作流采样前也会自动停止以释放显存，无需手动管理。
+            此处自动使用；模型与运行参数全部在下方选择，无需输入命令行。
+            生成时若未运行会自动拉起，空闲 5 分钟自动停止；工作流采样前也会自动停止以释放显存。
             当前：{{ lsCfgPath || "（API 管理器中未配置路径）" }} · 端口 {{ lsCfgPort }}
           </template>
         </el-alert>
         <div class="mrd-field">
           <label>GGUF 模型（models/llm）</label>
-          <el-select v-model="ws.llm.gguf_path" filterable allow-create clearable placeholder="选择或输入 GGUF 文件名" @change="dirty">
+          <el-select v-model="ws.llm.gguf_path" filterable clearable placeholder="选择 GGUF 文件" @change="dirty">
             <el-option v-for="f in ggufFiles" :key="f" :label="f" :value="f" />
           </el-select>
         </div>
         <div class="mrd-field">
           <label>mmproj 视觉投影器（传图分析需要）</label>
-          <el-select v-model="ws.llm.mmproj_path" filterable allow-create clearable placeholder="选择或输入 mmproj 文件名（可空）" @change="dirty">
+          <el-select v-model="ws.llm.mmproj_path" filterable clearable placeholder="选择 mmproj 文件（可空）" @change="dirty">
             <el-option v-for="f in mmprojFiles" :key="f" :label="f" :value="f" />
           </el-select>
         </div>
-        <p v-if="!ggufFiles.length" class="mrd-field-hint">未在 models/llm 下发现 GGUF 文件，可手动输入文件名。</p>
+        <div class="mrd-field">
+          <label>上下文长度（-c，越长占用内存越多）</label>
+          <el-select v-model="ws.llm.llama_ctx" placeholder="选择上下文长度" @change="dirty">
+            <el-option v-for="o in LLAMA_CTX_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>GPU 层数（-ngl）</label>
+          <el-select v-model="ws.llm.llama_ngl" placeholder="选择 GPU 层数" @change="dirty">
+            <el-option v-for="o in LLAMA_NGL_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>CPU 线程数（-t）</label>
+          <el-select v-model="ws.llm.llama_threads" placeholder="选择线程数" @change="dirty">
+            <el-option v-for="o in LLAMA_THREAD_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+        </div>
+        <p v-if="!ggufFiles.length" class="mrd-field-hint">未在 models/llm 下发现 GGUF 文件，请先把模型放入该目录。</p>
         <div class="mrd-field">
           <label>
             服务控制&nbsp;&nbsp;-&nbsp;&nbsp; 
@@ -380,16 +463,65 @@ async function testConnection() {
       <template v-else-if="ws.llm.mode === 'strata'">
         <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
           <template #title>
-            引擎可执行文件 / 端口 / 附加参数在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（strata 页）中配置，
-            此处自动使用；strata 已在外部运行（桌面 App / strata launch，默认端口 8080）时无需配置、直接复用。
-            模型由 strata 引擎自行管理，下方模型名留空即自动探测；生成时未就绪会自动拉起，空闲 5 分钟自动停止托管实例。
+            可执行文件与端口在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（strata 页）中配置；
+            模型与所有 launch 参数都在下方用下拉框选择，运行时由代码自动生成 launch 命令，
+            无需也不要手动输入参数。Strata 已在外部运行时会直接复用。
             当前：{{ ssCfgPath || "（外部运行 / API 管理器中未配置路径）" }} · 端口 {{ ssCfgPort }}
           </template>
         </el-alert>
         <div class="mrd-field">
-          <label>模型名（留空自动探测 /v1/models 首项）</label>
-          <el-input v-model="ws.llm.strata_model" placeholder="如 qwen3.8-flash-next（可空）" @change="dirty" />
+          <label>模型文件（models/llm/*.strata）</label>
+          <el-select v-model="ws.llm.strata_model_path" filterable clearable placeholder="选择 Strata 模型文件" @change="onStrataModelChange">
+            <el-option v-for="f in strataFiles" :key="f" :label="f.split('/').pop()" :value="f" />
+          </el-select>
         </div>
+        <div class="mrd-field">
+          <label>模型名（自动派生，无需输入）</label>
+          <el-input :model-value="ws.llm.strata_model || '（选择模型后自动填充）'" readonly />
+        </div>
+        <div class="mrd-field">
+          <label>上下文长度</label>
+          <el-select v-model="ws.llm.strata_context" placeholder="选择上下文长度" @change="dirty">
+            <el-option v-for="v in STRATA_CONTEXT_OPTIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>KV 缓存格式</label>
+          <el-select v-model="ws.llm.strata_kv" placeholder="选择 KV 格式" @change="dirty">
+            <el-option v-for="v in STRATA_KV_OPTIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>PLE 表（需与模型同目录）</label>
+          <el-select v-model="ws.llm.strata_ple" placeholder="选择 PLE 表" @change="dirty">
+            <el-option v-for="o in STRATA_PLE_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>并发数</label>
+          <el-select v-model="ws.llm.strata_parallel" placeholder="选择并发数" @change="dirty">
+            <el-option v-for="v in STRATA_PARALLEL_OPTIONS" :key="v" :label="String(v)" :value="v" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>视觉能力</label>
+          <el-select v-model="ws.llm.strata_vision" placeholder="选择视觉模式" @change="dirty">
+            <el-option v-for="v in STRATA_VISION_OPTIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>MTP 草稿</label>
+          <el-select v-model="ws.llm.strata_mtp" placeholder="选择 MTP" @change="dirty">
+            <el-option v-for="v in STRATA_MTP_OPTIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>调优</label>
+          <el-select v-model="ws.llm.strata_tune" placeholder="选择调优模式" @change="dirty">
+            <el-option v-for="v in STRATA_TUNE_OPTIONS" :key="v" :label="v" :value="v" />
+          </el-select>
+        </div>
+        <p v-if="!strataFiles.length" class="mrd-field-hint">未在 models/llm 下发现 .strata 文件，请先把模型放入该目录。</p>
         <div class="mrd-field">
           <label>
             服务控制&nbsp;&nbsp;-&nbsp;&nbsp;

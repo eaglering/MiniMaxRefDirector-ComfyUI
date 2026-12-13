@@ -35,6 +35,8 @@ const cdpEndpoint = computed(() => (ws.llm.cdp_endpoint || "").trim());
 const site = computed(() => PROXY_SITES[ws.llm.mode] || "");
 const siteLabel = computed(() => SITE_LABELS[site.value] || site.value || "");
 const isBridgeSite = computed(() => !!site.value);
+// 本地引擎（llama-server / Strata）没有站点会话，入口走「故事正文」流程
+const isLocalEngine = computed(() => ["llama-server", "strata"].includes(ws.llm.mode));
 
 // ---- 会话选择 ----
 const sessions = ref([]);
@@ -257,7 +259,7 @@ function close() {
 <template>
   <el-dialog
     :model-value="modelValue"
-    :title="`${siteLabel || '分镜'} 导入 · ${isBridgeSite ? '选择会话' : '故事正文'}`"
+    :title="isBridgeSite ? `${siteLabel} 导入 · 选择会话` : `${isLocalEngine ? 'LLM' : (siteLabel || '分镜')} 导入 · 故事正文`"
     width="560"
     append-to-body
     :close-on-click-modal="false"
@@ -265,7 +267,7 @@ function close() {
     @update:model-value="v => (v ? null : close())"
   >
     <div class="mrd-dsi-select">
-      <div class="mrd-dsi-toolbar">
+      <div v-if="isBridgeSite" class="mrd-dsi-toolbar">
         <el-input v-model="keyword" placeholder="搜索会话标题…" clearable :prefix-icon="'Search'" class="mrd-dsi-search" />
         <el-button :icon="'Refresh'" :loading="loading" @click="loadSessions">刷新</el-button>
       </div>

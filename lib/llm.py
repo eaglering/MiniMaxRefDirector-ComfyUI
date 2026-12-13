@@ -69,6 +69,39 @@ def list_llm_gguf_files() -> list[str]:
     return sorted(out)
 
 
+def list_strata_files() -> list[str]:
+    """List *.strata files under the same llm folders (absolute paths).
+
+    Strata 的 --model-path 需要可直接交给 CLI 的路径，返回绝对路径最稳妥；
+    build_launch_args() 也兼容文件名/相对路径。
+    """
+    dirs: list[str] = []
+    try:
+        dirs.extend(folder_paths.get_folder_paths("llm"))
+    except KeyError:
+        pass
+    for name in ("llm", "LLM"):
+        d = os.path.join(folder_paths.models_dir, name)
+        if d not in dirs:
+            dirs.append(d)
+    seen: set[str] = set()
+    out: list[str] = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            entries = os.listdir(d)
+        except OSError:  # pragma: no cover - defensive
+            continue
+        for f in entries:
+            if f.lower().endswith(".strata"):
+                full = os.path.join(d, f)
+                if full not in seen:
+                    seen.add(full)
+                    out.append(full.replace("\\", "/"))
+    return sorted(out)
+
+
 @_llm_serialized
 def generate_prompt_with_llama(
     image=None,
@@ -203,17 +236,27 @@ def generate_prompt_with_strata(
     if not st.get("running"):
         try:
             st = _strata_ensure_running()
-            log.info("[llm] strata 已就绪（model=%s，endpoint=%s）",
-                     st.get("model") or "default", st.get("endpoint"))
         except Exception as e:
             raise RuntimeError(
                 "[llm] strata 自动启动失败：" + str(e)
                 + "。也可在 SPA「LLM 设置 → Strata」手动启动，或先在外部运行 strata。"
-                + (f"（当前状态：模型加载中）"
-                   if isinstance(st, dict) and st.get("loading") else "")
             ) from e
-        if not st.get("running"):
-            raise RuntimeError("[llm] strata 启动后健康检查未就绪，请查看 strata.log")
+        if st.get("loading") or not st.get("running"):
+            tail = ""
+            try:
+                from .strata_server import tail_log as _strata_tail_log
+
+                tail = _strata_tail_log(12)
+            except Exception:
+                pass
+            raise RuntimeError(
+                "[llm] Strata 引擎正在启动/下载，API 尚未就绪。首次启动需要从 "
+                "github.com 下载约 695MB 专用引擎；请确认网络可访问 GitHub，"
+                "查看 strata.log 中的下载进度，下载完成后重试即可。"
+                + (f"\n日志尾部：\n{tail}" if tail else "")
+            )
+        log.info("[llm] strata 已就绪（model=%s，endpoint=%s）",
+                 st.get("model") or "default", st.get("endpoint"))
 
     resolved_model = (model or "").strip() or str(st.get("model") or "").strip() or "default"
 

@@ -62,7 +62,10 @@ def doc_for_llm(item: dict, content: str) -> str:
     )
     return content + _BRIDGE_DOC_NOTE
 
-ENHANCE_DOC_MAX = 200_000          # md 全文上限（字符）
+# md 全文上限（字符）。本地 Strata 引擎受 64K 上下文约束，200K 字符的
+# 大型技能文档会占满 160K+ tokens 导致 HTTP 400；24K 字符约 20K tokens，
+# 保留核心规则且给会话历史和全局提示词留出余量。
+ENHANCE_DOC_MAX = 24_000
 ENHANCE_SCRIPT_TIMEOUT = 30.0      # 单个脚本执行超时（秒）
 CONTEXT_TIMEOUT = ENHANCE_SCRIPT_TIMEOUT * 2  # context_script 含预检索，超时翻倍
 
@@ -141,6 +144,33 @@ def doc_content(full_path: str) -> str:
     """读取 md 全文（超出上限截断）。"""
     with open(full_path, encoding="utf-8-sig") as f:
         return f.read(ENHANCE_DOC_MAX)
+
+
+# 大型技能文档的上下文注入策略：保留开头版本说明 + 文末权威补丁，省略中间参考库。
+_DOC_HEAD_KEEP = 4_000
+_DOC_TAIL_MARKER = "第十一章 · v14"
+
+
+def doc_for_context(item: dict, full_path: str) -> tuple[str, bool]:
+    """返回适合 system 注入的文档文本与是否省略过内容。
+
+    战斗技能 SKILL.md 约 37 万字符，整篇注入会占满 64K tokens。开头 4K
+    是版本/优先级说明，文末「第十一章」是推翻旧规的权威补丁；两段合计
+    约 22K 字符，能完整保留出稿依据且适配本地 Strata 的 64K 上下文。
+    """
+    with open(full_path, encoding="utf-8-sig") as f:
+        content = f.read()
+    if len(content) <= ENHANCE_DOC_MAX:
+        return content, False
+    head = content[:_DOC_HEAD_KEEP]
+    idx = content.find(_DOC_TAIL_MARKER)
+    tail = content[idx:] if idx >= 0 else ""
+    note = "\n\n……（中间参考库已省略以适配 64K 上下文；以下为文末权威补丁全文）……\n\n"
+    if tail:
+        room = ENHANCE_DOC_MAX - len(head) - len(note)
+        if room > 0:
+            return head + note + tail[:room], True
+    return head + "\n\n……（文档已截断）", True
 
 
 def _checked_full(item: dict, key: str, label: str) -> str:

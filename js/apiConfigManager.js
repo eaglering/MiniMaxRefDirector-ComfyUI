@@ -182,25 +182,18 @@ export class APIConfigManager {
 
     const renderPanel = () => {
       panel.innerHTML = "";
-      // strata 配置页：可执行文件 / 启动脚本路径 + 端口 + 附加参数
+      // strata 配置页：只维护启动入口与端口，启动参数统一在 SPA LLM 设置里选择
       if (this.activeIdx === this.config.services.length + 1) {
-        const st = this.config.strata || (this.config.strata = { path: "", port: 8080, args: "" });
+        const st = this.config.strata || (this.config.strata = { path: "", port: 8080 });
         panel.appendChild(
           this._row(
             "可执行文件 / 启动脚本路径",
             this._input(st.path, (v) => (st.path = v.trim()), false, "text",
-              "如 D:\\Strata\\strata.exe（外部运行 strata App 时可留空）")
+              "如 D:\\Program Files\\strata\\bin\\strata.cmd（外部运行 Strata App 时可留空）")
           )
         );
         panel.appendChild(
           this._row("端口", this._input(st.port, (v) => (st.port = parseInt(v, 10) || 8080)))
-        );
-        panel.appendChild(
-          this._row(
-            "附加启动参数",
-            this._input(st.args || "", (v) => (st.args = v.trim()), false, "text",
-              "如 launch --yes（原样拼接在可执行文件之后，可留空）")
-          )
         );
         const help = document.createElement("div");
         help.style.marginTop = "12px";
@@ -209,8 +202,9 @@ export class APIConfigManager {
         help.textContent =
           "Strata 本地推理引擎（Niko1221/Strata，OpenAI 兼容 API，默认端口 8080），下载地址：" +
           "https://github.com/Niko1221/Strata。" +
-          "SPA「全局参数 → LLM 设置」选择 Strata 模式时自动使用这里的路径与端口；" +
-          "strata 已在外部运行时无需配置路径，插件直接复用该服务。模型由 strata 引擎自行管理。";
+          "这里只填写启动脚本路径与端口；模型文件、上下文、KV、并发等参数全部在 " +
+          "SPA「全局参数 → LLM 设置 → Strata」中用下拉框选择，运行时由代码自动生成 launch 命令。" +
+          "Strata 已在外部运行时无需配置路径，插件直接复用该服务。";
         panel.appendChild(help);
         return;
       }
@@ -234,8 +228,9 @@ export class APIConfigManager {
         help.textContent =
           "llama.cpp 官方发布的 llama-server 二进制（CUDA 版自动走 GPU），下载地址：" +
           "https://github.com/ggml-org/llama.cpp/releases。" +
-          "SPA「全局参数 → LLM 设置」选择 llama-server 模式时自动使用这里的路径与端口，" +
-          "GGUF / mmproj 模型文件仍在 SPA 内选择。修改端口后需重启 llama-server 生效。";
+          "SPA「全局参数 → LLM 设置」选择 llama-server 模式时自动使用这里的路径与端口；" +
+          "GGUF / mmproj、上下文、GPU 层数、线程数全部在 SPA 内用下拉框选择。" +
+          "修改端口后需重启 llama-server 生效。";
         panel.appendChild(help);
         return;
       }

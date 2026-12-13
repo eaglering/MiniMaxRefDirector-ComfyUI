@@ -43,9 +43,14 @@ onBeforeUnmount(() => {
 const mainSplit = useSplitterMemory("mrd-sb-split-main", [15, 70, 15]);
 const rightSplit = useSplitterMemory("mrd-sb-split-right", [55, 45]);
 
-// 分镜导入入口：三种网页桥接模式（DeepSeek / 豆包 / 千问代理）均可用
+// 分镜导入入口：网页桥接模式（DeepSeek / 豆包 / 千问代理）+ 本地引擎模式均可用。
+// 本地引擎（llama-server / Strata）没有站点会话，入口打开后走「故事正文」流程。
 const importSite = computed(() => PROXY_SITES[ws.llm.mode] || "");
-const isDeepseek = computed(() => !!importSite.value);
+const isLocalEngine = computed(() => ["llama-server", "strata"].includes(ws.llm.mode));
+const canImport = computed(() => !!importSite.value || isLocalEngine.value);
+const importLabel = computed(() =>
+  SITE_LABELS[importSite.value] || (isLocalEngine.value ? "LLM" : "DeepSeek")
+);
 
 const segments = computed(() => ws.timeline.segments);
 
@@ -372,8 +377,8 @@ function onDeepseekSync(payload) {
             :selected-id="selected ? selected.id : ''"
             :display-mode="ws.widgets.display_mode"
             :frame-rate="ws.widgets.frame_rate"
-            :show-deepseek-import="isDeepseek"
-            :import-site-label="SITE_LABELS[importSite] || 'DeepSeek'"
+            :show-deepseek-import="canImport"
+            :import-site-label="importLabel"
             @select="id => (selectedId = id)"
             @change="ws.markDirty()"
             @add="addShot"

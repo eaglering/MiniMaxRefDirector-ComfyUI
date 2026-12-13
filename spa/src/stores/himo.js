@@ -16,23 +16,29 @@ function nowTime() {
 
 // 选中技能 md 内容缓存（key: `${sessionId}:${skillId}`；运行时缓存不落盘）
 const skillMdCache = new Map();
+const skillNotified = new Set();
 
 // 单选技能 md 内容 → system 指令注入（无 doc 的纯 script 技能注入空串）
+// 返回 { md, name, truncated }：truncated 时前端会话里给出可见提示，避免用户误以为技能没发。
 async function resolveSkillMd(session) {
   const sid = Array.isArray(session?.skills) && session.skills.length
     ? String(session.skills[0] || "")
     : "";
-  if (!sid) return "";
+  if (!sid) return { md: "", name: "", truncated: false };
   const key = `${session.id}:${sid}`;
   if (skillMdCache.has(key)) return skillMdCache.get(key);
   try {
     const res = await fetchSkillEnhanceContent(sid);
-    const md = res?.success ? String(res.content || "") : "";
-    skillMdCache.set(key, md);
-    return md;
+    const info = res?.success ? {
+      md: String(res.content || ""),
+      name: String(res.skill?.name || sid),
+      truncated: !!res.truncated,
+    } : { md: "", name: "", truncated: false };
+    skillMdCache.set(key, info);
+    return info;
   } catch (e) {
     console.warn("[Himo] 技能文档读取失败：", sid, e);
-    return "";
+    return { md: "", name: "", truncated: false };
   }
 }
 
@@ -141,7 +147,13 @@ export const useHimo = defineStore("himo", () => {
     markDirty();
     if (addUser) addMessage(session, "user", prompt);
     try {
-      const skillMd = await resolveSkillMd(session);
+      const skill = await resolveSkillMd(session);
+      const skillMd = skill.md;
+      if (skillMd && !skillNotified.has(session.id)) {
+        skillNotified.add(session.id);
+        addMessage(session, "system",
+          `已注入增强技能：${skill.name}${skill.truncated ? "（文档已按 64K 上下文限制截断）" : ""}`);
+      }
       const fullSystem = [system, skillMd]
         .filter((x) => String(x || "").trim())
         .join("\n\n");

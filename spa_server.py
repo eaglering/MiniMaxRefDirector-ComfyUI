@@ -49,7 +49,7 @@ from .lib import webchat_cdp
 from .lib import enhance_exec
 from .lib import skill_market  # 技能市场（market.json + zip 安装）
 from .lib import proxy_api     # OpenAI 兼容中间代理（/spa/proxy/v1/*）
-from .lib.llm import list_llm_gguf_files
+from .lib.llm import list_llm_gguf_files, list_strata_files
 
 log = logging.getLogger(__name__)
 
@@ -424,14 +424,13 @@ async def spa_skill_enhance_content(request: web.Request) -> web.Response:
     if not item["hasDoc"]:
         return web.json_response({"success": False, "error": "该技能没有 md 文档"}, status=400)
     try:
-        with open(item["_doc"], encoding="utf-8-sig") as f:
-            content = f.read(_ENHANCE_DOC_MAX)
+        content, truncated = enhance_exec.doc_for_context(item, item["_doc"])
     except Exception:
         log.warning("[SPA] skill_enhance 文档读取失败：%s", item["_doc"], exc_info=True)
         return web.json_response({"success": False, "error": "文档读取失败"}, status=500)
     return web.json_response({
         "success": True, "skill": _enhance_public(item), "content": content,
-        "truncated": len(content) >= _ENHANCE_DOC_MAX,
+        "truncated": truncated,
     })
 
 
@@ -526,8 +525,7 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                 return web.json_response(
                     {"success": False, "error": f"未知增强技能 id：{sid}"}, status=400)
             if item["hasDoc"]:
-                with open(item["_doc"], encoding="utf-8-sig") as f:
-                    content = f.read(_ENHANCE_DOC_MAX)
+                content, _ = enhance_exec.doc_for_context(item, item["_doc"])
                 # 桥接技能（Agent 形态指令式 doc）注入前转写：剥离命令代码块并附环境说明
                 content = enhance_exec.doc_for_llm(item, content)
                 doc_parts.append(f"### 技能：{item['name']}\n{content}")
@@ -1052,12 +1050,17 @@ async def spa_skill_batch_add(request: web.Request) -> web.Response:
 
 @_routes.get(f"{API_PREFIX}/spa/llm_files")
 async def spa_llm_files(request: web.Request) -> web.Response:
-    """models/llm 下 GGUF 文件列表，拆分为普通模型与 mmproj（视觉投影器）。"""
+    """models/llm 下 GGUF / mmproj / Strata 模型文件列表。"""
     try:
         ggufs = list_llm_gguf_files()
         mmprojs = [f for f in ggufs if "mmproj" in f.lower()]
         models = [f for f in ggufs if f not in mmprojs]
-        return web.json_response({"success": True, "gguf": models, "mmproj": mmprojs})
+        return web.json_response({
+            "success": True,
+            "gguf": models,
+            "mmproj": mmprojs,
+            "strata": list_strata_files(),
+        })
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)

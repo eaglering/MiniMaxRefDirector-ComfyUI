@@ -3,10 +3,12 @@ import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "./stores/workspace.js";
+import { useHimo } from "./stores/himo.js";
 import { execWorkflow } from "./api/client.js";
 import HimoDrawer from "./components/himo/HimoDrawer.vue";
 
 const ws = useWorkspace();
+const himo = useHimo();
 const route = useRoute();
 const router = useRouter();
 
@@ -111,9 +113,9 @@ function onMenu(path) {
         </button>
       </nav>
       <div class="mrd-topbar-right">
-        <button type="button" class="mrd-himo-entry" title="对话精灵 Himo" @click="himo.drawerVisible = true">
-          <el-icon :size="16"><ChatDotRound /></el-icon>
-        </button>
+        <el-button title="对话精灵 Himo" link @click="himo.drawerVisible = true">
+          <el-icon :size="20" color="#ffb74d"><ChatDotRound /></el-icon> <span>himo.</span>
+        </el-button>
         <span :class="statusClass">
           <i class="mrd-status-dot" />{{ statusText }}
         </span>
@@ -123,11 +125,11 @@ function onMenu(path) {
           @click="onExec('run')"
         >运行</el-button>
         <el-button
-          size="small" type="warning" plain :icon="'VideoPause'" :disabled="execBusy"
+          size="small" plain :icon="'VideoPause'" :disabled="execBusy"
           title="取消当前执行（中断队列，与 ComfyUI 页面取消按钮一致）"
           @click="onExec('cancel')"
         >取消</el-button>
-        <el-button size="small" text :icon="'Refresh'" @click="ws.saveNow()">立即保存</el-button>
+        <el-button size="small" :icon="'Refresh'" @click="ws.saveNow()">立即保存</el-button>
       </div>
     </header>
 
@@ -200,19 +202,6 @@ function onMenu(path) {
 }
 
 .mrd-topbar-right { display: flex; align-items: center; gap: 12px; }
-.mrd-himo-entry {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  border: 1px solid rgba(167, 139, 250, 0.5);
-  background: linear-gradient(135deg, rgba(108, 92, 231, 0.25), rgba(77, 107, 254, 0.2));
-  color: #cfc7ff;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: box-shadow 0.18s ease, transform 0.18s ease;
-}
 .mrd-himo-entry:hover {
   box-shadow: 0 0 12px rgba(108, 92, 231, 0.6);
   transform: translateY(-1px);

@@ -32,6 +32,8 @@ from typing import Any
 
 import folder_paths
 
+from .proc_util import build_external_command, terminate_process_tree
+
 log = logging.getLogger(__name__)
 
 # 进程状态（受 _LOCK 保护；同一时刻至多一个 llama-server）
@@ -40,6 +42,9 @@ _PROC: subprocess.Popen | None = None
 _PORT: int = 0
 _MODEL_BASENAME: str = ""
 _MMPROJ_BASENAME: str = ""
+_CTX: int = 0
+_NGL: int = 0
+_THREADS: int = 0
 
 # 按需启停：_AUTO_STARTED=True 表示当前实例由生成链路自动拉起，空闲看门狗
 # 会在其闲置超过 _IDLE_STOP_S 后自动停止；手动启动的实例不参与回收。
@@ -50,6 +55,38 @@ _WATCHDOG_STARTED: bool = False
 
 DEFAULT_PORT = 8321
 HEALTH_TIMEOUT_S = 180.0  # 大 GGUF 首次加载可能较慢
+
+# SPA 下拉选项白名单（ctx 同时接受旧配置里的数字 token 值）
+LLAMA_CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144)
+LLAMA_NGL = (0, 8, 16, 32, 999)
+LLAMA_THREADS = (0, 2, 4, 8, 16)
+
+
+def normalize_llama_options(opts: dict[str, Any] | None) -> tuple[int, int, int]:
+    """把 spa_llm 的结构化选项归一化为 (ctx, ngl, threads)。"""
+    opts = opts or {}
+    raw_ctx = str(opts.get("llama_ctx") or "").strip().lower()
+    ctx = 8192
+    try:
+        if raw_ctx.endswith("k"):
+            ctx = int(float(raw_ctx[:-1]) * 1024)
+        elif raw_ctx:
+            ctx = int(raw_ctx)
+    except (TypeError, ValueError):
+        ctx = 8192
+    if ctx not in LLAMA_CONTEXTS:
+        ctx = 8192
+
+    def _choice(value: Any, allowed: tuple[int, ...], default: int) -> int:
+        try:
+            n = int(str(value).strip())
+        except (TypeError, ValueError):
+            return default
+        return n if n in allowed else default
+
+    ngl = _choice(opts.get("llama_ngl"), LLAMA_NGL, 999)
+    threads = _choice(opts.get("llama_threads"), LLAMA_THREADS, 0)
+    return ctx, ngl, threads
 
 
 def _log_path() -> str:
@@ -136,18 +173,8 @@ def tail_log(n: int = 40) -> str:
 
 
 def _terminate(proc: subprocess.Popen, timeout: float = 8.0) -> None:
-    """terminate → 超时 kill，尽力回收子进程。"""
-    try:
-        proc.terminate()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=timeout)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    """终止进程树（兼容将来用 .cmd 包装 llama-server 的场景）。"""
+    terminate_process_tree(proc, timeout=timeout)
 
 
 def resolve_model_file(path: str) -> str:
@@ -183,6 +210,7 @@ def start(
     port: int = DEFAULT_PORT,
     ctx: int = 8192,
     ngl: int = 999,
+    threads: int = 0,
     timeout_s: float = HEALTH_TIMEOUT_S,
     auto: bool = False,
     unload_comfy: bool = True,
@@ -194,7 +222,8 @@ def start(
         gguf_path: 主模型 GGUF 完整路径
         mmproj_path: 视觉投影 GGUF（可选；传图分析必需）
         port: 监听端口（默认 8321）
-        ctx: 上下文长度（-c）；ngl: GPU 层数（-ngl 999 = 全部进 GPU）
+        ctx: 上下文长度（-c）；ngl: GPU 层数（-ngl 999 = 全部进 GPU）；
+            threads: CPU 线程数（-t，0 = 由 llama.cpp 自动决定）
         auto: True = 由生成链路自动拉起（参与空闲自动回收）；
             False = 用户手动启动（不回收）
         unload_comfy: 是否先卸载 ComfyUI 已加载的显存模型（自动拉起时传 False，
@@ -219,40 +248,48 @@ def start(
     if mmproj_path and not os.path.isfile(mmproj_path):
         raise ValueError(f"视觉投影 mmproj 不存在：{mmproj_path}")
     port = int(port or DEFAULT_PORT)
+    ctx, ngl, threads = normalize_llama_options({
+        "llama_ctx": ctx, "llama_ngl": ngl, "llama_threads": threads,
+    })
 
     with _LOCK:
-        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _AUTO_STARTED
+        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _CTX, _NGL, _THREADS, _AUTO_STARTED
         _AUTO_STARTED = bool(auto)
-        # 已在运行：换模型/换端口必须重启进程，同配置则直接复用
+        # 已在运行：换模型/换端口/换运行参数必须重启进程，同配置则直接复用
         if _alive(_PROC):
             same = (
                 _PORT == port
                 and _MODEL_BASENAME == os.path.basename(gguf_path)
                 and _MMPROJ_BASENAME == os.path.basename(mmproj_path)
+                and _CTX == ctx and _NGL == ngl and _THREADS == threads
             )
             if same and _health_ok(port):
-                log.info("[llama-server] 已在运行且模型一致，复用现有实例（pid=%s）", _PROC.pid)
+                log.info("[llama-server] 已在运行且配置一致，复用现有实例（pid=%s）", _PROC.pid)
                 return _status_of(_PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME)
-            log.info("[llama-server] 重启实例（模型/端口配置变更）")
+            log.info("[llama-server] 重启实例（模型/端口/运行参数变更）")
             _terminate(_PROC)
             _PROC = None
 
         if unload_comfy:
             _unload_comfyui_models()
 
-        # 启动命令：llama-server -m <gguf> [--mmproj <mmproj>] --port <p> -c <ctx> -ngl <ngl>
-        cmd = [
-            path, "-m", gguf_path,
+        # 启动命令：llama-server -m <gguf> [--mmproj <mmproj>] --port <p> -c <ctx> -ngl <ngl> [-t <threads>]
+        argv = [
+            "-m", gguf_path,
             "--port", str(port),
             "-c", str(ctx),
             "-ngl", str(ngl),
             "--host", "127.0.0.1",
         ]
+        if threads > 0:
+            argv += ["-t", str(threads)]
         if mmproj_path:
-            cmd += ["--mmproj", mmproj_path]
+            argv += ["--mmproj", mmproj_path]
+        cmd, shell = build_external_command(path, argv)
+        log_cmd = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd[:2]) + " ..."
 
         log_path = _log_path()
-        log.info("[llama-server] 启动：%s（日志：%s）", " ".join(cmd[:2]) + " ...", log_path)
+        log.info("[llama-server] 启动：%s（日志：%s）", log_cmd, log_path)
         logf = open(log_path, "a", encoding="utf-8", errors="replace")
         try:
             logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start (port {port}) =====\n")
@@ -261,7 +298,7 @@ def start(
             if os.name == "nt":
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             _PROC = subprocess.Popen(
-                cmd, stdout=logf, stderr=subprocess.STDOUT,
+                cmd, shell=shell, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=flags, cwd=os.path.dirname(path) or None,
             )
         finally:
@@ -270,6 +307,7 @@ def start(
         _PORT = port
         _MODEL_BASENAME = os.path.basename(gguf_path)
         _MMPROJ_BASENAME = os.path.basename(mmproj_path) if mmproj_path else ""
+        _CTX, _NGL, _THREADS = ctx, ngl, threads
 
         # /health 轮询就绪；进程提前退出立即报错
         deadline = time.monotonic() + timeout_s
@@ -297,12 +335,13 @@ def start(
 def stop() -> dict:
     """停止 llama-server 并回收进程。"""
     with _LOCK:
-        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME
+        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _CTX, _NGL, _THREADS
         proc = _PROC
         _PROC = None
         _PORT = 0
         _MODEL_BASENAME = ""
         _MMPROJ_BASENAME = ""
+        _CTX = _NGL = _THREADS = 0
     if proc is not None and proc.poll() is None:
         log.info("[llama-server] 停止（pid=%s）", proc.pid)
         _terminate(proc)
@@ -361,9 +400,9 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
     """按需拉起 llama-server（生成链路专用；已运行/加载中则直接复用）。
 
     可执行文件路径与端口取 API 管理器「llama-server」页配置（api_config.json）；
-    GGUF / mmproj 由调用方传入（SPA 的 LLM 设置），走 resolve_model_file 解析。
-    自动拉起的实例 unload_comfy=False（不卸载 ComfyUI 显存模型）并参与空闲
-    自动回收（IDLE_STOP_S 秒无请求后自动停止）。
+    GGUF / mmproj 优先取调用方传入值，空缺时回落全局 spa_llm 配置；上下文 /
+    GPU 层数 / 线程数取全局 spa_llm 的结构化选项。自动拉起的实例
+    unload_comfy=False（不卸载 ComfyUI 显存模型）并参与空闲自动回收。
 
     Returns:
         status() 形态的状态 dict（running=True 表示可用）。
@@ -394,11 +433,14 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
             + str(st.get("endpoint") or "")
         )
 
-    cfg_ls = {}
+    cfg_ls: dict[str, Any] = {}
+    cfg_spa: dict[str, Any] = {}
     try:
         from ..api_config import api_config_manager
 
-        cfg_ls = dict(api_config_manager.load_config().get("llama_server") or {})
+        loaded = api_config_manager.load_config() or {}
+        cfg_ls = dict(loaded.get("llama_server") or {})
+        cfg_spa = dict(loaded.get("spa_llm") or {})
     except Exception:
         pass
     path = str(cfg_ls.get("path") or "").strip()
@@ -408,12 +450,18 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
             "MiniMaxRefDirector → API 管理器（llama-server 页）填写，"
             "或在 SPA「LLM 设置」手动启动"
         )
+    gguf_path = str(gguf_path or cfg_spa.get("gguf_path") or "").strip()
+    mmproj_path = str(mmproj_path or cfg_spa.get("mmproj_path") or "").strip()
+    ctx, ngl, threads = normalize_llama_options(cfg_spa)
     _LAST_USE = time.monotonic()
     st = start(
         path,
         gguf_path,
         mmproj_path,
         int(cfg_ls.get("port") or 0) or DEFAULT_PORT,
+        ctx,
+        ngl,
+        threads,
         auto=True,
         unload_comfy=False,
     )

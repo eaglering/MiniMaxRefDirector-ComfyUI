@@ -233,22 +233,26 @@ async def llama_server_start_api(request: web.Request) -> web.Response:
     """启动 llama-server（先卸载 ComfyUI 显存模型，再拉起外部进程并轮询就绪）。"""
     try:
         data = await request.json()
-        from .lib.llama_server import DEFAULT_PORT, start
+        from .lib.llama_server import DEFAULT_PORT, normalize_llama_options, start
 
-        # 可执行文件路径 / 端口：请求未带时回落 API 管理器「llama-server」页配置
-        cfg_ls = {}
+        # 路径 / 端口来自 API 管理器；模型与运行参数来自 SPA 全局 LLM 设置
+        cfg_ls: dict = {}
+        cfg_spa: dict = {}
         try:
-            cfg_ls = dict(api_config_manager.load_config().get("llama_server") or {})
+            loaded = api_config_manager.load_config() or {}
+            cfg_ls = dict(loaded.get("llama_server") or {})
+            cfg_spa = dict(loaded.get("spa_llm") or {})
         except Exception:
             pass
+        raw_config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        merged = {**cfg_spa, **raw_config}
         path = str(data.get("path") or "").strip() or str(cfg_ls.get("path") or "").strip()
         port = int(data.get("port") or 0) or int(cfg_ls.get("port") or 0) or DEFAULT_PORT
+        gguf = str(data.get("gguf_path") or merged.get("gguf_path") or "").strip()
+        mmproj = str(data.get("mmproj_path") or merged.get("mmproj_path") or "").strip()
+        ctx, ngl, threads = normalize_llama_options(merged)
         st = await asyncio.to_thread(
-            start,
-            path,
-            str(data.get("gguf_path") or "").strip(),
-            str(data.get("mmproj_path") or "").strip(),
-            port,
+            start, path, gguf, mmproj, port, ctx, ngl, threads,
         )
         return web.json_response({"success": True, **st})
     except (ValueError, RuntimeError) as e:
@@ -308,18 +312,26 @@ async def strata_start_api(request: web.Request) -> web.Response:
     """启动 strata 引擎（先卸载 ComfyUI 显存模型，再拉起进程并轮询 /v1/models 就绪）。"""
     try:
         data = await request.json()
-        from .lib.strata_server import DEFAULT_PORT, start
+        from .lib.strata_server import DEFAULT_PORT, build_launch_args, start
 
-        # 路径 / 端口 / 附加参数：请求未带时回落 API 管理器「strata」页配置
-        cfg_st = {}
+        # 路径 / 端口来自 API 管理器；模型与运行参数来自 SPA 全局 LLM 设置
+        cfg_st: dict = {}
+        cfg_spa: dict = {}
         try:
-            cfg_st = dict(api_config_manager.load_config().get("strata") or {})
+            loaded = api_config_manager.load_config() or {}
+            cfg_st = dict(loaded.get("strata") or {})
+            cfg_spa = dict(loaded.get("spa_llm") or {})
         except Exception:
             pass
         path = str(data.get("path") or "").strip() or str(cfg_st.get("path") or "").strip()
         port = int(data.get("port") or 0) or int(cfg_st.get("port") or 0) or DEFAULT_PORT
-        args = str(data.get("args") or "").strip() or str(cfg_st.get("args") or "").strip()
-        st = await asyncio.to_thread(start, path, port, args)
+        raw_config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        merged = {**cfg_spa, **raw_config}
+        legacy_args = str(data.get("args") or "").strip()
+        # 新版 SPA 传 config：始终由结构化配置生成 launch 命令；
+        # 旧调用方仍可传裸 args 字符串（仅在没有 config 时生效）。
+        argv = build_launch_args(merged, port, launch_script=path) if (raw_config or not legacy_args) else legacy_args
+        st = await asyncio.to_thread(start, path, port, argv, wait_ready_s=20.0)
         return web.json_response({"success": True, **st})
     except (ValueError, RuntimeError) as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)

@@ -36,7 +36,7 @@ function onNew() {
     title="对话精灵"
     :size="drawerSize"
     append-to-body
-    :close-on-click-modal="false"
+    :close-on-click-modal="true"
     resizable
     resizable-min="20%"
     resizable-max="80%"

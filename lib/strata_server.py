@@ -6,9 +6,9 @@
 手动 start() 前自动卸载 ComfyUI 显存模型（与 llama-server 共用同一串行策略）。
 
 与 llama-server 的差异：
-- 启动命令不带模型参数——strata 引擎自行管理模型加载（交互式选择 / run 脚本），
-  这里只负责拉起用户在 API 管理器「strata」页配置的可执行文件 / 启动脚本，
-  并可选附加参数（args，原样拼接）；
+- 用户在 API 管理器只配置启动入口 / 端口；模型文件与全部 launch 参数来自
+  SPA「全局参数 → LLM 设置」的结构化选项，由 build_launch_args() 自动生成，
+  用户不需要也不允许输入原始命令行参数；
 - 健康检查用 ``GET /v1/models``（strata 无 /health）：200 = 就绪，503 = 加载中；
   就绪后读取模型列表首项作为当前模型名（无模型时回落 "default"）；
 - API 端点：``http://127.0.0.1:<port>/v1/chat/completions``（OpenAI 兼容）。
@@ -32,6 +32,8 @@ from typing import Any
 
 import folder_paths
 
+from .proc_util import build_external_command, terminate_process_tree
+
 log = logging.getLogger(__name__)
 
 # 进程状态（受 _LOCK 保护；同一时刻至多一个 strata 引擎）
@@ -39,6 +41,7 @@ _LOCK = threading.Lock()
 _PROC: subprocess.Popen | None = None
 _PORT: int = 0
 _MODEL: str = ""
+_ARGS: tuple[str, ...] = ()  # 当前托管实例使用的参数，变更时重启
 
 # 按需启停：_AUTO_STARTED=True 表示当前实例由生成链路自动拉起，空闲看门狗
 # 会在其闲置超过 IDLE_STOP_S 后自动停止；手动启动的实例不参与回收。
@@ -49,6 +52,128 @@ _WATCHDOG_STARTED: bool = False
 
 DEFAULT_PORT = 8080  # strata 官方默认端口（http://localhost:8080/v1）
 HEALTH_TIMEOUT_S = 600.0  # 大 MoE 模型冷启动/权重加载较慢，放宽就绪超时
+
+# SPA 下拉选项白名单（防止任意参数注入；所有值都来自固定选项）
+STRATA_CONTEXTS = ("32k", "64k", "128k", "256k", "512k", "1m")
+STRATA_KV = ("int8", "q4_0", "k8v4", "fp16")
+STRATA_PLE = ("q4", "q8")
+STRATA_PARALLEL = (1, 2, 4, 8)
+STRATA_VISION = ("off", "on", "cpu", "gpu")
+STRATA_MTP = ("on", "off")
+STRATA_TUNE = ("skip", "quick", "thorough")
+
+
+def _norm_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
+    v = str(value or "").strip().lower()
+    return v if v in allowed else default
+
+
+def _norm_int_choice(value: Any, allowed: tuple[int, ...], default: int) -> int:
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return n if n in allowed else default
+
+
+def resolve_strata_file(path: str) -> str:
+    """把 SPA 传来的模型文件名解析成完整路径（兼容传完整路径的旧配置）。"""
+    p = (path or "").strip()
+    if not p or os.path.isfile(p):
+        return p
+    name = os.path.basename(p)
+    candidates: list[str] = []
+    try:
+        candidates.extend(folder_paths.get_folder_paths("llm"))
+    except KeyError:
+        pass
+    for n in ("llm", "LLM"):
+        candidates.append(os.path.join(folder_paths.models_dir, n))
+    candidates.append(os.getcwd())
+    for d in candidates:
+        if not d:
+            continue
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    return p  # 未解析到：让 build_launch_args() 报出明确错误
+
+
+def _feed_dir_from_script(script: str | None) -> str:
+    """取 feed 目录：启动脚本同级目录（脚本传目录时直接用该目录）。"""
+    p = str(script or "").strip().strip('"')
+    if not p:
+        return ""
+    p = os.path.abspath(os.path.expanduser(p))
+    return p if os.path.isdir(p) else os.path.dirname(p)
+
+
+def build_launch_args(opts: dict[str, Any] | None, port: int, launch_script: str | None = None) -> list[str]:
+    """由 SPA 全局结构化配置生成 strata launch 参数列表。
+
+    用户在 ComfyUI 设置里只提供 path/port；模型与运行参数全部来自这里，
+    且只接受白名单内的值。命令行以列表返回，Popen 不经 shell 字符串拼接。
+    ``launch_script`` 为 strata.cmd 等启动脚本路径时，自动追加 ``--feed``
+    指向脚本同级目录（本地离线 feed：strata-feed.json / .sig / 引擎包）。
+    """
+    opts = opts or {}
+    model_path = resolve_strata_file(str(opts.get("strata_model_path") or ""))
+    if not model_path or not os.path.isfile(model_path):
+        raise ValueError(
+            "请先在 SPA「全局参数 → LLM 设置 → Strata」选择模型文件（models/llm/*.strata）"
+        )
+    label = os.path.splitext(os.path.basename(model_path))[0]
+    context = _norm_choice(opts.get("strata_context"), STRATA_CONTEXTS, "256k")
+    kv = _norm_choice(opts.get("strata_kv"), STRATA_KV, "int8")
+    ple = _norm_choice(opts.get("strata_ple"), STRATA_PLE, "q4")
+    parallel = _norm_int_choice(opts.get("strata_parallel"), STRATA_PARALLEL, 1)
+    vision = _norm_choice(opts.get("strata_vision"), STRATA_VISION, "off")
+    mtp = _norm_choice(opts.get("strata_mtp"), STRATA_MTP, "on")
+    tune = _norm_choice(opts.get("strata_tune"), STRATA_TUNE, "skip")
+    feed_dir = _feed_dir_from_script(launch_script)
+    args = [
+        "launch",
+        "--model-path", model_path,
+        "--custom-label", label,
+    ]
+    if feed_dir:
+        args += ["--feed", feed_dir]
+    args += [
+        "--context", context,
+        "--kv", kv,
+        "--ple", ple,
+        "--parallel", str(parallel),
+        "--vision", vision,
+        "--mtp", mtp,
+        "--tune", tune,
+        "--port", str(int(port or DEFAULT_PORT)),
+        "--access", "local",
+        "--no-api-key",
+        "--no-tui",
+        "--yes",
+    ]
+    return args
+
+
+def _coerce_argv(args: Any) -> list[str]:
+    """兼容旧的字符串 args，同时支持新的参数列表。"""
+    if isinstance(args, (list, tuple)):
+        return [str(a) for a in args]
+    text = str(args or "").strip()
+    if not text:
+        return []
+    try:
+        parts = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        parts = text.split()
+    if os.name == "nt":
+        cleaned: list[str] = []
+        for p in parts:
+            if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+                p = p[1:-1]
+            cleaned.append(p)
+        return cleaned
+    return parts
 
 
 def _log_path() -> str:
@@ -113,6 +238,42 @@ def _alive(proc: subprocess.Popen | None) -> bool:
     return proc is not None and proc.poll() is None
 
 
+_EXISTING_PID_CACHE: tuple[float, list[int]] = (0.0, [])
+
+
+def _find_existing_pids(port: int) -> list[int]:
+    """探测已在运行的 strata launch 进程（ComfyUI 重启后内存记录会丢失）。
+
+    首次启动可能要下载引擎数分钟；若此时重启 ComfyUI，旧进程仍在下载而插件
+    不知道它，再拉起一个会触发 "another update is already running"。这里用
+    WMI 命令行匹配同端口的 strata.py launch 进程，短缓存避免频繁调用。
+    """
+    global _EXISTING_PID_CACHE
+    now = time.monotonic()
+    cached_at, cached = _EXISTING_PID_CACHE
+    if cached and now - cached_at < 5.0:
+        return cached
+    pids: list[int] = []
+    if os.name == "nt" and port:
+        ps = (
+            "$p=" + str(int(port)) + "; "
+            "Get-CimInstance Win32_Process | Where-Object { "
+            "$_.CommandLine -like '*strata.py*launch*' -and "
+            "$_.CommandLine -like ('*--port '+$p+'*') } | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=8,
+            )
+            pids = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+        except Exception:
+            pids = []
+    _EXISTING_PID_CACHE = (now, pids)
+    return pids
+
+
 def status() -> dict:
     """当前状态：{running, loading, pid, endpoint, model, port}。
 
@@ -123,9 +284,16 @@ def status() -> dict:
     with _LOCK:
         proc, port, model = _PROC, _PORT, _MODEL
     st = _status_of(proc, port, model)
-    if not st["running"] and not st["loading"]:
-        cfg_port = _configured_port()
-        if cfg_port and _health_ok(cfg_port):
+    cfg_port = _configured_port()
+    if not st["running"] and not st["loading"] and cfg_port:
+        # 先看是否已有同端口 launch 进程在下载/加载引擎（插件重启后仍可能存在）
+        existing = _find_existing_pids(cfg_port)
+        if existing:
+            return {
+                "running": False, "loading": True, "pid": existing[0],
+                "endpoint": endpoint(cfg_port), "model": "", "port": cfg_port,
+            }
+        if _health_ok(cfg_port):
             return {
                 "running": True, "loading": False, "pid": None,
                 "endpoint": endpoint(cfg_port),
@@ -173,38 +341,32 @@ def tail_log(n: int = 40) -> str:
 
 
 def _terminate(proc: subprocess.Popen, timeout: float = 8.0) -> None:
-    """terminate → 超时 kill，尽力回收子进程。"""
-    try:
-        proc.terminate()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=timeout)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    """终止进程树（strata.cmd 启动方式必须回收真正的引擎子进程）。"""
+    terminate_process_tree(proc, timeout=timeout)
 
 
 def start(
     path: str,
     port: int = DEFAULT_PORT,
-    args: str = "",
+    args: str | list[str] | tuple[str, ...] = "",
     timeout_s: float = HEALTH_TIMEOUT_S,
     auto: bool = False,
     unload_comfy: bool = True,
+    wait_ready_s: float | None = None,
 ) -> dict:
-    """启动 strata 引擎（已在运行时先停止旧实例——换端口必须重启进程）。
+    """启动 strata 引擎（已在运行时先停止旧实例——换配置必须重启进程）。
 
     Args:
         path: strata 可执行文件 / 启动脚本完整路径（API 管理器「strata」页配置；
-            典型为 strata.exe / strata launch 包装脚本 / run-*.sh 对应 bat）
+            典型为 strata.cmd / strata.exe / run-*.sh 对应 bat）
         port: 引擎监听端口（默认 8080，OpenAI 兼容 API 在 /v1）
-        args: 附加启动参数（原样拼接在可执行文件之后）
+        args: 启动参数。推荐由 build_launch_args() 生成列表；字符串仅兼容旧配置。
         auto: True = 由生成链路自动拉起（参与空闲自动回收）；
             False = 用户手动启动（不回收）
         unload_comfy: 是否先卸载 ComfyUI 已加载的显存模型（自动拉起时传 False）
+        wait_ready_s: 非 None 时最多等待该秒数；进程仍在下载/加载引擎时直接
+            返回 loading 状态而不回收进程，避免生成请求被挂起数分钟。
+            手动启动不传则用 timeout_s 充分等待。
 
     Returns:
         就绪状态 dict（含 /v1/models 探测到的当前模型名）。
@@ -214,33 +376,35 @@ def start(
         RuntimeError: 启动超时或进程立即退出（附日志尾部）
     """
     path = (path or "").strip()
-    args = (args or "").strip()
+    argv = _coerce_argv(args)
     if not path:
         raise ValueError("缺少 strata 可执行文件路径：请在 API 管理器（strata 页）配置")
     if not os.path.isfile(path):
         raise ValueError(f"strata 可执行文件不存在：{path}")
     port = int(port or DEFAULT_PORT)
+    arg_key = tuple(argv)
 
     with _LOCK:
-        global _PROC, _PORT, _MODEL, _AUTO_STARTED
+        global _PROC, _PORT, _MODEL, _ARGS, _AUTO_STARTED
         _AUTO_STARTED = bool(auto)
-        # 已在运行：换端口必须重启进程，同端口则直接复用
+        # 已在运行：换端口/换参数必须重启进程，同配置则直接复用
         if _alive(_PROC):
-            if _PORT == port and _health_ok(port):
-                log.info("[strata] 已在运行且端口一致，复用现有实例（pid=%s）", _PROC.pid)
+            if _PORT == port and _ARGS == arg_key and _health_ok(port):
+                log.info("[strata] 已在运行且配置一致，复用现有实例（pid=%s）", _PROC.pid)
                 return _status_of(_PROC, _PORT, _MODEL)
-            log.info("[strata] 重启实例（端口配置变更）")
+            log.info("[strata] 重启实例（端口或启动参数变更）")
             _terminate(_PROC)
             _PROC = None
 
         if unload_comfy:
             _unload_comfyui_models()
 
-        # 启动命令：<path> [args...]；模型由 strata 自行管理，不在此传模型参数
-        cmd = [path] + (shlex.split(args, posix=(os.name != "nt")) if args else [])
+        # Windows 批处理入口（strata.cmd）交给 cmd.exe；其余可执行文件直接启动
+        cmd, shell = build_external_command(path, argv)
+        log_cmd = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd[:2]) + " ..."
 
         log_path = _log_path()
-        log.info("[strata] 启动：%s（日志：%s）", " ".join(cmd[:2]) + " ...", log_path)
+        log.info("[strata] 启动：%s（日志：%s）", log_cmd, log_path)
         logf = open(log_path, "a", encoding="utf-8", errors="replace")
         try:
             logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start (port {port}) =====\n")
@@ -249,7 +413,7 @@ def start(
             if os.name == "nt":
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             _PROC = subprocess.Popen(
-                cmd, stdout=logf, stderr=subprocess.STDOUT,
+                cmd, shell=shell, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=flags, cwd=os.path.dirname(path) or None,
             )
         finally:
@@ -257,9 +421,10 @@ def start(
             logf.close()
         _PORT = port
         _MODEL = ""
+        _ARGS = arg_key
 
         # /v1/models 轮询就绪；进程提前退出立即报错
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + (timeout_s if wait_ready_s is None else wait_ready_s)
         while time.monotonic() < deadline:
             if _PROC.poll() is not None:
                 _PROC = None
@@ -274,7 +439,11 @@ def start(
                 )
                 return _status_of(_PROC, _PORT, _MODEL)
             time.sleep(2.0)
-        # 超时：回收进程
+        # 快速返回模式：进程仍在下载/加载引擎，保留进程并回报 loading
+        if wait_ready_s is not None:
+            log.info("[strata] 引擎未就绪（可能正在下载/加载），后台继续：%s", endpoint(port))
+            return _status_of(_PROC, _PORT, _MODEL)
+        # 完整超时：回收进程
         _terminate(_PROC)
         _PROC = None
         raise RuntimeError(
@@ -285,11 +454,12 @@ def start(
 def stop() -> dict:
     """停止 strata 引擎并回收进程。"""
     with _LOCK:
-        global _PROC, _PORT, _MODEL
+        global _PROC, _PORT, _MODEL, _ARGS
         proc = _PROC
         _PROC = None
         _PORT = 0
         _MODEL = ""
+        _ARGS = ()
     if proc is not None and proc.poll() is None:
         log.info("[strata] 停止（pid=%s）", proc.pid)
         _terminate(proc)
@@ -346,9 +516,10 @@ def _ensure_watchdog() -> None:
 def ensure_running() -> dict:
     """按需拉起 strata 引擎（生成链路专用；已运行/加载中则直接复用）。
 
-    可执行文件路径 / 端口 / 附加参数取 API 管理器「strata」页配置
-    （api_config.json 的 strata 段）。自动拉起的实例 unload_comfy=False
-    （不卸载 ComfyUI 显存模型）并参与空闲自动回收。
+    可执行文件路径 / 端口取 API 管理器「strata」页配置（api_config.json 的
+    strata 段）；模型与运行参数取全局 spa_llm 段，由 build_launch_args()
+    自动生成 launch 命令。自动拉起的实例 unload_comfy=False（不卸载
+    ComfyUI 显存模型）并参与空闲自动回收。
 
     未配置路径时按「外部运行」处理：直接探测 <port>/v1/models，已就绪则复用
     （strata 桌面 App 常驻场景，插件不接管进程生命周期）。
@@ -366,8 +537,8 @@ def ensure_running() -> dict:
         _ensure_watchdog()
         return st
     if st.get("loading"):
-        # 已在加载中：等待就绪，避免 start() 误判"端口变更"而重启
-        deadline = time.monotonic() + HEALTH_TIMEOUT_S
+        # 已在加载/下载引擎：只做短等待并回报 loading，绝不长时间阻塞生成请求
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             st = status()
             if st.get("running"):
@@ -377,16 +548,18 @@ def ensure_running() -> dict:
             if not st.get("loading"):
                 break
             time.sleep(1.0)
-        raise RuntimeError(
-            "strata 正在加载模型，稍后重试；或直接访问 "
-            + str(st.get("endpoint") or "")
-        )
+        mark_activity()
+        _ensure_watchdog()
+        return st
 
     cfg_st: dict[str, Any] = {}
+    cfg_spa: dict[str, Any] = {}
     try:
         from ..api_config import api_config_manager
 
-        cfg_st = dict(api_config_manager.load_config().get("strata") or {})
+        loaded = api_config_manager.load_config() or {}
+        cfg_st = dict(loaded.get("strata") or {})
+        cfg_spa = dict(loaded.get("spa_llm") or {})
     except Exception:
         pass
     path = str(cfg_st.get("path") or "").strip()
@@ -407,13 +580,19 @@ def ensure_running() -> dict:
             "终端 strata launch），或在 ComfyUI 设置 → MiniMaxRefDirector → "
             "API 管理器（strata 页）配置可执行文件路径与端口"
         )
+    argv = build_launch_args(cfg_spa, port, launch_script=path)
+    # 生成链路不能等 10 分钟：引擎首次启动可能要下载 695MB，
+    # 快速返回 loading 状态，让调用方给出明确提示，后台下载继续。
     st = start(
         path,
         port,
-        str(cfg_st.get("args") or ""),
+        argv,
         auto=True,
         unload_comfy=False,
+        wait_ready_s=20.0,
     )
+    if st.get("loading"):
+        mark_activity()
     _ensure_watchdog()
     return st
 
