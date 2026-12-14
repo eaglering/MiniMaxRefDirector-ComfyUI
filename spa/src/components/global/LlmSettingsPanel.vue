@@ -315,6 +315,7 @@ async function persistLlmConfig() {
       llama_ctx: ws.llm.llama_ctx || "8k",
       llama_ngl: String(ws.llm.llama_ngl ?? "999"),
       llama_threads: String(ws.llm.llama_threads ?? "0"),
+      llama_extra_args: ws.llm.llama_extra_args || "",
       provider: ws.llm.provider || "",
       api_key: ws.llm.api_key || "",
       ollama_model: ws.llm.ollama_model || "",
@@ -328,6 +329,7 @@ async function persistLlmConfig() {
       strata_mtp: ws.llm.strata_mtp || "on",
       strata_tune: ws.llm.strata_tune || "skip",
       strata_model: ws.llm.strata_model || "",
+      strata_extra_args: ws.llm.strata_extra_args || "",
       cdp_endpoint: ws.llm.cdp_endpoint || "",
       browser: ws.llm.browser || "",
       browser_path: ws.llm.browser === "custom" ? (ws.llm.browser_path || "") : "",
@@ -406,7 +408,7 @@ async function testConnection() {
         <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
           <template #title>
             可执行文件与端口在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（llama-server 页）中配置并保存，
-            此处自动使用；模型与运行参数全部在下方选择，无需输入命令行。
+            此处自动使用；模型与主要运行参数在下方选择，其他参数可用自定义启动参数补充。
             生成时若未运行会自动拉起，空闲 5 分钟自动停止；工作流采样前也会自动停止以释放显存。
             当前：{{ lsCfgPath || "（API 管理器中未配置路径）" }} · 端口 {{ lsCfgPort }}
           </template>
@@ -441,6 +443,18 @@ async function testConnection() {
             <el-option v-for="o in LLAMA_THREAD_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>
         </div>
+        <div class="mrd-field">
+          <label>自定义启动参数</label>
+          <el-input
+            v-model="ws.llm.llama_extra_args"
+            type="textarea"
+            :rows="2"
+            spellcheck="false"
+            placeholder="一行一个参数，例如：--flash-attn on"
+            @input="dirty"
+          />
+          <small class="mrd-field-hint">追加到自动生成的 llama-server 命令末尾；支持空格、引号和换行分隔。</small>
+        </div>
         <p v-if="!ggufFiles.length" class="mrd-field-hint">未在 models/llm 下发现 GGUF 文件，请先把模型放入该目录。</p>
         <div class="mrd-field">
           <label>
@@ -464,8 +478,8 @@ async function testConnection() {
         <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
           <template #title>
             可执行文件与端口在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（strata 页）中配置；
-            模型与所有 launch 参数都在下方用下拉框选择，运行时由代码自动生成 launch 命令，
-            无需也不要手动输入参数。Strata 已在外部运行时会直接复用。
+            模型与主要 launch 参数都在下方用下拉框选择，运行时由代码自动生成 launch 命令；
+            其他参数可在自定义启动参数中补充。Strata 已在外部运行时会直接复用。
             当前：{{ ssCfgPath || "（外部运行 / API 管理器中未配置路径）" }} · 端口 {{ ssCfgPort }}
           </template>
         </el-alert>
@@ -520,6 +534,18 @@ async function testConnection() {
           <el-select v-model="ws.llm.strata_tune" placeholder="选择调优模式" @change="dirty">
             <el-option v-for="v in STRATA_TUNE_OPTIONS" :key="v" :label="v" :value="v" />
           </el-select>
+        </div>
+        <div class="mrd-field">
+          <label>自定义启动参数</label>
+          <el-input
+            v-model="ws.llm.strata_extra_args"
+            type="textarea"
+            :rows="2"
+            spellcheck="false"
+            placeholder="一行一个参数，例如：--some-flag value"
+            @input="dirty"
+          />
+          <small class="mrd-field-hint">追加到自动生成的 strata launch 命令末尾；支持空格、引号和换行分隔。</small>
         </div>
         <p v-if="!strataFiles.length" class="mrd-field-hint">未在 models/llm 下发现 .strata 文件，请先把模型放入该目录。</p>
         <div class="mrd-field">

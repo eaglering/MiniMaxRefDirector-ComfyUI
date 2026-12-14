@@ -91,6 +91,7 @@ DEFAULT_CONFIG = {
         "llama_ctx": "8k",
         "llama_ngl": "999",
         "llama_threads": "0",
+        "llama_extra_args": "",
         # Strata 结构化启动参数（launch 命令由后端自动生成）
         "strata_model_path": "",
         "strata_context": "256k",
@@ -101,6 +102,7 @@ DEFAULT_CONFIG = {
         "strata_mtp": "on",
         "strata_tune": "skip",
         "strata_model": "",
+        "strata_extra_args": "",
         "provider": "",
         "api_key": "",
         "ollama_model": "",

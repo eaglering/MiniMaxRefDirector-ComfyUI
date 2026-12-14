@@ -246,10 +246,25 @@ export async function uploadAudio(file) {
   return resp.json();
 }
 
-// 视频也走 /upload/image（ComfyUI 对 input 上传通用，subject.js 的视频主体同款做法）
-export function uploadVideo(file, subfolder = "minimaxrefdirector") {
-  return uploadImage(file, subfolder);
+export async function uploadVideo(file, subfolder = "minimaxrefdirector") {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("subfolder", subfolder);
+  const resp = await fetch(url("/spa/upload/video"), { method: "POST", body });
+  if (!resp.ok) throw new Error(`视频上传失败 (HTTP ${resp.status})`);
+  const data = await resp.json();
+  if (!data.success) throw new Error(data.error || "视频上传失败");
+  return data;
 }
+
+// 按服务器本地路径登记媒体（Excel 导入首尾帧资源用）：把服务端文件复制到 input 子目录。
+// kind: image | video | audio；返回 { success, name, subfolder, type, fileKey }
+export function importMediaByPath(path, subfolder = "minimaxrefdirector", kind = "image") {
+  return postJSON("/spa/import_media_by_path", { path, subfolder, kind });
+}
+
+// Excel 模板直接下载链接（后端静态文件）；单文件部署时亦可退回前端 SheetJS 生成。
+export const excelTemplateUrl = `${apiBase}${PREFIX}/spa/template/download`;
 
 // ===== 视图 URL（与 shared.js viewUrl 同规则） =====
 export function viewUrl(fileKey, subfolder = "", type = "input") {

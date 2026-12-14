@@ -251,10 +251,23 @@ def generate_prompt_with_strata(
                 tail = _strata_tail_log(12)
             except Exception:
                 pass
+            # 区分「下载引擎」与「引擎已就绪、正在加载模型」两个阶段，
+            # 否则用户看到日志里模型都在 Loading 了，却还被提示去查下载进度。
+            low = tail.lower()
+            if "loading the model" in low or "starting the engine" in low:
+                hint = (
+                    "引擎文件已就绪，正在加载模型（首次加载通常需要几分钟）。"
+                    "请稍候，加载完成后直接重试即可，无需重新下载。"
+                )
+            elif "download" in low:
+                hint = (
+                    "首次启动需要从 github.com 下载约 695MB 专用引擎；"
+                    "请确认网络可访问 GitHub，查看 strata.log 中的下载进度，下载完成后重试。"
+                )
+            else:
+                hint = "引擎仍在启动中，请查看 strata.log 了解进度，稍后重试。"
             raise RuntimeError(
-                "[llm] Strata 引擎正在启动/下载，API 尚未就绪。首次启动需要从 "
-                "github.com 下载约 695MB 专用引擎；请确认网络可访问 GitHub，"
-                "查看 strata.log 中的下载进度，下载完成后重试即可。"
+                "[llm] Strata 引擎尚未就绪，API 暂不可用。" + hint
                 + (f"\n日志尾部：\n{tail}" if tail else "")
             )
         log.info("[llm] strata 已就绪（model=%s，endpoint=%s）",

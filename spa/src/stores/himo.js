@@ -153,7 +153,9 @@ export const useHimo = defineStore("himo", () => {
   // 会话内一问一答（供初始任务 / 用户发送 / 任务执行共用）：
   // 发送的提示词以用户消息入列（对话可追溯），站点回复（正文，不含思考）入列；
   // 选中技能 md 注入 system。addUser=false 时不入列发送内容（特殊场景）。
-  async function askOnce(session, prompt, { system = "", expectJson = false, addUser = true } = {}) {
+  async function askOnce(session, prompt, {
+    system = "", expectJson = false, addUser = true, compact = false, newSession = false,
+  } = {}) {
     session.busy = true;
     markDirty();
     if (addUser) addMessage(session, "user", prompt);
@@ -173,6 +175,8 @@ export const useHimo = defineStore("himo", () => {
         system: fullSystem,
         expectJson,
         mode: effectiveMode(session),
+        compact,
+        newSession,
       });
       // proxy 模式：把站点会话 id 记到对应站点名下（同一站点后续追问复用）
       if (r.site && r.chatId) {

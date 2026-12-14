@@ -7,11 +7,18 @@ import {
   SUBJECT_TYPES, SUBJECT_TYPE_LABELS, makeSubject, isChildSubject,
 } from "../constants/subject.js";
 import SubjectCard from "../components/subjects/SubjectCard.vue";
+import ExcelImportDialog from "../components/storyboard/ExcelImportDialog.vue";
 
 const ws = useWorkspace();
 const activeTab = ref("Subject");
 const listRef = ref(null);
 const dragActive = ref(false);
+const showExcelImport = ref(false);
+
+function onExcelImported() {
+  ws.markDirty();
+  ws.saveNow?.();
+}
 
 const subjects = computed(() => ws.subjects.subjects);
 
@@ -162,6 +169,10 @@ function onDragLeave() {
       <div class="mrd-subjects-actions">
         <span class="mrd-drop-hint">支持拖放图片 / 音频 / 视频到页面直接新建</span>
         <el-button
+          size="small" plain :icon="'Upload'"
+          @click="showExcelImport = true"
+        >主体导入</el-button>
+        <el-button
           size="small" type="danger" plain :icon="'Delete'"
           :disabled="!subjects.some((s) => !isChildSubject(s))"
           @click="onRemoveAll"
@@ -185,6 +196,12 @@ function onDragLeave() {
       </TransitionGroup>
       <el-empty v-if="!visibleOfTab.length" description="暂无主体，点击右上角新增或拖放文件" />
     </div>
+
+    <ExcelImportDialog
+      v-model="showExcelImport"
+      mode="subjects"
+      @imported="onExcelImported"
+    />
   </div>
 </template>
 

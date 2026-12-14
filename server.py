@@ -252,7 +252,7 @@ async def llama_server_start_api(request: web.Request) -> web.Response:
         mmproj = str(data.get("mmproj_path") or merged.get("mmproj_path") or "").strip()
         ctx, ngl, threads = normalize_llama_options(merged)
         st = await asyncio.to_thread(
-            start, path, gguf, mmproj, port, ctx, ngl, threads,
+            start, path, gguf, mmproj, port, ctx, ngl, threads, merged.get("llama_extra_args", ""),
         )
         return web.json_response({"success": True, **st})
     except (ValueError, RuntimeError) as e:

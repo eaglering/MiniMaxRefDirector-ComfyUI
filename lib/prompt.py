@@ -1115,9 +1115,15 @@ def build_h3_prompt(
     next_timeline_segment: dict|None = None,
     seg_audio: list[dict] = [],
     frame_rate: float = 24,
+    seg_videos: list[str] = [],
 ) -> dict:
     prompt_res = build_h3_subject_bindings(subject_data=subject_data, prompt_json=prompt_json, 
                                            timeline_segment=timeline_segment, seg_audio=seg_audio)
+    prompt_videos = list(prompt_res.get("videos") or [])
+    for video_path in (seg_videos or []):
+        value = str(video_path or "").strip()
+        if value and value not in prompt_videos:
+            prompt_videos.append(value)
 
     summary = prompt_res.get("summary", "")
     subject_definitions = prompt_res.get("subject_definitions", "")
@@ -1243,7 +1249,7 @@ def build_h3_prompt(
         "prompt": prompt,
         "images": prompt_res["images"],
         "audios": prompt_res["audios"],
-        "videos": prompt_res["videos"],
+        "videos": prompt_videos,
         "prevImageFile": prev_image_file,
         "prevType": prev_type
     }

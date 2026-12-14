@@ -21,8 +21,10 @@ function defaultTimeline() {
   return {
     segments: [],
     audioSegments: [],
+    videoSegments: [],
     mainTrackEnabled: true,
     audioTrackEnabled: true,
+    videoTrackEnabled: true,
     propHeight: 90,
     showFilenames: true,
     overrideAudio: false,
@@ -58,6 +60,12 @@ function parseInitial(jsonStr) {
           return rest;
         });
       }
+      if (Array.isArray(p.videoSegments)) {
+        parsed.videoSegments = p.videoSegments.map((s) => {
+          const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _videoEl, thumbnail, ...rest } = s || {};
+          return rest;
+        });
+      }
     }
   } catch (e) {
     console.warn("[SPA] parseInitial failed", e);
@@ -73,6 +81,11 @@ function parseInitial(jsonStr) {
   for (const seg of parsed.audioSegments) {
     if (!seg.id) seg.id = genId();
     if (seg.trimStart === undefined) seg.trimStart = 0;
+  }
+  for (const seg of parsed.videoSegments) {
+    if (!seg.id) seg.id = genId();
+    if (seg.trimStart === undefined) seg.trimStart = 0;
+    if (seg.videoDurationFrames === undefined) seg.videoDurationFrames = seg.length || 0;
   }
   return parsed;
 }
@@ -104,6 +117,10 @@ function serializeTimeline(t) {
   });
   out.audioSegments = [...(out.audioSegments || [])].map((s) => {
     const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _audioBuffer, ...rest } = s;
+    return rest;
+  });
+  out.videoSegments = [...(out.videoSegments || [])].map((s) => {
+    const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _videoEl, thumbnail, ...rest } = s;
     return rest;
   });
   return out;
@@ -184,8 +201,10 @@ export const useWorkspace = defineStore("workspace", () => {
     // llama-server（外部 llama.cpp HTTP 服务端，替代进程内 llama-cpp-python）
     llama_server_path: "",
     llama_server_port: 8321,
+    llama_extra_args: "",
     // strata（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；路径/端口在 API 管理器维护）
     strata_model: "",
+    strata_extra_args: "",
     provider: "",
     api_key: "",
     ollama_model: "",

@@ -70,20 +70,21 @@ async function proxyAsk({ site, system, prompt, expectJson, chatId }) {
   return { text: String(resp.text || ""), chatId: String(resp.chatId || "") };
 }
 
-// 服务端单轮对话：无服务端会话概念，用本地消息历史拼上下文
-async function serverAsk({ system, prompt, messages, mode }) {
+// 服务端单轮对话：history=false 时只发送当前上下文包
+async function serverAsk({ system, prompt, messages, mode, history = true }) {
   const ws = useWorkspace();
-  const list = (messages || []).filter((m) => m.role === "user" || m.role === "assistant");
-  // 去重：末条 user 消息与本次 prompt 相同（sendMessage / sendInitialTask 已先
-  // 把消息入列）时不再重复拼接，避免服务端模式收到两份相同提示词
-  const last = list[list.length - 1];
-  if (last && last.role === "user" && String(last.text || "") === String(prompt || "")) {
-    list.pop();
+  let full = String(prompt || "");
+  if (history) {
+    const list = (messages || []).filter((m) => m.role === "user" || m.role === "assistant");
+    const last = list[list.length - 1];
+    if (last && last.role === "user" && String(last.text || "") === String(prompt || "")) {
+      list.pop();
+    }
+    const joined = list
+      .map((m) => `${m.role === "user" ? "用户" : "助手"}：${String(m.text || "")}`)
+      .join("\n\n");
+    if (joined) full = `${joined}\n\n用户：${prompt}`;
   }
-  const history = list
-    .map((m) => `${m.role === "user" ? "用户" : "助手"}：${String(m.text || "")}`)
-    .join("\n\n");
-  const full = history ? `${history}\n\n用户：${prompt}` : prompt;
   // 会话级模式覆盖：以会话生效模式构造 LLM 配置（其余配置项沿用全局）
   const opts = { ...ws.llm, mode };
   const text = await generateText(opts, { system: String(system || ""), prompt: full });
@@ -98,7 +99,9 @@ async function serverAsk({ system, prompt, messages, mode }) {
  * @returns {Promise<{text, site, mode}>} proxy 模式下返回新/旧 chatId 所在站点，
  *          调用方负责把 chatId 写入 session.chatIds[site]
  */
-export async function himoAsk(session, { prompt, system = "", expectJson = false, mode = "" } = {}) {
+export async function himoAsk(session, {
+  prompt, system = "", expectJson = false, mode = "", compact = false, newSession = false,
+} = {}) {
   const ws = useWorkspace();
   const effMode = String(mode || ws.llm.mode || "deepseek-proxy");
   if (isProxyMode(effMode)) {
@@ -108,11 +111,13 @@ export async function himoAsk(session, { prompt, system = "", expectJson = false
       system,
       prompt,
       expectJson,
-      chatId: String(session.chatIds?.[site] || ""),
+      chatId: newSession ? "" : String(session.chatIds?.[site] || ""),
     });
     return { text: r.text, chatId: r.chatId, site, mode: effMode };
   }
-  const r = await serverAsk({ system, prompt, messages: session.messages, mode: effMode });
+  const r = await serverAsk({
+    system, prompt, messages: session.messages, mode: effMode, history: !compact,
+  });
   return { text: r.text, chatId: "", site: "", mode: effMode };
 }
 

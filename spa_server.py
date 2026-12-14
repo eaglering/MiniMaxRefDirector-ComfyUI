@@ -29,10 +29,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import functools
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import traceback
 
@@ -1091,6 +1094,161 @@ async def spa_records_delete(request: web.Request) -> web.Response:
 _VIDEO_UPLOAD_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
+@_routes.post(f"{API_PREFIX}/spa/upload/video")
+async def spa_upload_video(request: web.Request) -> web.Response:
+    try:
+        reader = await request.multipart()
+        if reader is None:
+            return web.json_response({"success": False, "error": "需要 multipart/form-data 表单"}, status=400)
+        subfolder = "minimaxrefdirector"
+        filename = ""
+        data = bytearray()
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                filename = part.filename or ""
+                while True:
+                    chunk = await part.read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > 2 * 1024 * 1024 * 1024:
+                        return web.json_response({"success": False, "error": "文件超过 2GB 上限"}, status=413)
+            elif part.name == "subfolder":
+                raw = await part.text()
+                clean = os.path.basename((raw or "").strip().replace("\\", "/"))
+                if clean and clean not in (".", ".."):
+                    subfolder = clean
+        if not filename:
+            return web.json_response({"success": False, "error": "缺少 file 字段"}, status=400)
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in _VIDEO_UPLOAD_EXTS:
+            return web.json_response(
+                {"success": False, "error": f"不支持的视频类型「{ext or '(无后缀)'}」"}, status=400)
+        if not data:
+            return web.json_response({"success": False, "error": "空文件"}, status=400)
+
+        out_dir = os.path.join(folder_paths.get_input_directory(), subfolder)
+        os.makedirs(out_dir, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(filename))[0])[:80] or "video"
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        name = f"{stem}_{ts}{ext}"
+        dst = os.path.join(out_dir, name)
+        with open(dst, "wb") as f:
+            f.write(bytes(data))
+        return web.json_response({
+            "success": True,
+            "name": name,
+            "subfolder": subfolder,
+            "type": "input",
+            "size": len(data),
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+_MEDIA_IMPORT_EXTS = {
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"},
+    "video": _VIDEO_UPLOAD_EXTS,
+    "audio": {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"},
+}
+_MEDIA_IMPORT_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _media_import_allowed_roots():
+    """按路径导入媒体的源头白名单根目录（realpath），为空表示不限制到项目内。"""
+    roots = []
+    try:
+        roots.append(folder_paths.get_input_directory())
+    except Exception:
+        pass
+    # 允许项目自身与 ComfyUI 根目录（模板里的路径常写项目内相对路径）
+    roots.append(_PROJECT_ROOT)
+    try:
+        comfy_root = os.path.dirname(os.path.dirname(_PROJECT_ROOT))  # .../ComfyUI
+        roots.append(comfy_root)
+    except Exception:
+        pass
+    return [os.path.realpath(r) for r in roots if r]
+
+
+@_routes.post(f"{API_PREFIX}/spa/import_media_by_path")
+async def spa_import_media_by_path(request: web.Request) -> web.Response:
+    """按服务器本地路径登记媒体（Excel 首尾帧资源导入）。
+
+    JSON: {path: <文件或input内相对路径>, subfolder?, kind: image|video|audio}
+    - 源头校验：禁止 .. 越界；绝对或相对路径均须落在白名单根目录内；
+      扩展名按 kind 白名单，大小 <= 2GB。
+    - 落盘：复制到 input/<subfolder>/，文件名清洗 + 时间戳去重。
+    返回 {success, name, subfolder, type:"input", size, fileKey:"<subfolder>/<name>"}。
+    """
+    try:
+        data = await request.json()
+        raw = str(data.get("path") or "").strip().strip('"').strip("'")
+        if not raw:
+            return web.json_response({"success": False, "error": "路径为空"}, status=400)
+        kind = str(data.get("kind") or "image").strip().lower()
+        if kind not in _MEDIA_IMPORT_EXTS:
+            return web.json_response({"success": False, "error": f"未知媒体类型「{kind}」"}, status=400)
+        subfolder = os.path.basename(
+            str(data.get("subfolder") or "minimaxrefdirector").strip().replace("\\", "/")
+        )
+        if not subfolder or subfolder in (".", ".."):
+            subfolder = "minimaxrefdirector"
+
+        # 禁止显式 .. 段
+        parts = raw.replace("\\", "/").split("/")
+        if ".." in parts:
+            return web.json_response({"success": False, "error": "路径不合法（含 ..）"}, status=400)
+
+        normalized = os.path.normpath(os.path.expanduser(raw))
+        if not os.path.isabs(normalized):
+            # 相对路径：相对 input 目录解析（input 内已有文件可直接写 "subfolder/name"）
+            normalized = os.path.join(folder_paths.get_input_directory(), normalized)
+        src = os.path.realpath(normalized)
+
+        roots = _media_import_allowed_roots()
+        if not any(src == root or src.startswith(root + os.sep) for root in roots):
+            return web.json_response(
+                {"success": False, "error": "路径不在允许范围内（需在 input / 项目 / ComfyUI 目录内）"},
+                status=403,
+            )
+        if not os.path.isfile(src):
+            return web.json_response({"success": False, "error": "文件不存在或非文件"}, status=404)
+
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in _MEDIA_IMPORT_EXTS[kind]:
+            return web.json_response(
+                {"success": False, "error": f"类型「{kind}」不支持扩展名「{ext or '(无)'}」"}, status=400)
+        size = os.path.getsize(src)
+        if size <= 0:
+            return web.json_response({"success": False, "error": "空文件"}, status=400)
+        if size > _MEDIA_IMPORT_MAX_BYTES:
+            return web.json_response({"success": False, "error": "文件超过 2GB 上限"}, status=413)
+
+        out_dir = os.path.join(folder_paths.get_input_directory(), subfolder)
+        os.makedirs(out_dir, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(src))[0])[:80] or kind
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        name = f"{stem}_{ts}{ext}"
+        dst = os.path.realpath(os.path.join(out_dir, name))
+        shutil.copy2(src, dst)
+        return web.json_response({
+            "success": True,
+            "name": name,
+            "subfolder": subfolder,
+            "type": "input",
+            "size": size,
+            "fileKey": f"{subfolder}/{name}",
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
 @_routes.post(f"{API_PREFIX}/spa/records/upload_video")
 async def spa_records_upload_video(request: web.Request) -> web.Response:
     """上传视频并登记为生成记录（SPA「视频生成记录」页拖拽/手动上传入口）。
@@ -1175,6 +1333,18 @@ async def spa_records_upload_video(request: web.Request) -> web.Response:
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/spa/template/download")
+async def spa_template_download(request: web.Request) -> web.StreamResponse:
+    """下载 Excel 导入模板（分镜/主体/说明三 sheet）。"""
+    path = os.path.join(_PROJECT_ROOT, "spa", "templates", "excel_import_template.xlsx")
+    if not os.path.isfile(path):
+        return web.json_response({"success": False, "error": "模板文件不存在"}, status=404)
+    return web.FileResponse(
+        path,
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''Excel%E5%AF%BC%E5%85%A5%E6%A8%A1%E6%9D%BF.xlsx"},
+    )
 
 
 @_routes.get(f"{API_PREFIX}/spa/page")

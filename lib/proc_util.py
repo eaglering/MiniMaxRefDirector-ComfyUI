@@ -9,8 +9,29 @@ cmd.exe，真正的 Python/引擎子进程会残留，因此统一用 taskkill /
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import subprocess
+
+
+def parse_extra_args(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(a) for a in value if str(a).strip()]
+    text = str(value or "").strip()
+    if not text:
+        return []
+    try:
+        parts = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        parts = text.split()
+    cleaned: list[str] = []
+    for item in parts:
+        part = str(item)
+        if os.name == "nt" and len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"'):
+            part = part[1:-1]
+        if part:
+            cleaned.append(part)
+    return cleaned
 
 
 def build_external_command(

@@ -11,20 +11,23 @@ import { genId, framesToSeconds, secondsToFrames } from "../utils/media.js";
 import { makeSubject } from "../constants/subject.js";
 import ShotList from "../components/storyboard/ShotList.vue";
 import AudioTrack from "../components/storyboard/AudioTrack.vue";
+import VideoTrackEditor from "../components/storyboard/VideoTrackEditor.vue";
 import PromptPanel from "../components/storyboard/PromptPanel.vue";
 import ExtraSubjects from "../components/storyboard/ExtraSubjects.vue";
 import ShotParams from "../components/storyboard/ShotParams.vue";
 import ShotPreview from "../components/storyboard/ShotPreview.vue";
 import DeepseekImportDialog from "../components/storyboard/DeepseekImportDialog.vue";
+import ExcelImportDialog from "../components/storyboard/ExcelImportDialog.vue";
 import { setImportSyncHandler } from "../utils/importController.js";
 
 const ws = useWorkspace();
 const selectedId = ref("");
 const rightTab = ref("params");
-// 左栏垂直 Tab：分镜 / 音轨
+// 左栏垂直 Tab：分镜 / 音轨 / 视频
 const leftTab = ref("shots");
 const rightDrawer = ref(false);
 const showDeepseekImport = ref(false);
+const showExcelImport = ref(false);
 
 // 窄屏（<1100px）隐藏右侧分栏，改用抽屉
 const isNarrow = ref(window.matchMedia("(max-width: 1100px)").matches);
@@ -363,11 +366,16 @@ function onDeepseekSync(payload) {
     else ElMessage.info("没有可写入的分镜（请先同步分镜）");
   }
 }
+
+// Excel 导入完成回写：弹窗已直接写入 ws，这里统一做布局/选中/刷新/保存。
+function onExcelImported({ firstNewId } = {}) {
+  afterSyncWrites(firstNewId || "");
+}
 </script>
 
 <template>
   <el-splitter class="mrd-storyboard" @resize-end="mainSplit.onResizeEnd">
-    <!-- 左栏：垂直 Tab（分镜 / 音轨），分镜 Tab 内容不变 -->
+    <!-- 左栏：垂直 Tab（分镜 / 音轨 / 视频），分镜 Tab 内容不变 -->
     <el-splitter-panel v-model:size="mainSplit.sizes[0]" :min="240" collapsible>
       <el-tabs v-model="leftTab" tab-position="left" class="mrd-left-tabs">
         <el-tab-pane label="分镜" name="shots">
@@ -388,10 +396,14 @@ function onDeepseekSync(payload) {
             @apply-segment="applySegmentRange"
             @remove-many="removeMany"
             @deepseek-import="showDeepseekImport = true"
+            @excel-import="showExcelImport = true"
           />
         </el-tab-pane>
         <el-tab-pane label="音轨" name="audio" lazy>
           <AudioTrack />
+        </el-tab-pane>
+        <el-tab-pane label="视频" name="video" lazy>
+          <VideoTrackEditor />
         </el-tab-pane>
       </el-tabs>
     </el-splitter-panel>
@@ -442,6 +454,13 @@ function onDeepseekSync(payload) {
 
   <!-- 分镜导入入口（阶段一选 LLM / 会话 / 正文；逐步导入在 Himo 聊天任务列表执行） -->
   <DeepseekImportDialog v-model="showDeepseekImport" />
+
+  <!-- Excel 分镜导入（分镜 sheet + 可选主体 sheet；自动转 H3） -->
+  <ExcelImportDialog
+    v-model="showExcelImport"
+    mode="storyboard"
+    @imported="onExcelImported"
+  />
 
 </template>
 

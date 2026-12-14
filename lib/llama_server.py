@@ -32,7 +32,7 @@ from typing import Any
 
 import folder_paths
 
-from .proc_util import build_external_command, terminate_process_tree
+from .proc_util import build_external_command, parse_extra_args, terminate_process_tree
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ _MMPROJ_BASENAME: str = ""
 _CTX: int = 0
 _NGL: int = 0
 _THREADS: int = 0
+_EXTRA_ARGS: tuple[str, ...] = ()
 
 # 按需启停：_AUTO_STARTED=True 表示当前实例由生成链路自动拉起，空闲看门狗
 # 会在其闲置超过 _IDLE_STOP_S 后自动停止；手动启动的实例不参与回收。
@@ -211,6 +212,7 @@ def start(
     ctx: int = 8192,
     ngl: int = 999,
     threads: int = 0,
+    extra_args: str | list[str] | tuple[str, ...] = "",
     timeout_s: float = HEALTH_TIMEOUT_S,
     auto: bool = False,
     unload_comfy: bool = True,
@@ -251,9 +253,11 @@ def start(
     ctx, ngl, threads = normalize_llama_options({
         "llama_ctx": ctx, "llama_ngl": ngl, "llama_threads": threads,
     })
+    extra = parse_extra_args(extra_args)
+    extra_key = tuple(extra)
 
     with _LOCK:
-        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _CTX, _NGL, _THREADS, _AUTO_STARTED
+        global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _CTX, _NGL, _THREADS, _EXTRA_ARGS, _AUTO_STARTED
         _AUTO_STARTED = bool(auto)
         # 已在运行：换模型/换端口/换运行参数必须重启进程，同配置则直接复用
         if _alive(_PROC):
@@ -262,6 +266,7 @@ def start(
                 and _MODEL_BASENAME == os.path.basename(gguf_path)
                 and _MMPROJ_BASENAME == os.path.basename(mmproj_path)
                 and _CTX == ctx and _NGL == ngl and _THREADS == threads
+                and _EXTRA_ARGS == extra_key
             )
             if same and _health_ok(port):
                 log.info("[llama-server] 已在运行且配置一致，复用现有实例（pid=%s）", _PROC.pid)
@@ -285,6 +290,7 @@ def start(
             argv += ["-t", str(threads)]
         if mmproj_path:
             argv += ["--mmproj", mmproj_path]
+        argv += extra
         cmd, shell = build_external_command(path, argv)
         log_cmd = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd[:2]) + " ..."
 
@@ -308,6 +314,7 @@ def start(
         _MODEL_BASENAME = os.path.basename(gguf_path)
         _MMPROJ_BASENAME = os.path.basename(mmproj_path) if mmproj_path else ""
         _CTX, _NGL, _THREADS = ctx, ngl, threads
+        _EXTRA_ARGS = extra_key
 
         # /health 轮询就绪；进程提前退出立即报错
         deadline = time.monotonic() + timeout_s
@@ -462,6 +469,7 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
         ctx,
         ngl,
         threads,
+        cfg_spa.get("llama_extra_args", ""),
         auto=True,
         unload_comfy=False,
     )

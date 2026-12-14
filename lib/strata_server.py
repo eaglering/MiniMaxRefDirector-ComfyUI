@@ -161,6 +161,7 @@ def build_launch_args(opts: dict[str, Any] | None, port: int, launch_script: str
         "--no-tui",
         "--yes",
     ]
+    args += _coerce_argv(opts.get("strata_extra_args"))
     return args
 
 
@@ -573,29 +574,39 @@ def start(
 
 
 def stop() -> dict:
-    """停止 strata 引擎并回收进程。"""
+    """停止 strata 引擎并回收进程（含端口上残留的派生子进程）。"""
+    global _PROC, _PORT, _MODEL, _ARGS, _EXISTING_PID_CACHE
     with _LOCK:
-        global _PROC, _PORT, _MODEL, _ARGS
         proc = _PROC
         _PROC = None
         _PORT = 0
         _MODEL = ""
         _ARGS = ()
+    managed = proc is not None
     if proc is not None and proc.poll() is None:
         log.info("[strata] 停止（pid=%s）", proc.pid)
         _terminate(proc)
-        return {"running": False, "stopped": True, "managed": True}
-    if proc is None:
-        # 句柄丢失（ComfyUI 重启 / 外部启动）：按配置端口兜底回收同端口进程树
-        port = _configured_port()
-        pids = _strata_pids_for_port(port) if port else []
-        if pids:
-            log.info("[strata] 无托管句柄，回收外部实例 pid=%s", pids)
-            for pid in pids:
+    # strata 会派生脱离 cmd.exe 进程树的 serve.server / q4-lite / runtime，
+    # taskkill /T 只覆盖当前子孙，已脱离的子进程需按端口再清一次；否则
+    # status() 仍看到端口上的进程，前端要点第二次才能停干净。
+    port = _configured_port()
+    swept: list[int] = []
+    if port:
+        for _ in range(4):
+            left = _strata_pids_for_port(port)
+            if not left:
+                break
+            log.info("[strata] 回收端口 %s 上残留的进程 pid=%s", port, left)
+            swept = sorted(set(swept) | set(left))
+            for pid in left:
                 terminate_pid_tree(pid)
-            return {"running": False, "stopped": True, "managed": False, "pids": pids}
+            time.sleep(0.5)
+    # 清掉外部 PID 探测缓存，避免 status() 紧接着读到停止前的旧状态
+    _EXISTING_PID_CACHE = (0.0, [])
+    stopped = managed or bool(swept)
+    if not stopped:
         log.info("[strata] 无运行中的实例句柄")
-    return {"running": False, "stopped": False, "managed": proc is not None}
+    return {"running": False, "stopped": stopped, "managed": managed, "pids": swept}
 
 
 def mark_activity() -> None:

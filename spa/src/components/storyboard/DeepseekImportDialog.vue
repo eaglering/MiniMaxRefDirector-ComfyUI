@@ -6,8 +6,7 @@
 // 阶段一：选择桥接站点会话 —— 三站统一会话列表（后端 /spa/webchat/sessions：
 //   DeepSeek 站内 API；豆包/千问扫描页面侧栏）；侧栏扫描失败时可手动粘贴
 //   会话链接 / ID 兜底（可留空，导入时自动新建大纲会话）。
-//   另支持「故事正文」模式：粘贴/读取整本书 → 自动新建会话分片注入后提取大纲，
-//   忽略所选会话（原会话零污染）。
+//   另支持「故事正文」模式：正文保存在本地并建立故事索引，后续步骤按引用读取。
 import { computed, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
@@ -55,9 +54,9 @@ const manualId = computed(() => {
   return /^[0-9A-Za-z_-]{6,}$/.test(raw) ? raw : "";
 });
 
-// 故事正文模式：粘贴 / 读取整本书，大纲步骤改为「自动新建会话分片注入全文后提取」，
-// 不使用所选会话 —— 原会话零污染。填了正文时会话选择被忽略。
+// 故事正文模式：粘贴 / 读取整本书并建立本地故事索引；填了正文时会话选择被忽略。
 const storyText = ref("");
+const compactImport = ref(true);
 const storyFileRef = ref(null);
 const STORY_CHUNK_SIZE = 4000; // 与 deepseekImport.splitStoryChunks 的分片大小一致
 const storyChunkCount = computed(() => {
@@ -217,6 +216,7 @@ async function goRun(mode) {
     cdpEndpoint: cdpEndpoint.value,
     taskList: buildTaskList(),
     useGlobalPrompt: false,
+    compactImport: compactImport.value,
   });
   emit("update:modelValue", false);
 }
@@ -277,7 +277,7 @@ function close() {
         type="info"
         :closable="false"
         show-icon
-        title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：直接在下方「故事正文」粘贴或读入整本故事。"
+        title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：在下方粘贴或读入故事正文，导入后按本地索引逐步调用。"
         class="mrd-dsi-alert"
       />
       <el-alert
@@ -294,7 +294,7 @@ function close() {
         :closable="false"
         show-icon
         class="mrd-dsi-alert"
-        title="选择一个包含你创作构想的会话：导入将在该会话内提取故事大纲，随后每个步骤由你手动执行，成功后自动写入导演台。若你已有完整故事文本，直接在下方「故事正文」粘贴或读入文件即可。建议控制导入频率，避免短时间高频自动化操作。"
+        title="选择一个包含你创作构想的会话：导入将在该会话内提取故事大纲，随后每个步骤由你手动执行，成功后自动写入导演台。若已有完整故事文本，在下方粘贴或读入文件即可按本地索引导入。建议控制导入频率。"
       />
 
       <!-- 三站统一会话列表（后端拉取：DeepSeek 站内 API；豆包/千问扫描侧栏） -->
@@ -330,14 +330,14 @@ function close() {
         </div>
       </div>
 
-      <!-- 故事正文模式：整本书直接注入新会话，不需要先在大纲会话里铺对话 -->
+      <!-- 故事正文模式：正文保存在本地并按步骤构建最小上下文包 -->
       <div class="mrd-dsi-story">
         <div class="mrd-dsi-story-head">
           <span class="mrd-dsi-story-title">故事正文{{ isBridgeSite ? "（可选）" : "（必填）" }}</span>
           <span class="mrd-dsi-story-hint">
             {{ isBridgeSite
-              ? "填入后步骤一改为「故事导入」：自动新建会话分片注入全文；步骤二直接依据全文做分镜设计。选择会话且不填正文时，将拉取该会话完整内容作为故事正文。"
-              : "服务端 LLM 模式：粘贴或读入整本故事全文，导入流程与网页代理模式一致。" }}
+              ? "填入后建立本地故事索引，分镜 / 主体 / 音频 / H3 按引用读取原文片段；不填正文时仍从所选会话拉取全文。"
+              : "服务端 LLM 模式：正文保存在本地，后续步骤按最小上下文包调用模型。" }}
           </span>
         </div>
         <el-input
@@ -356,8 +356,15 @@ function close() {
           />
           <el-button size="small" @click="storyFileRef?.click()">读取 txt / md</el-button>
           <el-button v-if="storyText" size="small" text type="danger" @click="storyText = ''">清空</el-button>
+          <el-switch
+            v-model="compactImport"
+            size="small"
+            active-text="长文优化"
+            inactive-text="旧模式"
+            title="长文优化：本地索引 + 每步最小上下文包"
+          />
           <span class="mrd-dsi-story-meta">
-            {{ storyText.length }} 字<template v-if="storyChunkCount"> · 预计分 {{ storyChunkCount }} 条消息注入<template v-if="storyChunkCount > 15">（较多，请耐心等待）</template></template>
+            {{ storyText.length }} 字<template v-if="storyChunkCount"> · {{ compactImport ? `预计索引 ${storyChunkCount} 片` : `预计注入 ${storyChunkCount} 条消息` }}<template v-if="storyChunkCount > 15 && !compactImport">（较多，请耐心等待）</template></template>
           </span>
         </div>
       </div>

@@ -72,7 +72,7 @@ export function registerImportClose(sessionId, source = {}) {
       if (state?.site) {
         await closeAllImportSessions(state, log, [...closed]);
       } else {
-        log("info", "服务端 LLM 模式无远端会话可关闭，Himo 会话已归档");
+        log("info", "无远端全文会话可关闭，已保留本地故事索引；Himo 会话已归档");
       }
     },
   });

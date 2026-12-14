@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import io as _io
 import json
 import logging
@@ -632,6 +633,188 @@ def _next_video_filename(folder: str, prefix: str, ext: str) -> str:
         if not os.path.exists(os.path.join(folder, name)):
             return name
         n += 1
+
+
+def _cache_hash(value: str) -> str:
+    return hashlib.sha1(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _format_rate(value: float) -> str:
+    text = f"{float(value):.6f}".rstrip("0").rstrip(".")
+    return text or "24"
+
+
+def normalize_video_clip(input_path: str, width: int, height: int, fps: float) -> str | None:
+    try:
+        resolved = resolve_input_path(input_path)
+    except Exception:
+        return None
+    if not resolved or not os.path.isfile(resolved):
+        return None
+    ffmpeg = get_ffmpeg_path("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    out_dir = os.path.join(folder_paths.get_temp_directory(), "minimaxrefdirector", "normalized")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        return None
+    try:
+        stamp = f"{os.path.getmtime(resolved):.0f}_{os.path.getsize(resolved)}"
+    except OSError:
+        stamp = "0_0"
+    key = _cache_hash(f"{resolved}|{stamp}|{width}|{height}|{fps}")
+    output_path = os.path.join(out_dir, f"norm_{key}.mp4")
+    if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+
+    rate = _format_rate(fps)
+    vf = (
+        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=decrease,"
+        f"pad={int(width)}:{int(height)}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate}"
+    )
+    fd, tmp_path = tempfile.mkstemp(suffix=".mp4", dir=out_dir)
+    os.close(fd)
+    try:
+        has_audio = bool((ffprobe_info(resolved) or {}).get("has_audio"))
+        if has_audio:
+            cmd = [
+                ffmpeg, "-y", "-i", resolved,
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                "-af", "aresample=async=1:first_pts=0",
+                "-c:a", "aac", "-ac", "2", "-ar", "44100",
+                tmp_path,
+            ]
+        else:
+            cmd = [
+                ffmpeg, "-y", "-i", resolved,
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-ar", "44100", "-shortest",
+                tmp_path,
+            ]
+        result = subprocess.run(cmd, capture_output=True)
+        if result.returncode != 0:
+            logger.warning(
+                "[normalize_video_clip] ffmpeg failed (rc=%d): %s",
+                result.returncode,
+                result.stderr.decode(errors="replace")[-400:],
+            )
+            return None
+        if not (os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0):
+            return None
+        os.replace(tmp_path, output_path)
+        return output_path
+    except Exception as exc:
+        logger.warning("[normalize_video_clip] failed: %s", exc)
+        return None
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def video_clips_for_range(
+    video_segments: list[dict] | None,
+    range_start: int,
+    range_end: int,
+    output_width: int = 0,
+    output_height: int = 0,
+    output_fps: float = 0,
+) -> list[dict]:
+    clips: list[dict] = []
+    if not isinstance(video_segments, list):
+        return clips
+    try:
+        range_start = int(range_start)
+        range_end = int(range_end)
+    except (TypeError, ValueError):
+        return clips
+    if range_end <= range_start:
+        return clips
+
+    for seg in video_segments:
+        if not isinstance(seg, dict):
+            continue
+        source_file = str(seg.get("videoFile") or "").strip()
+        if not source_file:
+            continue
+        try:
+            seg_start = int(seg.get("start") or 0)
+            seg_length = int(seg.get("length") or 0)
+            trim_start = int(seg.get("trimStart") or 0)
+        except (TypeError, ValueError):
+            continue
+        if seg_length <= 0 or trim_start < 0:
+            continue
+        seg_end = seg_start + seg_length
+        clip_start = max(seg_start, range_start)
+        clip_end = min(seg_end, range_end)
+        if clip_end <= clip_start:
+            continue
+        source_start = trim_start + (clip_start - seg_start)
+        frame_count = clip_end - clip_start
+        cut_path = cut_video_window_with_ffmpeg(source_file, source_start, frame_count)
+        if not cut_path:
+            continue
+        if output_width > 0 and output_height > 0 and output_fps > 0:
+            cut_path = normalize_video_clip(cut_path, output_width, output_height, output_fps) or cut_path
+        clips.append({
+            "path": cut_path,
+            "sourceFile": source_file,
+            "startFrame": source_start,
+            "frameCount": frame_count,
+            "timelineStart": clip_start,
+            "timelineEnd": clip_end,
+        })
+    return clips
+
+
+def concat_video_clips(
+    clips: list[dict] | None,
+    output_width: int = 0,
+    output_height: int = 0,
+    output_fps: float = 0,
+) -> str | None:
+    paths: list[str] = []
+    for clip in clips or []:
+        path = clip.get("path") if isinstance(clip, dict) else clip
+        if path and os.path.isfile(path):
+            paths.append(path)
+    if not paths:
+        return None
+
+    out_dir = os.path.join(folder_paths.get_temp_directory(), "minimaxrefdirector")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        return None
+    key = _cache_hash("|".join(f"{p}:{os.path.getmtime(p):.0f}:{os.path.getsize(p)}" for p in paths) +
+                      f"|{output_width}|{output_height}|{output_fps}")
+    output_path = os.path.join(out_dir, f"master_video_{key}.mp4")
+    if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+
+    normalized: list[str] = []
+    for path in paths:
+        if output_width > 0 and output_height > 0 and output_fps > 0:
+            normalized.append(normalize_video_clip(path, output_width, output_height, output_fps) or path)
+        else:
+            normalized.append(path)
+    if len(normalized) == 1:
+        return normalized[0]
+    try:
+        if not ffmpeg_concat(normalized, output_path):
+            return None
+    except Exception as exc:
+        logger.warning("[concat_video_clips] failed: %s", exc)
+        return None
+    return output_path if os.path.isfile(output_path) and os.path.getsize(output_path) > 0 else None
 
 
 def _iter_video_frames(frames):

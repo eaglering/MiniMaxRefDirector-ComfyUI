@@ -71,6 +71,7 @@ const config = reactive({
   onBringBack: null,
   onShotH3: null, // 单镜转 H3：解析后的四段 JSON 写回 H3 输出框
   kind: "", // "generate" = 生成提示词（由 configureImport 创建会话）
+  compactImport: true, // 正文导入使用本地故事索引与最小上下文包
 });
 
 let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
@@ -217,6 +218,7 @@ function ensureState() {
     frameRate: fps,
     existingSubjects: ws.subjects.subjects || [],
     storyText: config.prompt,
+    compactImport: config.compactImport,
   });
   stateRef.value.mirror = {
     user: (t) => mirrorToHimo("user", t),
@@ -227,7 +229,7 @@ function ensureState() {
 
 /**
  * 自动导入提示词（配置完成后立即执行，不占任务列表的执行按钮）：
- * - 分镜导入：复用故事正文导入方法（站点会话分片注入 / 服务端整篇注入）
+ * - 分镜导入：建立本地故事索引或按旧模式注入会话
  * - 生成提示词：在 Himo 会话内分片注入，超长文本按「每片只回已收到」分批
  */
 async function autoImportPrompt() {
@@ -237,6 +239,9 @@ async function autoImportPrompt() {
   const chunks = splitStoryChunks(prompt);
   promptImporting.value = true;
   try {
+    if (config.kind !== "generate" && config.compactImport) {
+      addLog("info", `建立本地故事索引：${prompt.length} 字，切片 ${chunks.length} 片（不占用模型上下文）`);
+    }
     if (config.kind === "generate") {
       const himo = useHimo();
       const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
@@ -288,6 +293,7 @@ export function configureImport({
   site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
   taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
   onBringBack = null, onShotH3 = null, title = "", kind = "", modeLocked = true,
+  compactImport = true,
 } = {}) {
   // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
   // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
@@ -307,6 +313,7 @@ export function configureImport({
   config.onBringBack = typeof onBringBack === "function" ? onBringBack : null;
   config.onShotH3 = typeof onShotH3 === "function" ? onShotH3 : null;
   config.kind = String(kind || "");
+  config.compactImport = compactImport !== false;
   resetRun();
   const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
   if (config.prompt) {
@@ -314,7 +321,11 @@ export function configureImport({
     // 取代（控制器内 runStoryImport 直接把全文注入新会话），不再出现在任务列表
     const base = config.kind === "generate" ? tasks : tasks.filter((t) => t.key !== "outline");
     const chunks = splitStoryChunks(config.prompt);
-    const sub = `已导入 ${config.prompt.length} 字（分 ${chunks.length} 批）· 自动完成`;
+    const sub = config.kind === "generate"
+      ? `已导入 ${config.prompt.length} 字（分 ${chunks.length} 批）· 自动完成`
+      : config.compactImport
+        ? `已建立本地故事索引：${chunks.length} 片 / ${config.prompt.length} 字 · 自动完成`
+        : `已将 ${config.prompt.length} 字分 ${chunks.length} 批注入模型会话 · 自动完成`;
     config.taskList = [{
       key: "promptImport",
       label: "提示词导入",
@@ -432,6 +443,12 @@ function runHint(task) {
   if (promptImporting.value) return "提示词导入进行中…";
   if (autoRunning.value) return "一键导入进行中";
   if (key === "promptImport") return stepState.promptImport?.summary || "自动完成";
+  if (config.prompt && config.compactImport) {
+    if (key === "storyboard") return "按故事片段分批生成分镜，不携带全文";
+    if (key === "subjects") return "依据故事索引与分镜引用设计主体";
+    if (key === "audio") return "依据台词 / 音效索引设计音频";
+    if (key === "h3") return "每镜独立上下文包，不带会话历史";
+  }
   if (typeof task === "object" && task?.runner === "generate") {
     return currentPrompt() ? "点击执行：按所选技能文档生成并写回来源字段" : "请先填写描述";
   }
@@ -542,6 +559,10 @@ function summarize(key, result) {
   if (key === "outline") {
     // 正文模式（故事导入）：无大纲 JSON，展示导入结果；会话模式展示大纲摘要
     if (config.prompt) {
+      const stats = stateRef.value?.contextStats;
+      if (config.compactImport && stats) {
+        return `已建立故事索引：${stats.chunks} 片 / ${stats.chars} 字`;
+      }
       const cid = stateRef.value ? String(stateRef.value.sessionId || "") : "";
       return cid ? `故事已导入（会话 ${cid.slice(0, 8)}…）` : "故事已导入";
     }
@@ -670,7 +691,9 @@ async function execStep(step) {
   const state0 = stateRef.value;
   state0.systemExtra = await resolveTaskSystem(step, config.prompt);
   if (config.prompt && key === "outline") {
-    addLog("info", "故事导入模式：将忽略所选会话，自动新建会话分片注入全文（后续步骤在此会话内继续）");
+    addLog("info", config.compactImport
+      ? "故事导入模式：正文已建立本地故事索引，后续步骤按最小上下文包执行"
+      : "故事导入模式：将忽略所选会话，自动新建会话分片注入全文（后续步骤在此会话内继续）");
   }
   const state = stateRef.value;
   const token = createImportToken();
@@ -683,9 +706,15 @@ async function execStep(step) {
   lastAttempt.value = {
     key,
     site: config.site,
-    chatId: state.storyboardChatId || state.sessionId || state.createdSessions?.[state.createdSessions.length - 1] || "",
+    chatId: state.stepChatIds?.[key]
+      || state.storyboardChatId
+      || state.sessionId
+      || state.createdSessions?.[state.createdSessions.length - 1]
+      || "",
     error: "",
-    recoverable: !!config.site && ["outline", "storyboard", "subjects", "firstframe", "audio"].includes(key),
+    recoverable: !!config.site
+      && ["outline", "storyboard", "subjects", "firstframe", "audio"].includes(key)
+      && !(state.compactImport && key === "storyboard"),
   };
   startElapsed();
   try {
@@ -883,10 +912,14 @@ function stepLabel(st) {
 function stepHint(st) {
   if (st.key === "outline" && config.prompt) {
     const chunks = Math.max(1, Math.ceil(config.prompt.length / STORY_CHUNK_SIZE));
-    return `自动新建会话，${chunks} 条消息分片注入全文即完成（后续步骤在此会话内继续）`;
+    return config.compactImport
+      ? `建立本地故事索引：${chunks} 片（不占用模型上下文）`
+      : `自动新建会话，${chunks} 条消息分片注入全文即完成（后续步骤在此会话内继续）`;
   }
   if (st.key === "storyboard" && config.prompt) {
-    return "在故事会话内依据全文做分镜设计（不再依赖大纲）";
+    return config.compactImport
+      ? "按故事片段分批生成分镜，并记录原文引用"
+      : "在故事会话内依据全文做分镜设计（不再依赖大纲）";
   }
   return st.hint;
 }
