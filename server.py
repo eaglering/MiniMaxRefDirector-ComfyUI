@@ -312,7 +312,7 @@ async def strata_start_api(request: web.Request) -> web.Response:
     """启动 strata 引擎（先卸载 ComfyUI 显存模型，再拉起进程并轮询 /v1/models 就绪）。"""
     try:
         data = await request.json()
-        from .lib.strata_server import DEFAULT_PORT, build_launch_args, start
+        from .lib.strata_server import DEFAULT_PORT, START_WAIT_S, build_launch_args, start
 
         # 路径 / 端口来自 API 管理器；模型与运行参数来自 SPA 全局 LLM 设置
         cfg_st: dict = {}
@@ -331,7 +331,7 @@ async def strata_start_api(request: web.Request) -> web.Response:
         # 新版 SPA 传 config：始终由结构化配置生成 launch 命令；
         # 旧调用方仍可传裸 args 字符串（仅在没有 config 时生效）。
         argv = build_launch_args(merged, port, launch_script=path) if (raw_config or not legacy_args) else legacy_args
-        st = await asyncio.to_thread(start, path, port, argv, wait_ready_s=20.0)
+        st = await asyncio.to_thread(start, path, port, argv, wait_ready_s=START_WAIT_S)
         return web.json_response({"success": True, **st})
     except (ValueError, RuntimeError) as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
@@ -554,7 +554,7 @@ async def generate_text_api(request: web.Request) -> web.Response:
         raw_options = data.get("options") if isinstance(data.get("options"), dict) else {}
         option_keys = (
             "gguf_path", "mmproj_path", "provider", "api_key",
-            "ollama_model", "ollama_base_url", "strata_model",
+            "ollama_model", "ollama_base_url", "strata_model", "max_tokens",
         )
         options = {
             k: str(data.get(k) or raw_options.get(k) or "").strip()

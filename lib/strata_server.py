@@ -56,6 +56,7 @@ _WATCHDOG_STARTED: bool = False
 
 DEFAULT_PORT = 8080  # strata 官方默认端口（http://localhost:8080/v1）
 HEALTH_TIMEOUT_S = 600.0  # 大 MoE 模型冷启动/权重加载较慢，放宽就绪超时
+START_WAIT_S = 60.0  # 启动就绪等待上限
 
 # SPA 下拉选项白名单（防止任意参数注入；所有值都来自固定选项）
 STRATA_CONTEXTS = ("32k", "64k", "128k", "256k", "512k", "1m")
@@ -684,8 +685,8 @@ def ensure_running() -> dict:
         _ensure_watchdog()
         return st
     if st.get("loading"):
-        # 已在加载/下载引擎：只做短等待并回报 loading，绝不长时间阻塞生成请求
-        deadline = time.monotonic() + 20.0
+        # 已在加载引擎：等待上限 60s
+        deadline = time.monotonic() + START_WAIT_S
         while time.monotonic() < deadline:
             st = status()
             if st.get("running"):
@@ -747,7 +748,7 @@ def ensure_running() -> dict:
         argv,
         auto=True,
         unload_comfy=False,
-        wait_ready_s=20.0,
+        wait_ready_s=START_WAIT_S,
     )
     if st.get("loading"):
         mark_activity()

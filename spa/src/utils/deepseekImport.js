@@ -158,7 +158,7 @@ async function genJsonInSession(state, chatId, prompt, what = "网页会话", on
     mirrorUser(state, prompt);
     text = await deepseekCompleteInSession("", {
       prompt, chatId, expectJson: true, site: state.site,
-      system: withExtraSystem(state, ""), cdpEndpoint: state.cdp,
+      system: withExtraSystem(state, "", prompt), cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
     });
     mirrorAssistant(state, text);
@@ -191,6 +191,9 @@ export function createImportState(opts = {}) {
     sessionId: String(opts.sessionId || ""),
     storyText: String(opts.storyText || "").trim(),
     compactImport: opts.compactImport !== false,
+    chunkSize: Math.max(500, Number(opts.chunkSize) || STORY_CHUNK_SIZE),
+    maxShotsPerBatch: Math.max(1, Number(opts.maxShotsPerBatch) || 6),
+    maxTokens: Math.max(0, Number(opts.maxTokens) || 0),
     storyChunks: [],
     storyBible: null,
     contextStats: null,
@@ -216,11 +219,16 @@ export function createImportState(opts = {}) {
 // ---------------- 传输层：proxy 走网页桥接；非 proxy 走服务端 LLM ----------------
 // compactImport 模式按步骤发送独立上下文包；旧模式保留本地会话历史拼装。
 
-// 步骤技能文档（state.systemExtra）并入 system；未选择技能时保持原样
-function withExtraSystem(state, system) {
+// 步骤技能文档并入 system；跳过重复内容
+function withExtraSystem(state, system, promptText = "") {
   const extra = String(state.systemExtra || "").trim();
   if (!extra) return system;
-  return system ? `${system}\n\n${extra}` : extra;
+  const base = String(system || "").trim();
+  const prompt = String(promptText || "");
+  const probe = extra.slice(0, Math.min(extra.length, 400));
+  if (prompt && probe && prompt.includes(probe)) return base;
+  if (base && (base.includes(extra) || extra.includes(base))) return base;
+  return base ? `${base}\n\n${extra}` : extra;
 }
 
 // 镜像发送/回复到 Himo 导入会话（对话可追溯：用户消息 + 助手正文回复）
@@ -231,6 +239,13 @@ function mirrorAssistant(state, text) {
   try { state.mirror?.assistant?.(text); } catch { /* 同上 */ }
 }
 
+function serverLlmOptions(state) {
+  const llm = { ...(state.llm || {}) };
+  const maxTokens = Number(state.maxTokens || llm.maxTokens || 0);
+  if (maxTokens > 0) llm.maxTokens = maxTokens;
+  return llm;
+}
+
 async function serverComplete(state, { system = "", prompt = "", withHistory = false }) {
   const history = withHistory
     ? (state.localMessages || [])
@@ -238,7 +253,7 @@ async function serverComplete(state, { system = "", prompt = "", withHistory = f
         .join("\n\n")
     : "";
   const full = history ? `${history}\n\n用户：${prompt}` : prompt;
-  const text = await generateText(state.llm || {}, { system: withExtraSystem(state, system), prompt: full });
+  const text = await generateText(serverLlmOptions(state), { system: withExtraSystem(state, system, full), prompt: full });
   mirrorUser(state, prompt);
   mirrorAssistant(state, text);
   if (withHistory) {
@@ -253,7 +268,7 @@ async function transportNew(state, { system = "", prompt = "", expectJson = fals
   if (state.site) {
     mirrorUser(state, prompt);
     const r = await deepseekCompleteNewSession("", {
-      site: state.site, system: withExtraSystem(state, system), prompt, expectJson,
+      site: state.site, system: withExtraSystem(state, system, prompt), prompt, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession,
     });
     mirrorAssistant(state, r.text);
@@ -267,7 +282,7 @@ async function transportIn(state, { system = "", prompt = "", expectJson = false
   if (state.site) {
     mirrorUser(state, prompt);
     const text = await deepseekCompleteInSession("", {
-      site: state.site, system: withExtraSystem(state, system), prompt, chatId: state.sessionId, expectJson,
+      site: state.site, system: withExtraSystem(state, system, prompt), prompt, chatId: state.sessionId, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
     });
     mirrorAssistant(state, text);
@@ -288,7 +303,7 @@ async function askCompact(state, {
   if (chatId) {
     mirrorUser(state, packet);
     const text = await deepseekCompleteInSession("", {
-      site: state.site, system: withExtraSystem(state, system), prompt: packet, chatId,
+      site: state.site, system: withExtraSystem(state, system, packet), prompt: packet, chatId,
       expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
     });
     mirrorAssistant(state, text);
@@ -296,7 +311,7 @@ async function askCompact(state, {
   }
   mirrorUser(state, packet);
   const resp = await deepseekCompleteNewSession("", {
-    site: state.site, system: withExtraSystem(state, system), prompt: packet,
+    site: state.site, system: withExtraSystem(state, system, packet), prompt: packet,
     expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession: true,
   });
   mirrorAssistant(state, resp.text);
@@ -328,7 +343,7 @@ export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
  */
 export async function runStoryImport(state, storyText, { token = null, onLog = () => {} }) {
   if (state.compactImport) {
-    const prepared = prepareStoryContext(storyText);
+    const prepared = prepareStoryContext(storyText, splitStoryChunks(storyText, state.chunkSize));
     if (!prepared.storyChunks.length) throw new Error("故事正文为空，无法导入");
     checkCancelled(token);
     state.storyText = prepared.storyText;
@@ -338,13 +353,14 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
     const s = prepared.contextStats;
     onLog(
       "info",
-      `本地建立故事索引：全文 ${s.chars} 字，切片 ${s.chunks} 片，情节点 ${s.beats} 条，` +
-      `候选主体 ${s.characters} 个，台词 ${s.dialogues} 条（不占用模型上下文）`
+      `本地建立故事索引：全文 ${s.chars} 字，按 ${state.chunkSize} 字切片 ${s.chunks} 片，` +
+      `情节点 ${s.beats} 条，候选主体 ${s.characters} 个，台词 ${s.dialogues} 条；` +
+      `后续每批最多 ${state.maxShotsPerBatch} 镜，输出上限 ${state.maxTokens || "默认"} tokens`
     );
     finishStoryImport(state, prepared.storyText, "", onLog, "本地故事索引");
     return null;
   }
-  const chunks = splitStoryChunks(storyText);
+  const chunks = splitStoryChunks(storyText, state.chunkSize);
   if (!chunks.length) throw new Error("故事正文为空，无法导入");
   const total = chunks.length;
   if (!state.site) {

@@ -34,6 +34,16 @@ def _llm_serialized(fn):
 
     return wrapper
 
+
+def normalize_max_tokens(value, default: int = 4096) -> int:
+    """规范化单次输出上限。"""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(256, min(n, 131072)) if n > 0 else default
+
+
 def list_llm_gguf_files() -> list[str]:
     """List *.gguf under the registered 'llm' folders plus models/llm (or models/LLM).
 
@@ -111,6 +121,7 @@ def generate_prompt_with_llama(
     gguf_path: str = "",
     mmproj_path: str = "",
     seed: int = 42,
+    max_tokens: int = 4096,
 ) -> str:
     """Generate text with the external llama-server (OpenAI-compatible HTTP).
 
@@ -169,7 +180,7 @@ def generate_prompt_with_llama(
         "model": st.get("model") or "default",
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_tokens": 4096,
+        "max_tokens": normalize_max_tokens(max_tokens),
     }
     if seed is not None:
         payload["seed"] = _clamp_seed_32(seed)
@@ -214,6 +225,7 @@ def generate_prompt_with_strata(
     prompt: str = "",
     model: str = "",
     seed: int = 42,
+    max_tokens: int = 4096,
 ) -> str:
     """Generate text with a local Strata engine (OpenAI-compatible HTTP).
 
@@ -283,10 +295,14 @@ def generate_prompt_with_strata(
         "model": resolved_model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_tokens": 4096,
+        "max_tokens": normalize_max_tokens(max_tokens),
     }
     if seed is not None:
         payload["seed"] = _clamp_seed_32(seed)
+    # Qwen 思考模式先消耗输出额度
+    # 可能导致正文为空
+    if "qwen" in resolved_model.lower():
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     url = str(st.get("endpoint") or "http://127.0.0.1:8080") + "/v1/chat/completions"
     log.info("[llm] Calling strata (%s) at %s ...", resolved_model, url)
@@ -316,9 +332,16 @@ def generate_prompt_with_strata(
 
     data = json.loads(body)
     try:
-        generated_text = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        generated_text = choice["message"]["content"]
     except (KeyError, IndexError, TypeError) as e:
         raise RuntimeError(f"[llm] Unexpected strata response: {body[:500]}") from e
+    if not str(generated_text or "").strip():
+        reason = str((choice.get("message") or {}).get("reasoning_content") or "")
+        raise RuntimeError(
+            f"[llm] Strata 返回空正文（finish_reason={choice.get('finish_reason')}，"
+            f"思考 {len(reason)} 字）；请降低单次输出量或换非思考模型"
+        )
     log.info("[llm] strata generated (first 200 chars): %s", str(generated_text)[:200])
     return generated_text
 
@@ -389,6 +412,7 @@ def generate_prompt_with_api(
     provider: str = "GLM",
     api_key: str = "",
     seed: int = 42,
+    max_tokens: int = 4096,
 ) -> str:
     """Generate text with a cloud OpenAI-compatible VLM/LLM endpoint.
 
@@ -432,12 +456,12 @@ def generate_prompt_with_api(
         content.append({"type": "image_url", "image_url": {"url": tensor_to_base64(image)}})
 
     # GLM vision models cap max_tokens at 1024
-    max_tokens = 1024 if _is_glm_vision_model(model) else 4096
+    resolved_max_tokens = 1024 if _is_glm_vision_model(model) else normalize_max_tokens(max_tokens)
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_tokens": max_tokens,
+        "max_tokens": resolved_max_tokens,
     }
     if seed is not None:
         payload["seed"] = _clamp_seed_32(seed)
@@ -479,6 +503,7 @@ def generate_prompt_with_ollama(
     base_url: str = "",
     api_key: str = "ollama",
     seed: int = 42,
+    max_tokens: int = 4096,
 ) -> str:
     """Generate text with a local Ollama server (native /api/chat or OpenAI-compatible endpoint).
 
@@ -520,7 +545,7 @@ def generate_prompt_with_ollama(
         "model": resolved_model,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.1, "num_predict": 4096},
+        "options": {"temperature": 0.1, "num_predict": normalize_max_tokens(max_tokens)},
     }
     if seed is not None:
         payload["options"]["seed"] = _clamp_seed_32(seed)

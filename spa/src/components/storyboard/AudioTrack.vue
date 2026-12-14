@@ -352,6 +352,7 @@ function onCardClick(_e, seg) {
           :class="{
             checked: multiMode && isChecked(seg.id),
             playing: playingId === seg.id,
+            disabled: !ws.timeline.audioTrackEnabled,
           }"
           :data-seg-id="seg.id"
           @click="onCardClick($event, seg)"
@@ -453,6 +454,7 @@ function onCardClick(_e, seg) {
   transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 .mrd-at-card:hover { border-color: #313a52; transform: translateY(-1px); }
+.mrd-at-card.disabled { opacity: 0.55; }
 .mrd-at-card.checked {
   border-color: #22c55e;
   box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.45);

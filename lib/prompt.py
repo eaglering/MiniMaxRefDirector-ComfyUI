@@ -15,6 +15,7 @@ from .llm import (
     generate_prompt_with_llama,
     generate_prompt_with_ollama,
     generate_prompt_with_strata,
+    normalize_max_tokens,
 )
 from .path import resolve_input_path
 from .skill_notes import render_skill_notes
@@ -261,6 +262,7 @@ _H3_DEFAULT_OPTIONS: dict = {
     "ollama_model": "",       # vlm_mode="ollama" 时的模型名（空则回落 API 管理器 / "llava"）
     "ollama_base_url": "",    # vlm_mode="ollama" 时的端点（空则默认 http://localhost:11434/api/chat）
     "strata_model": "",       # vlm_mode="strata" 时的模型名（空则用 /v1/models 探测值 / "default"）
+    "max_tokens": 4096,       # 单次输出上限
 }
 
 
@@ -612,6 +614,7 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
       复用 generate_prompt_with_* 的超时与错误语义；返回原始文本，解析交给调用方。
     """
     opts = {**_H3_DEFAULT_OPTIONS, **(options or {})}
+    max_tokens = normalize_max_tokens(opts.get("max_tokens"))
     image = load_image_tensor(image_path) if image_path else None
     system = str(system or "").strip()
     body = str(prompt or "").strip()
@@ -635,12 +638,12 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
     if vlm_mode == "api":
         return generate_prompt_with_api(
             image=image, prompt=full_prompt, provider=opts.get("provider", "GLM"),
-            api_key=opts.get("api_key", ""), seed=seed,
+            api_key=opts.get("api_key", ""), seed=seed, max_tokens=max_tokens,
         )
     if vlm_mode == "llama-cpp":
         return generate_prompt_with_llama(
             image=image, prompt=full_prompt, gguf_path=opts["gguf_path"],
-            mmproj_path=opts["mmproj_path"], seed=seed,
+            mmproj_path=opts["mmproj_path"], seed=seed, max_tokens=max_tokens,
         )
     if vlm_mode == "ollama":
         return generate_prompt_with_ollama(
@@ -648,13 +651,13 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
             model=opts.get("ollama_model", ""),
             base_url=opts.get("ollama_base_url", ""),
             api_key=opts.get("api_key", "ollama"),
-            seed=seed,
+            seed=seed, max_tokens=max_tokens,
         )
     if vlm_mode == "strata":
         return generate_prompt_with_strata(
             image=image, prompt=full_prompt,
             model=opts.get("strata_model", ""),
-            seed=seed,
+            seed=seed, max_tokens=max_tokens,
         )
     if _proxy_site(vlm_mode):
         if image is not None:

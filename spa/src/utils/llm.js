@@ -575,6 +575,7 @@ export async function generateText(opts, { system = "", prompt = "", image_path 
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
     strata_model: opts.strata_model || "",
+    max_tokens: String(opts?.maxTokens || opts?.max_tokens || ""),
   };
   const body = {
     prompt,

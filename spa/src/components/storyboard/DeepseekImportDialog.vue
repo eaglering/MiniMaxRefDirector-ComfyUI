@@ -57,11 +57,16 @@ const manualId = computed(() => {
 // 故事正文模式：粘贴 / 读取整本书并建立本地故事索引；填了正文时会话选择被忽略。
 const storyText = ref("");
 const compactImport = ref(true);
+const chunkSize = ref(4000);
+const shotsPerBatch = ref(6);
+const maxTokens = ref(8192);
+const CHUNK_OPTIONS = [1500, 3000, 4000, 6000, 8000];
+const SHOT_BATCH_OPTIONS = [3, 4, 6, 8];
+const MAX_TOKEN_OPTIONS = [4096, 8192, 16384];
 const storyFileRef = ref(null);
-const STORY_CHUNK_SIZE = 4000; // 与 deepseekImport.splitStoryChunks 的分片大小一致
 const storyChunkCount = computed(() => {
   const t = storyText.value.trim();
-  return t ? Math.max(1, Math.ceil(t.length / STORY_CHUNK_SIZE)) : 0;
+  return t ? Math.max(1, Math.ceil(t.length / Number(chunkSize.value || 4000))) : 0;
 });
 
 function onStoryFile(e) {
@@ -217,6 +222,9 @@ async function goRun(mode) {
     taskList: buildTaskList(),
     useGlobalPrompt: false,
     compactImport: compactImport.value,
+    chunkSize: Number(chunkSize.value || 4000),
+    maxShotsPerBatch: Number(shotsPerBatch.value || 6),
+    maxTokens: Number(maxTokens.value || 8192),
   });
   emit("update:modelValue", false);
 }
@@ -363,6 +371,15 @@ function close() {
             inactive-text="旧模式"
             title="长文优化：本地索引 + 每步最小上下文包"
           />
+          <el-select v-model="chunkSize" size="small" class="mrd-dsi-story-control" title="故事分块大小">
+            <el-option v-for="n in CHUNK_OPTIONS" :key="n" :value="n" :label="`块 ${n}`" />
+          </el-select>
+          <el-select v-model="shotsPerBatch" size="small" class="mrd-dsi-story-control" title="每批最多镜头数">
+            <el-option v-for="n in SHOT_BATCH_OPTIONS" :key="n" :value="n" :label="`≤${n}镜/批`" />
+          </el-select>
+          <el-select v-model="maxTokens" size="small" class="mrd-dsi-story-control" title="单次输出上限（仅服务端 LLM 生效）">
+            <el-option v-for="n in MAX_TOKEN_OPTIONS" :key="n" :value="n" :label="`${n} tokens`" />
+          </el-select>
           <span class="mrd-dsi-story-meta">
             {{ storyText.length }} 字<template v-if="storyChunkCount"> · {{ compactImport ? `预计索引 ${storyChunkCount} 片` : `预计注入 ${storyChunkCount} 条消息` }}<template v-if="storyChunkCount > 15 && !compactImport">（较多，请耐心等待）</template></template>
           </span>
@@ -410,7 +427,8 @@ function close() {
 .mrd-dsi-story-head { display: flex; flex-direction: column; gap: 2px; }
 .mrd-dsi-story-title { font-size: 12px; font-weight: 600; color: #cbd5e1; }
 .mrd-dsi-story-hint { font-size: 11px; color: #8a93a6; line-height: 1.5; }
-.mrd-dsi-story-actions { display: flex; align-items: center; gap: 8px; }
+.mrd-dsi-story-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mrd-dsi-story-control { width: 104px; }
 .mrd-dsi-story-meta { font-size: 11px; color: #8a93a6; margin-left: auto; }
 .mrd-dsi-list {
   max-height: 320px;

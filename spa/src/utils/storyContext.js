@@ -150,12 +150,15 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
   const chunks = Array.isArray(state?.storyChunks) ? state.storyChunks : [];
   const bible = state?.storyBible || {};
   const size = Math.max(1, Math.min(2, Number(windowSize) || 1));
+  const maxShots = Math.max(1, Number(state?.maxShotsPerBatch) || 0);
   const prefix = [
     "依据以下故事片段进行分镜设计。",
     "只输出一个 JSON 对象：{\"segments\":[...],\"global_prompt\":\"...\"}。",
+    `本批最多输出 ${maxShots} 个镜头，JSON 必须完整闭合。`,
     "每个 segment 至少包含 duration_seconds、prompt、first_frame_prompt、last_frame_prompt、source_refs。",
     "source_refs 使用片段编号，例如 [{\"chunkIndex\":2}]。",
     "台词、字幕、音效和环境音必须按本片段原文保留，不要虚构原文没有的内容。",
+    "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,
   ].join("\n");
