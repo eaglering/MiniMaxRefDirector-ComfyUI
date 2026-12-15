@@ -51,6 +51,10 @@ function bringBackMessage(m) {
         <div v-else class="mrd-himo-bubble" :class="`bubble-${m.role}`">
           <pre v-if="isJsonish(m.text)" class="mrd-himo-pre">{{ m.text }}</pre>
           <template v-else>{{ m.text }}</template>
+          <details v-if="m.fullText" class="mrd-himo-fold">
+            <summary>展开完整内容（{{ m.fullText.length }} 字）</summary>
+            <pre class="mrd-himo-pre">{{ m.fullText }}</pre>
+          </details>
         </div>
         <div v-if="m.role !== 'system'" class="mrd-himo-time">
           <span>{{ m.time }}</span>
@@ -58,7 +62,7 @@ function bringBackMessage(m) {
             class="mrd-himo-bringback-icon"
             link
             title="复制"
-            @click.stop="copyText(m.text)"
+            @click.stop="copyText(m.fullText || m.text)"
           >
             <el-icon :size="14"><CopyDocument /></el-icon>
           </el-button>
@@ -125,6 +129,20 @@ function bringBackMessage(m) {
   font-size: 11.5px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+.mrd-himo-fold { margin-top: 5px; font-size: 11px; }
+.mrd-himo-fold > summary {
+  cursor: pointer;
+  color: #8b93a7;
+  user-select: none;
+}
+.mrd-himo-fold[open] > summary { margin-bottom: 4px; }
+.mrd-himo-fold .mrd-himo-pre {
+  max-height: 320px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.08);
 }
 .mrd-himo-sys {
   align-self: center;

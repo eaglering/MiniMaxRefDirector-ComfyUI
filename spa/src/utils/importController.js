@@ -33,7 +33,7 @@ import { ensureImportSession, registerImportClose, setImportContext } from "./hi
 const stepState = reactive({}); // key → { status, synced, summary }
 // 每个 task 独立的技能文档选择（来自 configureImport 推入的 docs / docCategory）
 const taskDocs = reactive({}); // key → [{ id, title, key, category }]
-const taskSelectedDocs = reactive({}); // key → docId（单选，空串 = 未选）
+const taskSelectedDocs = reactive({}); // key → [docId, ...]（多选，空数组 = 未选）
 const promptImporting = ref(false); // 提示词导入进行中（防止与后续任务并发）
 const logs = ref([]);
 const runningStep = ref("");
@@ -70,8 +70,8 @@ const config = reactive({
   kind: "", // "generate" = 生成提示词（由 configureImport 创建会话）
   compactImport: true, // 正文导入使用本地故事索引与最小上下文包
   chunkSize: 4000,
-  maxShotsPerBatch: 6,
-  maxTokens: 0,
+  maxShotsPerBatch: 3,
+  maxTokens: 32768,
 });
 
 let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
@@ -79,10 +79,15 @@ let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
 export function setImportSyncHandler(fn) {
   onSync = typeof fn === "function" ? fn : null;
 }
-// 每个 task 的技能文档单选：再次点击同一文档则取消选择
+// 每个 task 的技能文档多选：点击切换，再次点击同一文档则取消该项
 export function selectTaskDoc(key, id) {
-  const next = String(taskSelectedDocs[key] || "");
-  taskSelectedDocs[key] = next === String(id || "") ? "" : String(id || "");
+  const sid = String(id || "");
+  if (!sid) return;
+  const arr = Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key] : [];
+  const idx = arr.map(String).indexOf(sid);
+  if (idx >= 0) arr.splice(idx, 1);
+  else arr.push(sid);
+  taskSelectedDocs[key] = arr;
 }
 export function getImportState() {
   return stateRef.value;
@@ -133,27 +138,34 @@ function currentPrompt() {
   return String((typeof config.getPrompt === "function" ? config.getPrompt() : config.prompt) || "").trim();
 }
 
-// 本任务所选技能文档（单选）的 md 内容 → system 指令（变量模板填充）
+// 本任务所选技能文档（多选）的 md → system 指令块
+// 按任务文档池顺序输出（勾选先后不影响注入顺序，保证「分镜设计」在前）；
+// 每篇带【技能文档：标题】头，供 deepseekImport.withExtraSystem 按块去重
 async function resolveTaskSystem(task, prompt) {
-  const id = taskSelectedDocs[task.key];
-  const doc = (taskDocs[task.key] || []).find((x) => String(x.id) === String(id));
-  if (!doc) return "";
-  let content = String(doc.content || "");
-  if (!content) {
-    try {
-      const res = await fetchSkillDoc({ id: doc.id });
-      if (res?.success) content = String(res?.doc?.content || "");
-    } catch (e) {
-      console.warn("[importController] 技能文档读取失败", e);
+  const ids = Array.isArray(taskSelectedDocs[task.key]) ? taskSelectedDocs[task.key] : [];
+  const blocks = [];
+  const picked = (taskDocs[task.key] || [])
+    .filter((d) => ids.some((id) => String(id) === String(d.id)));
+  for (const doc of picked) {
+    let content = String(doc.content || "");
+    if (!content) {
+      try {
+        const res = await fetchSkillDoc({ id: doc.id });
+        if (res?.success) content = String(res?.doc?.content || "");
+      } catch (e) {
+        console.warn("[importController] 技能文档读取失败", e);
+      }
     }
+    if (!content.trim()) continue;
+    const body = fillTemplate(content, {
+      description: prompt,
+      retention: config.subject?.retention || "",
+      type: config.subject?.type || "",
+      duration: "",
+    });
+    blocks.push(`【技能文档：${doc.title || doc.name || doc.id}】\n${body.trim()}`);
   }
-  if (!content.trim()) return "";
-  return fillTemplate(content, {
-    description: prompt,
-    retention: config.subject?.retention || "",
-    type: config.subject?.type || "",
-    duration: "",
-  });
+  return blocks.join("\n\n");
 }
 
 // 当前任务会话（配置指定优先；兼容旧的「导入专用会话」查找）
@@ -180,9 +192,12 @@ function mirrorToHimo(role, text) {
     const himo = useHimo();
     const s = taskSession(himo);
     if (!s) return;
-    let t = String(text || "");
+    const full = String(text || "");
+    let t = full;
     if (t.length > MIRROR_MAX) {
-      t = `${t.slice(0, MIRROR_MAX)}\n…（已完整发送到站点会话，共 ${String(text).length} 字）`;
+      t = `${t.slice(0, MIRROR_MAX)}\n…（已完整发送到站点会话，共 ${full.length} 字）`;
+      himo.addMessage(s, role, t, { fullText: full });
+      return;
     }
     himo.addMessage(s, role, t);
   } catch { /* 镜像失败不阻塞导入 */ }
@@ -296,7 +311,7 @@ export function configureImport({
   site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
   taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
   onBringBack = null, onShotH3 = null, title = "", kind = "", modeLocked = true,
-  compactImport = true, chunkSize = 4000, maxShotsPerBatch = 6, maxTokens = 0,
+  compactImport = true, chunkSize = 4000, maxShotsPerBatch = 3, maxTokens = 32768,
 } = {}) {
   // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
   // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
@@ -345,18 +360,15 @@ export function configureImport({
     config.taskList = tasks;
   }
   // 可选技能文档池（配置阶段解析；HimoTaskList 仅渲染结果）
+  // 所有 task 的技能文档默认全部选中（用户可在任务行技能按钮中取消任意项）
   for (const task of config.taskList) {
     taskDocs[task.key] = [];
-    taskSelectedDocs[task.key] = "";
+    taskSelectedDocs[task.key] = [];
     if (task.auto) continue;
     void resolveTaskDocs(task).then((docs) => {
       if (!config.taskList.some((t) => t.key === task.key)) return;
       taskDocs[task.key] = docs || [];
-      // 生成提示词 / 单镜转 H3 默认选中第一个技能文档（单选，可改选 / 取消）
-      if ((task.runner === "generate" || task.runner === "shotH3")
-        && docs?.length && !taskSelectedDocs[task.key]) {
-        taskSelectedDocs[task.key] = docs[0].id;
-      }
+      taskSelectedDocs[task.key] = (docs || []).map((d) => d.id);
     });
   }
   // 统一在此创建 / 绑定 Himo 任务会话并打开抽屉（导入 / 生成提示词同一入口）：
@@ -630,7 +642,7 @@ async function runShotH3Task(task) {
   }
 }
 
-// 生成提示词任务：所选技能文档（单选）模板 + 描述 → LLM → 写回来源字段
+// 生成提示词任务：所选技能文档（多选）模板 + 描述 → LLM → 写回来源字段
 async function runGenerateTask(task) {
   const himo = useHimo();
   const session = himo.sessions.find((s) => s.id === config.himoSessionId && !s.archived);
@@ -660,9 +672,13 @@ async function runGenerateTask(task) {
     await himo.askOnce(session, "请依据上面已导入的描述和所选技能文档生成最终提示词，只输出提示词正文。", { system, expectJson: false });
     const ok = himo.bringBack(session.id);
     st.status = ok ? "done" : "error";
-    const doc = (taskDocs[task.key] || []).find((d) => String(d.id) === String(taskSelectedDocs[task.key]));
+    const ids = Array.isArray(taskSelectedDocs[task.key]) ? taskSelectedDocs[task.key] : [];
+    const names = ids
+      .map((id) => (taskDocs[task.key] || []).find((d) => String(d.id) === String(id)))
+      .filter(Boolean)
+      .map((d) => d.title || d.name || d.id);
     st.summary = ok
-      ? `已写回来源字段${doc ? `（技能：${doc.title || doc.name || doc.id}）` : ""}`
+      ? `已写回来源字段${names.length ? `（技能：${names.join(" + ")}）` : ""}`
       : "生成完成但未能写回（无可用回复）";
   } catch (e) {
     st.status = "error";

@@ -1,8 +1,8 @@
 <script setup>
 // Himo 任务列表（timeline，字体 11px）：输入框上方，任务定义全部由调用方经
 // configureImport({ taskList }) 推入（key / label / hint / docs 或 docCategory）。
-// - 每个 task 行内技能按钮：技能文档单选（配置阶段从技能文档库解析），执行时
-//   所选文档 md 模板作为 system 注入该步骤；任务之间互不影响
+// - 每个 task 行内技能按钮：技能文档多选（配置阶段从技能文档库解析），执行时
+//   所选文档 md 模板按勾选顺序拼成 system 注入该步骤；任务之间互不影响
 // - 导入步骤（分镜导入）与生成提示词步骤共用同一 timeline 渲染
 // - 收起/展开（Task List x/y）；完成划线；全部完成显示 all tasks completed
 // - 发送内容与回复已镜像进会话（回复取自站点正文块，不含思考）
@@ -43,17 +43,21 @@ const canRecoverLast = computed(() =>
   !!lastAttempt.value?.recoverable && !runningStep.value && !autoRunning.value
 );
 
-// ---- 每个 task 的技能按钮：技能文档单选（来自配置） ----
+// ---- 每个 task 的技能按钮：技能文档多选（来自配置） ----
 function docsOf(key) {
   return taskDocs[key] || [];
 }
+function selectedDocs(key) {
+  return Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key] : [];
+}
 function isSelected(key, id) {
-  return String(taskSelectedDocs[key] || "") === String(id);
+  return selectedDocs(key).map(String).includes(String(id));
 }
 function skillLabel(key) {
-  const id = taskSelectedDocs[key];
-  if (!id) return "技能";
-  const doc = docsOf(key).find((d) => String(d.id) === String(id));
+  const ids = selectedDocs(key);
+  if (!ids.length) return "技能";
+  if (ids.length > 1) return `技能 · ${ids.length}`;
+  const doc = docsOf(key).find((d) => String(d.id) === String(ids[0]));
   return doc ? (doc.title || doc.name || doc.id) : "技能";
 }
 </script>
@@ -90,7 +94,7 @@ function skillLabel(key) {
       </div>
     </div>
 
-    <!-- timeline 步骤（字体 11px；完成划线；每个 task 行内技能文档单选按钮） -->
+    <!-- timeline 步骤（字体 11px；完成划线；每个 task 行内技能文档多选按钮） -->
     <div v-if="!collapsed" class="mrd-himo-timeline">
       <div
         v-for="(st, idx) in steps"
@@ -107,11 +111,11 @@ function skillLabel(key) {
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>
         <template v-if="st.canRun && st.status !== 'done'">
-          <!-- 技能按钮：本 task 可选技能文档（单选，再次点击取消） -->
+          <!-- 技能按钮：本 task 可选技能文档（多选，再次点击取消该项） -->
           <el-dropdown v-if="['idle', 'error'].includes(st.status)" trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
             <el-button
               class="mrd-himo-task-run"
-              title="选择本任务技能文档"
+              title="选择本任务技能文档（可多选，按顺序注入）"
               link
             >
               <span>{{ skillLabel(st.key) }}<el-icon><CaretBottom /></el-icon></span>
@@ -382,7 +386,7 @@ function skillLabel(key) {
 </style>
 
 <style>
-/* el-dropdown teleport 到 body：技能文档单选面板需全局样式 */
+/* el-dropdown teleport 到 body：技能文档多选面板需全局样式 */
 .mrd-himo-pop-skill .mrd-himo-ddmenu { padding: 6px 8px; min-width: 220px; max-width: 320px; }
 .mrd-himo-skill-multi { display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow: auto; }
 .mrd-himo-skill-empty { font-size: 11px; color: #6b7488; padding: 4px 2px; }

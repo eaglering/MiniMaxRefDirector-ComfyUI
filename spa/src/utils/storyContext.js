@@ -12,7 +12,7 @@ export const CONTEXT_LIMITS = {
   shotDigest: 120,
   shotDigestCount: 80,
   sourceExcerpt: 2600,
-  h3Shot: 1800,
+  h3Shot: 4000,   // 扩写后单镜 prompt 可达 900 字 + 首尾帧，避免 H3 packet 截断
   packet: 9000,
 };
 
@@ -157,7 +157,9 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
     `本批最多输出 ${maxShots} 个镜头，JSON 必须完整闭合。`,
     "每个 segment 至少包含 duration_seconds、prompt、first_frame_prompt、last_frame_prompt、source_refs。",
     "source_refs 使用片段编号，例如 [{\"chunkIndex\":2}]。",
-    "台词、字幕、音效和环境音必须按本片段原文保留，不要虚构原文没有的内容。",
+    "原文已有的台词、字幕、音效和环境音必须逐字保留；原文缺失的人物对话按所选技能文档的授权补写，不得改变剧情走向、不得新增角色或场景。",
+    "若所选技能包含「分镜扩写」，每个 segment 的 prompt 字数必须达到 duration_seconds × 75（15 秒至少 1125 字），且必须写成有因果的动作链与节奏变化（欲望→障碍→动作→结果），而非静态描写；写不足或仍是静态罗列不得输出。",
+    "旁白解说 / 地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），旁白解说的信息要逐条用可见画面对位演示，绝不允许停在「符号浮现 / 标记显现」一句话上。",
     "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,

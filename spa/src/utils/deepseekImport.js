@@ -191,9 +191,9 @@ export function createImportState(opts = {}) {
     sessionId: String(opts.sessionId || ""),
     storyText: String(opts.storyText || "").trim(),
     compactImport: opts.compactImport !== false,
-    chunkSize: Math.max(500, Number(opts.chunkSize) || STORY_CHUNK_SIZE),
-    maxShotsPerBatch: Math.max(1, Number(opts.maxShotsPerBatch) || 6),
-    maxTokens: Math.max(0, Number(opts.maxTokens) || 0),
+    chunkSize: Math.max(500, Number(Number(opts.chunkSize) || 0) || STORY_CHUNK_SIZE),
+    maxShotsPerBatch: Math.max(1, Number(Number(opts.maxShotsPerBatch) || 0) || 3),
+    maxTokens: Math.max(0, Number(Number(opts.maxTokens) || 0) || 32768),
     storyChunks: [],
     storyBible: null,
     contextStats: null,
@@ -219,15 +219,22 @@ export function createImportState(opts = {}) {
 // ---------------- 传输层：proxy 走网页桥接；非 proxy 走服务端 LLM ----------------
 // compactImport 模式按步骤发送独立上下文包；旧模式保留本地会话历史拼装。
 
-// 步骤技能文档并入 system；跳过重复内容
+// 步骤技能文档并入 system；按文档分块去重（整块去重会误杀多选中的其他技能）
 function withExtraSystem(state, system, promptText = "") {
-  const extra = String(state.systemExtra || "").trim();
-  if (!extra) return system;
+  const raw = String(state.systemExtra || "").trim();
+  if (!raw) return system;
   const base = String(system || "").trim();
   const prompt = String(promptText || "");
-  const probe = extra.slice(0, Math.min(extra.length, 400));
-  if (prompt && probe && prompt.includes(probe)) return base;
-  if (base && (base.includes(extra) || extra.includes(base))) return base;
+  // 每篇技能文档以【技能文档：…】开头，逐块独立判重，保留未重复的技能
+  const blocks = raw.split(/(?=【技能文档：)/).map((s) => s.trim()).filter(Boolean);
+  const kept = blocks.filter((block) => {
+    const probe = block.slice(0, Math.min(block.length, 400));
+    if (prompt && probe && prompt.includes(probe)) return false;
+    if (base && (base.includes(block) || block.includes(base))) return false;
+    return true;
+  });
+  if (!kept.length) return base;
+  const extra = kept.join("\n\n");
   return base ? `${base}\n\n${extra}` : extra;
 }
 

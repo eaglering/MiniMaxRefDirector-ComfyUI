@@ -156,6 +156,9 @@ _RESOURCE_DOCS = {
     "audio-design": ("分镜设计", "音频设计指南（配音 / 音效 / 音乐）"),
     "story-design": ("分镜设计", "故事大纲提取"),
     "storyboard-design": ("分镜设计", "分镜设计"),
+    # 与分镜设计叠加使用：物理位置在 storyboard-design/expand/，不新建顶层文件夹
+    "storyboard-expand": ("分镜设计", "分镜扩写",
+                          "storyboard-design/expand/prompt.md"),
     "h3-prompt-builder": ("分镜设计", "H3 提示词主模板（depreciate）"),
     "h3-writing-guide": ("分镜设计", "H3 提示词生成指南",
                          "h3-prompt-builder/h3-writing-guide.md"),
@@ -324,9 +327,12 @@ def _sync_builtin_docs() -> None:
                 )
                 changed += 1
             if row["updated_at"] == row["created_at"] and (row["content"] or "") != content:
+                # 出厂内容升级不写 updated_at：必须保持 updated_at == created_at 的
+                # 「未被用户编辑」标记，否则升级一次后本行会被误判为用户已编辑，
+                # 后续文件内容再变化（如优化扩写文档）就再也无法同步到老库。
                 conn.execute(
-                    "UPDATE skill_docs SET content=?, updated_at=? WHERE id=?",
-                    (content, now, row["id"]),
+                    "UPDATE skill_docs SET content=? WHERE id=?",
+                    (content, row["id"]),
                 )
                 changed += 1
     # seed.json 内置文档的分类迁移（_DOC_CATEGORY_MIGRATIONS）

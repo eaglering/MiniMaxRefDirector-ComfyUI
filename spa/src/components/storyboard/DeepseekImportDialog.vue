@@ -58,11 +58,13 @@ const manualId = computed(() => {
 const storyText = ref("");
 const compactImport = ref(true);
 const chunkSize = ref(4000);
-const shotsPerBatch = ref(6);
-const maxTokens = ref(8192);
+// 过程推演扩写后单镜 prompt 约 1125 字（15s）+ 首尾帧 ≈ 2600 tokens/镜；
+// 每批 3 镜约 8000 tokens；默认 32768 为长镜头与其它步骤留足兜底，避免 JSON 截断。
+const shotsPerBatch = ref(3);
+const maxTokens = ref(32768);
 const CHUNK_OPTIONS = [1500, 3000, 4000, 6000, 8000];
-const SHOT_BATCH_OPTIONS = [3, 4, 6, 8];
-const MAX_TOKEN_OPTIONS = [4096, 8192, 16384];
+const SHOT_BATCH_OPTIONS = [1, 2, 3, 4];
+const MAX_TOKEN_OPTIONS = [8192, 16384, 32768];
 const storyFileRef = ref(null);
 const storyChunkCount = computed(() => {
   const t = storyText.value.trim();
@@ -160,9 +162,10 @@ async function runDiag() {
 
 // 任务列表由入口推入 configureImport（key / label / hint / 可选技能文档）。
 // docs 为技能文档标题，由控制器在配置阶段从技能文档库解析为可选项。
+// storyboard 同时提供「分镜设计 + 分镜扩写」，可在任务行技能按钮中多选叠加。
 const TASK_DOC_TITLES = {
   outline: ["故事大纲提取"],
-  storyboard: ["分镜设计"],
+  storyboard: ["分镜设计", "分镜扩写"],
   subjects: ["主体设定（外貌/服装/道具一致性）"],
   firstframe: ["通用生图提示词（写实/风格化）"],
   audio: ["音频设计指南（配音 / 音效 / 音乐）"],
