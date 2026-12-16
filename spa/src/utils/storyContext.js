@@ -215,22 +215,40 @@ export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
   ].join("\n");
 }
 
+/**
+ * P0：按 source_ref 顺序把片段原文切成「每镜一段」的互斥片段。
+ * 规划阶段不再把整段原文重复填进每个 batch 的 source_text；每段原文按故事顺序
+ * 只归属一个镜，再由镜的批次归属决定 batch 的 source_text，从根上杜绝重复下发。
+ * 纯函数：不修改入参。
+ */
+export function assignBeatSources(chunkText, beatPlan) {
+  const paras = String(chunkText || "")
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const beats = Array.isArray(beatPlan) ? beatPlan : [];
+  if (!paras.length) return beats.map((b) => ({ ...b, source_text: "" }));
+  let next = 0;
+  return beats.map((b) => {
+    const ref = Number(b.source_ref);
+    let idx = Number.isInteger(ref) && ref >= 0 && ref < paras.length ? ref : next;
+    if (idx < next) idx = next;                         // 顺序独占：不回头占用已分配段落
+    if (idx >= paras.length) idx = next % paras.length; // 越界兜底（镜数多于段落时回绕）
+    next = Math.min(idx + 1, paras.length);
+    return { ...b, source_text: paras[idx] };
+  });
+}
+
 /** 执行阶段：按规划好的某一批构造分镜设计输入（纯函数，不依赖旧的按字数分片前缀） */
 export function buildStoryboardPacketFromPlan(state, batch) {
   const beatCount = Math.max(1, Array.isArray(batch?.beat_indices) ? batch.beat_indices.length : 0);
   const source = cleanText(batch?.source_text || "");
   const bible = state?.storyBible || {};
+  // P2：通用镜头/台词/扩写/音频规则全部由 sbTpl（storyboard-design）与所选技能文档提供，
+  // 这里只保留策略3 特有约束（本批精确镜数、原文引用），避免同一套规则重复下发。
   const prefix = [
-    "依据以下故事片段进行分镜设计。",
-    "只输出一个 JSON 对象：{\"segments\":[...],\"global_prompt\":\"...\"}。",
-    `本批需输出恰好 ${beatCount} 个镜头，对应 ${beatCount} 个情节点，逐字保留原文台词与字幕，JSON 必须完整闭合。`,
-    "每个 segment 至少包含 duration_seconds、prompt、first_frame_prompt、last_frame_prompt、source_refs。",
-    "source_refs 使用片段编号，例如 [{\"chunkIndex\":2}]。",
-    "原文已有的台词、字幕、音效和环境音必须逐字保留。短剧是对话驱动的媒介：大纲里以叙述方式写出的言语行为（警告/提出/交易/坦白/告知/质问/争执/答应/拒绝/命令/求救/告别等，或'X说/告诉/警告/提出Y'的句式）必须还原成具体台词，用 <#角色名:台词> 写进镜头，禁止只写成'做出警告的手势''开口提出条件'这类纯画面叙述；有两人以上互动的镜头必须有对话，全程无对话的镜头不超过两成。台词短、口语化、带态度与潜台词，符合身份，不得改变剧情走向、不得新增角色或场景。",
-    "若所选技能包含「分镜扩写」，每个 segment 的 prompt 字数必须达到 duration_seconds × 75（15 秒至少 1125 字），且必须写成有因果的动作链与节奏变化（欲望→障碍→动作→结果），而非静态描写；写不足或仍是静态罗列不得输出。",
-    "地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），绝不允许停在「符号浮现 / 标记显现」一句话上。",
-    "若所选技能包含「分镜扩写」，对白密度由你按每个镜头的戏自行判断（密度由戏定）：攻防/对峙场说满，危机/动作/救援场在关键节点留点睛短句或心声、其余交给画面，赶路/纯环境过渡保持克制不硬塞；15 秒只有一句略显单调时可自然加到 2–4 句并带停顿与反应。写对白时给出态度与潜台词、说话瞬间的表情变化（眼神→嘴角→呼吸）、语气与听者反应；台词风格须与本片题材匹配（玄幻短狠、言情克制、都市口语、悬疑双关等），且相邻镜头台词不得复读同一句式（如连续多镜都是同一气声呼叫）。心声融入画面描述，不得写成旁白或画外音，打斗不喊招式名。",
-    "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
+    `本批需输出恰好 ${beatCount} 个镜头，对应上面 ${beatCount} 个情节点，逐字保留原文台词与字幕；只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。`,
+    `每个 segment 的 source_refs 用本批编号，例如 [{"chunkIndex":${Number(batch?.batch_index) || 1}}]。`,
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,
   ].join("\n");
@@ -283,17 +301,29 @@ export function validateBeatPlan(json) {
 /** 用户编辑规划表后重算：beat 增删、批次调整后保持索引连续、context_chars 正确 */
 export function applyPlanEdits(state, edited) {
   const beats = Array.isArray(edited?.beat_plan) ? edited.beat_plan : [];
+  // P0：每个 beat 携带自己的互斥原文片段；batch 的 source_text 由组内 beat 的片段拼接，
+  // 不再信任 LLM/UI 传入的整段原文，保证用户改批次/删镜后仍不重复。
   const beatPlan = beats.map((b, i) => ({
     index: i + 1,
     source_ref: Number(b.source_ref) || 0,
     event: String(b.event || "").slice(0, 60),
     suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
+    source_text: String(b.source_text || ""),
   }));
+  const slices = beatPlan.map((b) => b.source_text);
   const batches = (Array.isArray(edited?.batches) ? edited.batches : []).map((bt, i) => {
-    const source_text = String(bt.source_text || "");
+    const beat_indices = (Array.isArray(bt.beat_indices) ? bt.beat_indices : [])
+      .map(Number).filter((n) => n >= 1 && n <= beatPlan.length);
+    const seen = new Set();
+    const parts = [];
+    for (const n of beat_indices) {
+      const s = slices[n - 1];
+      if (s && !seen.has(s)) { seen.add(s); parts.push(s); }
+    }
+    const source_text = parts.join("\n");
     return {
       batch_index: i + 1,
-      beat_indices: (Array.isArray(bt.beat_indices) ? bt.beat_indices : []).map(Number).filter((n) => n >= 1 && n <= beatPlan.length),
+      beat_indices,
       source_text,
       context_chars: source_text.length,
     };

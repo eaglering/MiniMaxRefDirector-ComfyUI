@@ -287,6 +287,7 @@ async function autoImportPrompt() {
   const st = stepState.promptImport;
   const chunks = splitStoryChunks(prompt, config.chunkSize);
   promptImporting.value = true;
+  let ok = false;
   try {
     if (config.kind !== "generate" && config.compactImport) {
       addLog("info", `建立本地故事索引：${prompt.length} 字，切片 ${chunks.length} 片（不占用模型上下文）`);
@@ -318,6 +319,7 @@ async function autoImportPrompt() {
       st.synced = true;
       st.summary = `已导入 ${prompt.length} 字（分 ${chunks.length} 批）`;
     }
+    ok = true;
   } catch (e) {
     const msg = e?.message || String(e);
     if (st) {
@@ -328,6 +330,11 @@ async function autoImportPrompt() {
     ElMessage.error(`提示词导入失败：${msg}`);
   } finally {
     promptImporting.value = false;
+  }
+  // 分镜导入流程：索引建立成功后自动执行首个 task「分镜规划」（generate 流程无该 task，不触发）
+  if (ok && config.kind !== "generate") {
+    const planTask = config.taskList.find((t) => t.key === "plan");
+    if (planTask) void runStep(planTask);
   }
 }
 
@@ -395,7 +402,8 @@ export function configureImport({
   for (const task of config.taskList) {
     taskDocs[task.key] = [];
     taskSelectedDocs[task.key] = [];
-    if (task.auto) continue;
+    // 分镜规划由内置 storyboard-plan 文档驱动，无可选技能、不解析技能文档
+    if (task.auto || task.key === "plan") continue;
     void resolveTaskDocs(task).then((docs) => {
       if (!config.taskList.some((t) => t.key === task.key)) return;
       taskDocs[task.key] = docs || [];

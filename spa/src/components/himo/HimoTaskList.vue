@@ -112,8 +112,8 @@ function skillLabel(key) {
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>
         <template v-if="st.canRun && st.status !== 'done'">
-          <!-- 技能按钮：本 task 可选技能文档（多选，再次点击取消该项） -->
-          <el-dropdown v-if="['idle', 'error'].includes(st.status)" trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
+          <!-- 技能按钮：本 task 可选技能文档（多选，再次点击取消该项）；分镜规划由内置文档驱动，不展示技能按钮 -->
+          <el-dropdown v-if="st.key !== 'plan' && ['idle', 'error'].includes(st.status)" trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
             <el-button
               class="mrd-himo-task-run"
               title="选择本任务技能文档（可多选，按顺序注入）"

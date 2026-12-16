@@ -32,6 +32,7 @@ import {
   STORY_CHUNK_SIZE,
   CONTEXT_LIMITS,
   applyPlanEdits,
+  assignBeatSources,
   attachBibleIds,
   buildAudioPacket,
   buildBeatPlanPacket,
@@ -396,7 +397,8 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       state.planSessionChars = 0;
     }
     const packet = buildBeatPlanPacket(state, chunk, state.planCursor);
-    const input = packet + "\n\n请用上述片段的原文摘录填入 batches[].source_text。";
+    // P1 文案同步：source_text 由本地按 source_ref 精确切分，不再让 LLM 摘录整段原文（那是重复源头）
+    const input = packet + "\n\n请为每个 beat 标注准确的 source_ref（本片段内的段落序号）；batches 只需给出 beat_indices，source_text 留空由系统按引用自动切分。";
     const prompt = fillTemplate(tpl, { input, description: "", retention: "", type: "", duration: "" });
 
     let plan = null;
@@ -417,18 +419,29 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
     }
 
-    // 重编号 beat / batch，避免跨片段重复
+    // P0：按 source_ref 顺序把本片段原文切成每镜独占片段，不信任 LLM 填的 source_text
+    const sliced = assignBeatSources(chunk.text, plan.beat_plan);
+    // 重编号 beat / batch，避免跨片段重复；每镜附带自己的原文片段
     const beatMap = {};
-    for (const b of plan.beat_plan) {
+    for (const b of sliced) {
       beatIndex += 1;
       beatMap[b.index] = beatIndex;
       state.beatPlan.push({ ...b, index: beatIndex });
     }
     for (const bt of plan.batches) {
+      const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
+      const seen = new Set();
+      const parts = [];
+      for (const bi of beat_indices) {
+        const s = state.beatPlan.find((x) => x.index === bi)?.source_text || "";
+        if (s && !seen.has(s)) { seen.add(s); parts.push(s); }
+      }
+      const source_text = parts.join("\n");
       state.planBatches.push({
-        ...bt,
         batch_index: state.planBatches.length + 1,
-        beat_indices: bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean),
+        beat_indices,
+        source_text,
+        context_chars: source_text.length,
       });
     }
     state.planCursor = plan.next_cursor || state.planCursor + chunk.text.length;

@@ -31,14 +31,40 @@ watch(planTableVisible, (v) => {
 function removeBeat(idx) {
   beats.value = beats.value.filter((b) => b.index !== idx);
 }
-function moveBeat(idx, delta) {
-  const i = beats.value.findIndex((b) => b.index === idx);
-  const j = i + delta;
-  if (i < 0 || j < 0 || j >= beats.value.length) return;
-  const arr = beats.value.slice();
-  [arr[i], arr[j]] = [arr[j], arr[i]];
-  beats.value = arr;
+
+// 原生行拖拽排序（零依赖）：手柄仅放在「镜」列，避免与输入框拖拽选字冲突
+const dragFrom = ref(null);
+function rowClassName({ row }) { return `mrd-plan-row mrd-plan-row-${row.index}`; }
+function onDragStart(e, row) {
+  dragFrom.value = beats.value.findIndex((b) => b.index === row.index);
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(row.index));
+  }
 }
+function onDragOver(e) {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+}
+function onDrop(e) {
+  e.preventDefault();
+  const tr = e.target.closest?.("tr.mrd-plan-row") || e.target.closest?.("tr");
+  const from = dragFrom.value;
+  dragFrom.value = null;
+  if (from == null || from < 0 || !tr) return;
+  const m = String(tr.className || "").match(/mrd-plan-row-(\d+)/);
+  if (!m) return;
+  const to = beats.value.findIndex((b) => b.index === Number(m[1]));
+  if (to < 0 || from === to) return;
+  const arr = beats.value.slice();
+  const [moved] = arr.splice(from, 1);
+  // 放到目标行所在位置：从前往后拖时目标已前移一位，需 -1
+  arr.splice(from < to ? to - 1 : to, 0, moved);
+  // 拖拽后重新编号，保持 index 与显示顺序一致（source_ref / origin_batch 不变）
+  beats.value = arr.map((b, i) => ({ ...b, index: i + 1 }));
+}
+function onDragEnd() { dragFrom.value = null; }
+
 function maxBatch() {
   return Math.max(1, ...beats.value.map((b) => Number(b.batch) || 1));
 }
@@ -49,8 +75,9 @@ function onConfirm() {
       source_ref: b.source_ref,
       event: b.event,
       suggested_duration: b.suggested_duration,
+      source_text: b.source_text || "", // P0：每镜独占原文片段，随行一起写回
     })),
-    // 按用户选择的 batch 归属重建批次，source_text 由执行阶段从原文片段回填
+    // 按用户选择的 batch 归属重建批次；每批 source_text 由 applyPlanEdits 从上述片段拼接
     batches: groupBatches(),
   };
   confirmPlan(edited);
@@ -86,10 +113,23 @@ function groupBatches() {
   >
     <div class="mrd-plan-meta" v-if="meta">
       共 {{ meta.total_beats }} 镜 · {{ meta.total_batches }} 批 · {{ meta.sessions_used }} 会话 —
-      可改事件描述/时长、删除镜、上移下移、调整批次归属；确认后执行分镜设计。
+      拖动首列手柄排序、改事件描述/时长、删除镜、调整批次归属；确认后执行分镜设计。
     </div>
-    <el-table :data="beats" size="small" border height="440" class="mrd-plan-table">
-      <el-table-column label="镜" width="50" type="index" />
+    <el-table
+      :data="beats" size="small" border height="440" class="mrd-plan-table"
+      :row-class-name="rowClassName"
+      @dragover="onDragOver" @drop="onDrop" @dragend="onDragEnd"
+    >
+      <el-table-column label="排序" width="56">
+        <template #default="{ row }">
+          <span
+            class="mrd-plan-handle" draggable="true"
+            title="按住拖拽排序"
+            @dragstart="onDragStart($event, row)"
+          >⠿</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="镜" width="46" type="index" />
       <el-table-column label="事件描述" min-width="260">
         <template #default="{ row }">
           <el-input v-model="row.event" size="small" />
@@ -107,10 +147,8 @@ function groupBatches() {
           </el-select>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="120">
+      <el-table-column label="操作" width="56">
         <template #default="{ row }">
-          <el-button size="small" text @click="moveBeat(row.index, -1)">↑</el-button>
-          <el-button size="small" text @click="moveBeat(row.index, 1)">↓</el-button>
           <el-button size="small" text type="danger" @click="removeBeat(row.index)">删</el-button>
         </template>
       </el-table-column>
@@ -125,4 +163,12 @@ function groupBatches() {
 <style scoped>
 .mrd-plan-meta { font-size: 12px; color: #909399; margin-bottom: 8px; line-height: 1.5; }
 .mrd-plan-table { width: 100%; }
+.mrd-plan-handle {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; cursor: grab; user-select: none;
+  color: #909399; font-size: 16px; line-height: 1; border-radius: 4px;
+}
+.mrd-plan-handle:hover { color: #409eff; background: rgba(64, 158, 255, 0.12); }
+.mrd-plan-handle:active { cursor: grabbing; }
+:deep(.mrd-plan-row) { transition: background 0.15s; }
 </style>
