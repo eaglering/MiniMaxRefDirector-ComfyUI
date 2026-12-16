@@ -16,9 +16,11 @@ import {
   applyLastReply,
   buildSyncPayload,
   cleanupImportSessions,
+  confirmBeatPlan,
   createImportState,
   createImportToken,
   runAudioStep,
+  runBeatPlanning,
   runFirstframeStep,
   runH3Step,
   runOutlineStep,
@@ -51,6 +53,7 @@ const lastAttempt = ref(null); // { key, site, chatId, error, recoverable }
 const recoveringLast = ref(false);
 // H3 回复解析失败决策对话框（HimoTaskList 渲染）
 const h3Fail = reactive({ visible: false, info: null, resolve: null });
+export const planTableVisible = ref(false); // 策略3：规划完成后弹出可微调表格
 
 // 统一任务配置（由 configureImport 设置）
 const config = reactive({
@@ -91,6 +94,34 @@ export function selectTaskDoc(key, id) {
 }
 export function getImportState() {
   return stateRef.value;
+}
+
+// ---- 策略3：规划表微调 UI 接口 ----
+export function getPlanTable() {
+  const s = stateRef.value;
+  if (!s) return null;
+  const sourceByBatch = {};
+  (s.planBatches || []).forEach((bt) => {
+    sourceByBatch[bt.batch_index] = String(bt.source_text || "");
+  });
+  return {
+    visible: planTableVisible.value,
+    beatPlan: (s.beatPlan || []).map((b) => ({ ...b })),
+    planBatches: (s.planBatches || []).map((bt) => ({ ...bt })),
+    planMeta: s.planMeta ? { ...s.planMeta } : null,
+    sourceByBatch,
+  };
+}
+export function confirmPlan(edited) {
+  const s = stateRef.value;
+  if (!s) throw new Error("导入上下文不存在");
+  const meta = confirmBeatPlan(s, edited);
+  planTableVisible.value = false;
+  addLog("success", `规划已确认：${meta.total_beats} 镜 / ${meta.total_batches} 批，可执行分镜设计`);
+  return meta;
+}
+export function closePlanTable() {
+  planTableVisible.value = false;
 }
 
 // {{key}} 占位符替换（命中替换，未提供清空）
@@ -338,24 +369,24 @@ export function configureImport({
   config.maxTokens = Math.max(0, Number(maxTokens) || 0);
   resetRun();
   const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
-  if (config.prompt) {
-    // 提示词非空：第一步自动导入（完成态）；分镜导入的「故事大纲」由自动导入
-    // 取代（控制器内 runStoryImport 直接把全文注入新会话），不再出现在任务列表
-    const base = config.kind === "generate" ? tasks : tasks.filter((t) => t.key !== "outline");
+  if (config.prompt && config.kind === "generate") {
+    // 生成提示词流程：第一步仍是「提示词导入」（自动完成态），保持原逻辑不变，
+    // 不受分镜规划改造影响。
     const chunks = splitStoryChunks(config.prompt, config.chunkSize);
-    const sub = config.kind === "generate"
-      ? `已导入 ${config.prompt.length} 字（分 ${chunks.length} 批）· 自动完成`
-      : config.compactImport
-        ? `已建立本地故事索引：${chunks.length} 片 / ${config.prompt.length} 字 · 自动完成`
-        : `已将 ${config.prompt.length} 字分 ${chunks.length} 批注入模型会话 · 自动完成`;
+    const sub = `已导入 ${config.prompt.length} 字（分 ${chunks.length} 批）· 自动完成`;
     config.taskList = [{
       key: "promptImport",
       label: "提示词导入",
       hint: sub,
       runner: "promptImport",
       auto: true,
-    }, ...base];
+    }, ...tasks];
     stepState.promptImport = { status: "done", synced: true, summary: sub };
+  } else if (config.prompt) {
+    // 分镜导入流程：入口步骤改为「分镜规划」（plan 已是 tasks 首项）。
+    // 底层故事索引仍由 autoImportPrompt 静默建立（plan 依赖 state.storyText），
+    // 但不再显示「提示词导入 / 故事大纲」任务卡——用户第一步看到的就是分镜规划。
+    config.taskList = tasks.filter((t) => t.key !== "outline");
   } else {
     config.taskList = tasks;
   }
@@ -432,6 +463,7 @@ function stepOf(key) {
 
 const STEP_RUNNERS = {
   outline: (state, ctx) => runOutlineStep(state, ctx),
+  plan: (state, ctx) => runBeatPlanning(state, ctx),
   storyboard: (state, ctx) => runStoryboardStep(state, ctx),
   subjects: (state, ctx) => runSubjectsStep(state, ctx),
   firstframe: (state, ctx) => runFirstframeStep(state, ctx),
@@ -447,6 +479,8 @@ function canRun(task) {
     return !!currentPrompt();
   }
   const st = (k) => stepState[k]?.status;
+  // 规划与分镜都需要在大纲/提示词之后
+  if (key === "plan") return !!config.prompt || st("outline") === "done";
   // 提示词非空时大纲步骤已被自动导入取代
   if (key === "storyboard" || key === "subjects" || key === "audio") {
     return !!config.prompt || st("outline") === "done";
@@ -463,7 +497,8 @@ function runHint(task) {
   if (autoRunning.value) return "一键导入进行中";
   if (key === "promptImport") return stepState.promptImport?.summary || "自动完成";
   if (config.prompt && config.compactImport) {
-    if (key === "storyboard") return `按故事片段分批生成，每批最多 ${config.maxShotsPerBatch} 镜`;
+    if (key === "plan") return "智能体分批分析故事，产出可微调的分镜规划表";
+    if (key === "storyboard") return "按规划表逐批生成（策略3）";
     if (key === "subjects") return "依据故事索引与分镜引用设计主体";
     if (key === "audio") return "依据台词 / 音效索引设计音频";
     if (key === "h3") return `每镜独立上下文包，输出上限 ${config.maxTokens || "默认"} tokens`;
@@ -575,6 +610,10 @@ function h3FailClosed() {
 }
 
 function summarize(key, result) {
+  if (key === "plan") {
+    const m = result || {};
+    return `规划 ${m.total_beats || 0} 镜 / ${m.total_batches || 0} 批 / ${m.sessions_used || 0} 会话（待确认）`;
+  }
   if (key === "outline") {
     // 正文模式（故事导入）：无大纲 JSON，展示导入结果；会话模式展示大纲摘要
     if (config.prompt) {
@@ -798,6 +837,10 @@ async function recoverLastOutput() {
 // 执行成功后自动写入导演台（大纲仅缓存不写入；分镜重复写入前确认，避免追加重复镜头）
 async function autoSync(key, step) {
   if (key === "outline") return; // 大纲仅缓存，作为后续步骤输入
+  if (key === "plan") { // 规划表先给用户微调，不写导演台
+    planTableVisible.value = true;
+    return;
+  }
   if (!stateRef.value) return;
   if (key === "storyboard" && storyboardSynced.value) {
     try {

@@ -82,6 +82,12 @@ DEFAULT_CONFIG = {
         "port": 8080,  # 引擎监听端口（OpenAI 兼容 API 在 http://127.0.0.1:<port>/v1）
         "args": "",   # 旧配置兼容字段；新版本不再从 UI 展示，也不再作为主启动参数
     },
+    # ollama 进程配置（ollama.exe，ollama serve + OLLAMA_HOST 端口；默认 11434）
+    # 路径/端口在 API 管理器「ollama」页配置；模型标签仍在 spa_llm.ollama_model。
+    "ollama": {
+        "path": "",     # ollama.exe 完整路径（外部手动运行的 Ollama App 可留空）
+        "port": 11434,  # 监听端口（GET /api/tags 探测就绪）
+    },
     # SPA LLM 设置的全局默认（跨工作流持久化；节点内设置优先，空缺字段回落此处）
     "spa_llm": {
         "mode": "",

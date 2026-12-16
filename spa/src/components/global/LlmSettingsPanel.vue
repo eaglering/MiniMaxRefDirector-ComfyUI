@@ -19,6 +19,11 @@ import {
   strataServerStop,
   strataServerStatus,
   strataServerLog,
+  ollamaServerStart,
+  ollamaServerStop,
+  ollamaServerStatus,
+  ollamaServerLog,
+  stopAllServices,
   LLM_MODES,
 } from "../../utils/llm.js";
 
@@ -231,6 +236,83 @@ async function stopStrata() {
   }
 }
 
+// ollama 引擎启停状态（配置路径后按需拉起；外部 Ollama App 直接复用不接管）
+const omBusy = ref(false);
+const omStatus = ref(null);
+const omLog = ref("");
+const omTimer = ref(null);
+const omCfgPath = ref("");
+const omCfgPort = ref(11434);
+
+async function refreshOmStatus() {
+  try {
+    const res = await ollamaServerStatus();
+    omStatus.value = res.success !== false ? res : null;
+  } catch { /* ignore */ }
+}
+
+function stopOmTimer() {
+  if (omTimer.value) { clearInterval(omTimer.value); omTimer.value = null; }
+}
+
+async function startOllama() {
+  if (omBusy.value) return;
+  omBusy.value = true;
+  omLog.value = "";
+  try {
+    const res = await ollamaServerStart({ path: omCfgPath.value, port: Number(omCfgPort.value) || 0 });
+    omStatus.value = res;
+    ElMessage.success(`Ollama 已就绪：${res.endpoint || ""}`);
+  } catch (e) {
+    const msg = e.message || String(e);
+    ElMessage.error(msg.split("\n")[0]);
+    try {
+      const logRes = await ollamaServerLog(40);
+      omLog.value = logRes.log || "";
+    } catch { /* ignore */ }
+    await refreshOmStatus();
+  } finally {
+    omBusy.value = false;
+    stopOmTimer();
+    omTimer.value = setInterval(async () => {
+      await refreshOmStatus();
+      const st = omStatus.value;
+      if (!st || (!st.loading && !st.running)) stopOmTimer();
+    }, 2000);
+  }
+}
+
+async function stopOllama() {
+  if (omBusy.value) return;
+  omBusy.value = true;
+  try {
+    await ollamaServerStop();
+    omStatus.value = null;
+    ElMessage.success("Ollama 已停止");
+  } catch (e) {
+    ElMessage.error(e.message || String(e));
+  } finally {
+    omBusy.value = false;
+    stopOmTimer();
+    await refreshOmStatus();
+  }
+}
+
+async function handleStopAll() {
+  try {
+    const res = await stopAllServices();
+    const result = res?.result || {};
+    const n = ["llama_server", "strata", "ollama"]
+      .filter((k) => result[k]?.stopped).length;
+    ElMessage.success(n ? `已关闭 ${n} 个本地服务` : "当前无运行中的托管服务");
+    lsStatus.value = null;
+    ssStatus.value = null;
+    omStatus.value = null;
+  } catch (e) {
+    ElMessage.error(e.message || String(e));
+  }
+}
+
 onMounted(async () => {
   try {
     const res = await fetchLlmFiles();
@@ -255,6 +337,10 @@ onMounted(async () => {
       const st = res.config.strata || {};
       ssCfgPath.value = st.path || "";
       ssCfgPort.value = Number(st.port) || 8080;
+      // ollama 进程配置（API 管理器维护，只读展示）
+      const om = res.config.ollama || {};
+      omCfgPath.value = om.path || "";
+      omCfgPort.value = Number(om.port) || 11434;
       // LLM 设置全局默认：节点内空缺字段回落 spa_llm（跨工作流保存）
       const spa = res.config.spa_llm || {};
       for (const [k, v] of Object.entries(spa)) {
@@ -283,11 +369,13 @@ onMounted(async () => {
   }
   if (ws.llm.mode === "llama-server") await refreshLsStatus();
   if (ws.llm.mode === "strata") await refreshSsStatus();
+  if (ws.llm.mode === "ollama") await refreshOmStatus();
 });
 
 onUnmounted(() => {
   stopLsTimer();
   stopSsTimer();
+  stopOmTimer();
 });
 
 const bridgeSite = computed(() => BRIDGE_SITES[NORMALIZED_MODE(ws.llm.mode)] || null);
@@ -397,7 +485,14 @@ async function testConnection() {
 
 <template>
   <section class="mrd-card mrd-section">
-    <h3 class="mrd-section-title"><el-icon><component :is="'MagicStick'" /></el-icon>LLM 设置</h3>
+    <h3 class="mrd-section-title">
+      <el-icon><component :is="'MagicStick'" /></el-icon>LLM 设置
+      <el-button
+        size="small" plain class="mrd-stop-all-btn"
+        title="关闭本插件启动过的全部本地服务（llama-server / strata / ollama），外部服务不受影响"
+        @click="handleStopAll"
+      >停止全部服务</el-button>
+    </h3>
     <el-radio-group v-model="ws.llm.mode" class="mrd-llm-modes" @change="dirty">
       <el-radio-button v-for="m in LLM_MODES" :key="m.value" :value="m.value">{{ m.label }}</el-radio-button>
     </el-radio-group>
@@ -596,7 +691,10 @@ async function testConnection() {
       <template v-else-if="ws.llm.mode === 'ollama'">
         <el-alert type="info" :closable="false" show-icon class="mrd-bridge-hint">
           <template #title>
-            Ollama 服务地址默认 http://localhost:11434；模型标签与服务地址修改后会自动保存，无需每次重选。
+            可执行文件路径与端口在 ComfyUI 设置 → MiniMaxRefDirector → API 管理器（ollama 页）中配置；
+            未运行时按需自动拉起（定时轮询 /api/tags 直到就绪，无硬超时），外部已运行的 Ollama App 直接复用。
+            模型标签与服务地址修改后会自动保存。
+            当前：{{ omCfgPath || "（外部运行 / API 管理器中未配置路径）" }} · 端口 {{ omCfgPort }}
           </template>
         </el-alert>
         <div class="mrd-field">
@@ -604,8 +702,23 @@ async function testConnection() {
           <el-input v-model="ws.llm.ollama_model" placeholder="如 qwen2.5vl:7b（留空回落配置）" @change="dirty" />
         </div>
         <div class="mrd-field">
-          <label>服务地址</label>
-          <el-input v-model="ws.llm.ollama_base_url" placeholder="http://localhost:11434（留空用默认）" @change="dirty" />
+          <label>服务地址（留空用下方托管的 Ollama / 默认）</label>
+          <el-input v-model="ws.llm.ollama_base_url" placeholder="留空用本地 Ollama；或 http://host:11434/api/chat" @change="dirty" />
+        </div>
+        <div class="mrd-field">
+          <label>
+            服务控制&nbsp;&nbsp;-&nbsp;&nbsp;
+            <small class="mrd-ls-status">
+              <template v-if="omStatus?.running">运行中：{{ omStatus.endpoint }}</template>
+              <template v-else-if="omStatus?.loading">启动中…</template>
+              <template v-else>已停止 / 外部运行</template>
+            </small>
+          </label>
+          <div class="mrd-ds-row">
+            <el-button type="primary" :loading="omBusy" :disabled="omStatus?.running" @click="startOllama">启动</el-button>
+            <el-button type="danger" plain :loading="omBusy" :disabled="!omStatus?.running && !omStatus?.loading" @click="stopOllama">停止</el-button>
+          </div>
+          <pre v-if="omLog" class="mrd-ls-log">{{ omLog }}</pre>
         </div>
       </template>
 
@@ -676,6 +789,7 @@ async function testConnection() {
   gap: 8px;
 }
 .mrd-section-title :deep(.el-icon) { color: #a78bfa; }
+.mrd-stop-all-btn { margin-left: auto; }
 .mrd-field { display: flex; flex-direction: column; gap: 6px; }
 .mrd-field > label { font-size: 12px; color: #a9b1c3; }
 .mrd-field-hint { font-size: 11.5px; color: #6b7488; margin: 2px 0 0; }

@@ -8,6 +8,7 @@
 // - 发送内容与回复已镜像进会话（回复取自站点正文块，不含思考）
 import { computed, ref } from "vue";
 import { CaretBottom } from "@element-plus/icons-vue";
+import BeatPlanTable from "./BeatPlanTable.vue";
 import {
   importConfig, stepState, taskDocs, taskSelectedDocs, selectTaskDoc,
   runningStep, runError, autoRunning, elapsed, stageText, debugTail, logs,
@@ -196,6 +197,7 @@ function skillLabel(key) {
         </div>
       </template>
     </el-alert>
+    <BeatPlanTable />
   </div>
 </template>
 

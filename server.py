@@ -383,6 +383,83 @@ async def strata_log_api(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
+# ---------------- ollama 进程管理（配置路径后按需拉起 / 手动启停） ----------------
+
+@_routes.post(f"{API_PREFIX}/llm/ollama/start")
+async def ollama_start_api(request: web.Request) -> web.Response:
+    """启动 ollama serve（配置路径/端口，定时轮询 /api/tags 直到就绪，无硬超时）。"""
+    try:
+        data = await request.json()
+        from .lib.ollama_server import DEFAULT_PORT, start
+
+        cfg = {}
+        try:
+            cfg = dict((api_config_manager.load_config() or {}).get("ollama") or {})
+        except Exception:
+            pass
+        path = str(data.get("path") or "").strip() or str(cfg.get("path") or "").strip()
+        port = int(data.get("port") or 0) or int(cfg.get("port") or 0) or DEFAULT_PORT
+        st = await asyncio.to_thread(start, path, port)
+        return web.json_response({"success": True, **st})
+    except (ValueError, RuntimeError) as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/llm/ollama/stop")
+async def ollama_stop_api(request: web.Request) -> web.Response:
+    """停止 ollama 并回收进程树、注销 PID 登记。"""
+    try:
+        from .lib.ollama_server import stop
+
+        st = await asyncio.to_thread(stop)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/ollama/status")
+async def ollama_status_api(request: web.Request) -> web.Response:
+    """ollama 当前状态（running/loading/pid/endpoint/port）。"""
+    try:
+        from .lib.ollama_server import status
+
+        st = await asyncio.to_thread(status)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/ollama/log")
+async def ollama_log_api(request: web.Request) -> web.Response:
+    """ollama 日志尾部（启动失败排查）。"""
+    try:
+        from .lib.ollama_server import tail_log
+
+        n = int(request.query.get("lines", "60"))
+        return web.json_response({"success": True, "log": tail_log(n)})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/llm/services/stop_all")
+async def stop_all_services_api(request: web.Request) -> web.Response:
+    """主动关闭全部已登记启动的本地 LLM 服务（llama-server / strata / ollama）。"""
+    try:
+        from .lib.llm import stop_all_started_services
+
+        result = await asyncio.to_thread(stop_all_started_services)
+        return web.json_response({"success": True, "result": result})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
 # 模块末尾尝试将惰性收集的路由注册到 PromptServer（正常 ComfyUI 启动时
 # PromptServer.instance 此时已就绪）。若仍不可用，_pending 保留，等待
 # __init__.py 末尾再次调用 _LazyRoutes.flush()。

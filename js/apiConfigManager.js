@@ -178,10 +178,51 @@ export class APIConfigManager {
         renderPanel();
       };
       tabs.appendChild(stTab);
+      // ollama 进程配置页（可执行文件路径 + 端口，按需拉起 ollama serve）
+      const omTab = document.createElement("button");
+      omTab.textContent = "ollama";
+      omTab.type = "button";
+      omTab.style.padding = "6px 12px";
+      omTab.style.cursor = "pointer";
+      omTab.style.border = "1px solid #555";
+      omTab.style.borderRadius = "4px";
+      const omIdx = this.config.services.length + 2;
+      omTab.style.background = this.activeIdx === omIdx ? "#3a86ff" : "#2a2a2a";
+      omTab.style.color = this.activeIdx === omIdx ? "#fff" : "#ddd";
+      omTab.onclick = () => {
+        this.activeIdx = omIdx;
+        refreshTabs();
+        renderPanel();
+      };
+      tabs.appendChild(omTab);
     };
 
     const renderPanel = () => {
       panel.innerHTML = "";
+      // ollama 配置页：可执行文件路径 + 端口（按需拉起 ollama serve）
+      if (this.activeIdx === this.config.services.length + 2) {
+        const om = this.config.ollama || (this.config.ollama = { path: "", port: 11434 });
+        panel.appendChild(
+          this._row(
+            "ollama.exe 路径",
+            this._input(om.path, (v) => (om.path = v.trim()), false, "text",
+              "如 D:\\Program Files\\Ollama\\ollama.exe（外部运行 Ollama App 可留空）")
+          )
+        );
+        panel.appendChild(
+          this._row("端口", this._input(om.port, (v) => (om.port = parseInt(v, 10) || 11434)))
+        );
+        const help = document.createElement("div");
+        help.style.marginTop = "12px";
+        help.style.fontSize = "12px";
+        help.style.color = "#aaa";
+        help.textContent =
+          "Ollama 本地服务：himo / 生成任务使用 ollama 模式但未运行时，会按此路径与端口" +
+          "自动拉起 ollama serve（定时轮询 /api/tags 直到就绪，无硬超时），启动后记录 PID，" +
+          "工作流采样前与 ComfyUI 退出时自动关闭。外部已运行的 Ollama App 无需配置路径，插件直接复用。";
+        panel.appendChild(help);
+        return;
+      }
       // strata 配置页：只维护启动入口与端口，启动参数统一在 SPA LLM 设置里选择
       if (this.activeIdx === this.config.services.length + 1) {
         const st = this.config.strata || (this.config.strata = { path: "", port: 8080 });

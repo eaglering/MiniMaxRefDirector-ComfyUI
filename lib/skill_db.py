@@ -155,6 +155,7 @@ _RESOURCE_DOCS = {
     "firstframe-design": ("分镜设计", "首帧 / 尾帧图提示词设计"),
     "audio-design": ("分镜设计", "音频设计指南（配音 / 音效 / 音乐）"),
     "story-design": ("分镜设计", "故事大纲提取"),
+    "storyboard-plan": ("分镜设计", "分镜规划"),
     "storyboard-design": ("分镜设计", "分镜设计"),
     # 与分镜设计叠加使用：物理位置在 storyboard-design/expand/，不新建顶层文件夹
     "storyboard-expand": ("分镜设计", "分镜扩写",

@@ -14,6 +14,9 @@ export const CONTEXT_LIMITS = {
   sourceExcerpt: 2600,
   h3Shot: 4000,   // 扩写后单镜 prompt 可达 900 字 + 首尾帧，避免 H3 packet 截断
   packet: 9000,
+  planChunkChars: 12000,      // 规划阶段每次喂给智能体的故事片段上限
+  maxContextChars: 8000,      // 规划批次 source_text 的字符预算上限
+  sessionCharBudget: 60000,   // 单个智能体会话累计字符阈值（双保险强制换会话）
 };
 
 function cleanText(value) {
@@ -157,9 +160,10 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
     `本批最多输出 ${maxShots} 个镜头，JSON 必须完整闭合。`,
     "每个 segment 至少包含 duration_seconds、prompt、first_frame_prompt、last_frame_prompt、source_refs。",
     "source_refs 使用片段编号，例如 [{\"chunkIndex\":2}]。",
-    "原文已有的台词、字幕、音效和环境音必须逐字保留；原文缺失的人物对话按所选技能文档的授权补写，不得改变剧情走向、不得新增角色或场景。",
+    "原文已有的台词、字幕、音效和环境音必须逐字保留。短剧是对话驱动的媒介：大纲里以叙述方式写出的言语行为（警告/提出/交易/坦白/告知/质问/争执/答应/拒绝/命令/求救/告别等，或'X说/告诉/警告/提出Y'的句式）必须还原成具体台词，用 <#角色名:台词> 写进镜头，禁止只写成'做出警告的手势''开口提出条件'这类纯画面叙述；有两人以上互动的镜头必须有对话，全程无对话的镜头不超过两成。台词短、口语化、带态度与潜台词，符合身份，不得改变剧情走向、不得新增角色或场景。",
     "若所选技能包含「分镜扩写」，每个 segment 的 prompt 字数必须达到 duration_seconds × 75（15 秒至少 1125 字），且必须写成有因果的动作链与节奏变化（欲望→障碍→动作→结果），而非静态描写；写不足或仍是静态罗列不得输出。",
-    "旁白解说 / 地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），旁白解说的信息要逐条用可见画面对位演示，绝不允许停在「符号浮现 / 标记显现」一句话上。",
+    "地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），绝不允许停在「符号浮现 / 标记显现」一句话上。",
+    "若所选技能包含「分镜扩写」，对白密度由你按每个镜头的戏自行判断（密度由戏定）：攻防/对峙场说满，危机/动作/救援场在关键节点留点睛短句或心声、其余交给画面，赶路/纯环境过渡保持克制不硬塞；15 秒只有一句略显单调时可自然加到 2–4 句并带停顿与反应。写对白时给出态度与潜台词、说话瞬间的表情变化（眼神→嘴角→呼吸）、语气与听者反应；台词风格须与本片题材匹配（玄幻短狠、言情克制、都市口语、悬疑双关等），且相邻镜头台词不得复读同一句式（如连续多镜都是同一气声呼叫）。心声融入画面描述，不得写成旁白或画外音，打斗不喊招式名。",
     "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,
@@ -188,6 +192,121 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
     });
   }
   return packets;
+}
+
+// ---- 策略3：智能分镜规划 ----
+
+/** 规划阶段：把一个故事片段包成给智能体的规划输入文本（纯函数） */
+export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
+  const text = cleanText(planChunk?.text || planChunk || "");
+  const index = Number(planChunk?.index) || 1;
+  const maxChars = CONTEXT_LIMITS.maxContextChars;
+  const sessionBudget = CONTEXT_LIMITS.sessionCharBudget;
+  const used = Number(state?.planSessionChars) || 0;
+  const nearLimit = used + text.length > sessionBudget;
+  return [
+    `【故事片段 ${index}】`,
+    text,
+    "",
+    `【规划约束】`,
+    `maxContextChars: ${maxChars}（每批 source_text 字符数硬上限，超出必须拆批）`,
+    `sessionCharBudget: ${sessionBudget}（当前会话已累计 ${used} 字，本片段 ${text.length} 字${nearLimit ? "，已接近/超过预算，本片段处理后请输出 need_new_session:true" : ""}）`,
+    `next_cursor 起点: ${cursor}（请从此位置继续编号，避免重复或遗漏）`,
+  ].join("\n");
+}
+
+/** 执行阶段：按规划好的某一批构造分镜设计输入（纯函数，不依赖旧的按字数分片前缀） */
+export function buildStoryboardPacketFromPlan(state, batch) {
+  const beatCount = Math.max(1, Array.isArray(batch?.beat_indices) ? batch.beat_indices.length : 0);
+  const source = cleanText(batch?.source_text || "");
+  const bible = state?.storyBible || {};
+  const prefix = [
+    "依据以下故事片段进行分镜设计。",
+    "只输出一个 JSON 对象：{\"segments\":[...],\"global_prompt\":\"...\"}。",
+    `本批需输出恰好 ${beatCount} 个镜头，对应 ${beatCount} 个情节点，逐字保留原文台词与字幕，JSON 必须完整闭合。`,
+    "每个 segment 至少包含 duration_seconds、prompt、first_frame_prompt、last_frame_prompt、source_refs。",
+    "source_refs 使用片段编号，例如 [{\"chunkIndex\":2}]。",
+    "原文已有的台词、字幕、音效和环境音必须逐字保留。短剧是对话驱动的媒介：大纲里以叙述方式写出的言语行为（警告/提出/交易/坦白/告知/质问/争执/答应/拒绝/命令/求救/告别等，或'X说/告诉/警告/提出Y'的句式）必须还原成具体台词，用 <#角色名:台词> 写进镜头，禁止只写成'做出警告的手势''开口提出条件'这类纯画面叙述；有两人以上互动的镜头必须有对话，全程无对话的镜头不超过两成。台词短、口语化、带态度与潜台词，符合身份，不得改变剧情走向、不得新增角色或场景。",
+    "若所选技能包含「分镜扩写」，每个 segment 的 prompt 字数必须达到 duration_seconds × 75（15 秒至少 1125 字），且必须写成有因果的动作链与节奏变化（欲望→障碍→动作→结果），而非静态描写；写不足或仍是静态罗列不得输出。",
+    "地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），绝不允许停在「符号浮现 / 标记显现」一句话上。",
+    "若所选技能包含「分镜扩写」，对白密度由你按每个镜头的戏自行判断（密度由戏定）：攻防/对峙场说满，危机/动作/救援场在关键节点留点睛短句或心声、其余交给画面，赶路/纯环境过渡保持克制不硬塞；15 秒只有一句略显单调时可自然加到 2–4 句并带停顿与反应。写对白时给出态度与潜台词、说话瞬间的表情变化（眼神→嘴角→呼吸）、语气与听者反应；台词风格须与本片题材匹配（玄幻短狠、言情克制、都市口语、悬疑双关等），且相邻镜头台词不得复读同一句式（如连续多镜都是同一气声呼叫）。心声融入画面描述，不得写成旁白或画外音，打斗不喊招式名。",
+    "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
+    `【梗概】\n${clip(bible.synopsis, 600)}`,
+    `【情节点】\n${beatDigest(bible, 20)}`,
+  ].join("\n");
+  return {
+    prompt: `${prefix}\n\n${source}`,
+    chunkIndex: Number(batch?.batch_index) || 1,
+    label: `规划批 ${batch?.batch_index || 1}（${beatCount} 镜）`,
+    beatCount,
+  };
+}
+
+/** 校验规划 JSON；不合法返回 null，交由调用方重试/降级 */
+export function validateBeatPlan(json) {
+  if (!json || typeof json !== "object") return null;
+  const beats = Array.isArray(json.beat_plan) ? json.beat_plan : [];
+  const batches = Array.isArray(json.batches) ? json.batches : [];
+  if (!beats.length || !batches.length) return null;
+  const cleanBeats = beats
+    .filter((b) => b && Number.isFinite(Number(b.index)))
+    .map((b, i) => ({
+      index: Number(b.index) || i + 1,
+      source_ref: Number(b.source_ref) || 0,
+      event: String(b.event || "").slice(0, 60),
+      suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
+    }));
+  if (!cleanBeats.length) return null;
+  const ids = new Set(cleanBeats.map((b) => b.index));
+  const cleanBatches = batches
+    .filter((bt) => bt && Array.isArray(bt.beat_indices))
+    .map((bt, i) => {
+      const indices = bt.beat_indices.map(Number).filter((n) => ids.has(n));
+      const source_text = String(bt.source_text || "");
+      return {
+        batch_index: Number(bt.batch_index) || i + 1,
+        beat_indices: indices,
+        source_text,
+        context_chars: Number(bt.context_chars) || source_text.length,
+      };
+    })
+    .filter((bt) => bt.beat_indices.length);
+  if (!cleanBatches.length) return null;
+  return {
+    beat_plan: cleanBeats,
+    batches: cleanBatches,
+    need_new_session: !!json.need_new_session,
+    next_cursor: Number(json.next_cursor) || 0,
+  };
+}
+
+/** 用户编辑规划表后重算：beat 增删、批次调整后保持索引连续、context_chars 正确 */
+export function applyPlanEdits(state, edited) {
+  const beats = Array.isArray(edited?.beat_plan) ? edited.beat_plan : [];
+  const beatPlan = beats.map((b, i) => ({
+    index: i + 1,
+    source_ref: Number(b.source_ref) || 0,
+    event: String(b.event || "").slice(0, 60),
+    suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
+  }));
+  const batches = (Array.isArray(edited?.batches) ? edited.batches : []).map((bt, i) => {
+    const source_text = String(bt.source_text || "");
+    return {
+      batch_index: i + 1,
+      beat_indices: (Array.isArray(bt.beat_indices) ? bt.beat_indices : []).map(Number).filter((n) => n >= 1 && n <= beatPlan.length),
+      source_text,
+      context_chars: source_text.length,
+    };
+  }).filter((bt) => bt.beat_indices.length);
+  state.beatPlan = beatPlan;
+  state.planBatches = batches;
+  state.planMeta = {
+    ...(state.planMeta || {}),
+    total_beats: beatPlan.length,
+    total_batches: batches.length,
+    version: 1,
+  };
+  return state.planMeta;
 }
 
 export function normalizeStoryboardShots(shots, fallbackRef = null) {

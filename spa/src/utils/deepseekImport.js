@@ -30,22 +30,27 @@ import {
 } from "./llm.js";
 import {
   STORY_CHUNK_SIZE,
+  CONTEXT_LIMITS,
+  applyPlanEdits,
   attachBibleIds,
   buildAudioPacket,
+  buildBeatPlanPacket,
   buildFirstframePacket,
   buildShotH3Packet,
-  buildStoryboardPackets,
+  buildStoryboardPacketFromPlan,
   buildSubjectPacket,
   contextCharCount,
   normalizeStoryboardShots,
   prepareStoryContext,
   splitStoryChunks as splitStoryChunksImpl,
+  validateBeatPlan,
 } from "./storyContext.js";
 
 // 导入步骤（与 DeepseekImportDialog 的步骤卡片一一对应）
 export const IMPORT_STEPS = [
   { key: "outline", label: "故事大纲", hint: "在所选会话内提取故事大纲（仅缓存，作为后续步骤输入）" },
-  { key: "storyboard", label: "分镜设计", hint: "新建会话生成分镜列表与全片全局提示词（不含技能清单）" },
+  { key: "plan", label: "分镜规划", hint: "智能体分批分析故事，拆出事件镜并生成可微调的规划表（策略3）" },
+  { key: "storyboard", label: "分镜设计", hint: "按规划表逐批生成分镜列表与全片全局提示词" },
   { key: "subjects", label: "主体设计", hint: "生成角色 / 场景主体条目" },
   { key: "firstframe", label: "首帧图提示词", hint: "补齐缺失镜头的首/尾帧提示词（需先执行分镜设计）" },
   { key: "audio", label: "音频设计", hint: "生成音频条目" },
@@ -205,6 +210,14 @@ export function createImportState(opts = {}) {
     createdSessions: [],   // 本次导入新建的会话 id（「清理会话」按钮统一删除）
     storyboardChatId: "",  // 分镜设计新建/复用的会话（后续步骤复用）
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
+    // 策略3：智能分镜规划状态
+    planChatId: "",        // 规划阶段当前会话
+    planReady: false,      // 规划表是否已确认（storyboard 前置条件）
+    beatPlan: [],          // [{index, source_ref, event, suggested_duration}]
+    planBatches: [],       // [{batch_index, beat_indices, source_text, context_chars}]
+    planCursor: 0,         // 已规划到的原文游标
+    planSessionChars: 0,   // 当前会话累计字符（双保险本地阈值）
+    planMeta: null,        // {total_beats, total_batches, sessions_used, version}
     localMessages: [],     // 非 proxy 模式：本地上下文（模拟会话历史）
     mirror: null,          // 发送/回复镜像（importController 注入：写入 Himo 会话）
     systemExtra: "",       // 当前步骤所选技能的 md 文档（任务列表技能按钮选择）
@@ -344,6 +357,112 @@ export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
   return splitStoryChunksImpl(text, size);
 }
 
+// ---- 策略3：智能分镜规划执行器（规划是唯一入口，无按字数分片降级） ----
+
+/**
+ * 步骤 · 分镜规划（策略3）：分批把故事喂给智能体，产出可微调的规划表。
+ * 双保险换会话：本地字符阈值 + LLM need_new_session 信号。
+ */
+export async function runBeatPlanning(state, { token = null, onLog = () => {} } = {}) {
+  const text = String(state.storyText || "").trim();
+  if (!text) throw new Error("故事正文为空，无法规划");
+
+  let tpl = "";
+  try {
+    const r = await fetchSkillDoc({ key: "storyboard-plan" });
+    if (r?.success && r?.doc?.content) tpl = r.doc.content;
+  } catch { /* DB 未就绪，回退内联模板 */ }
+  if (!tpl) {
+    tpl = "# 分镜规划师\n把故事拆成事件镜并分批，只输出 JSON：\n{{input}}\n"
+        + "输出 {beat_plan:[{index,source_ref,event,suggested_duration}],"
+        + "batches:[{batch_index,beat_indices,source_text,context_chars}],need_new_session,next_cursor}";
+  }
+
+  const chunks = splitStoryChunksImpl(text, CONTEXT_LIMITS.planChunkChars);
+  state.planChatId = "";
+  state.beatPlan = [];
+  state.planBatches = [];
+  state.planCursor = 0;
+  state.planSessionChars = 0;
+  let sessionsUsed = 0;
+  let beatIndex = 0;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    checkCancelled(token);
+    const chunk = { index: i + 1, text: chunks[i] };
+    // 双保险①：本地字符阈值，超预算强制开新会话
+    if (state.planSessionChars + chunk.text.length > CONTEXT_LIMITS.sessionCharBudget) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+    }
+    const packet = buildBeatPlanPacket(state, chunk, state.planCursor);
+    const input = packet + "\n\n请用上述片段的原文摘录填入 batches[].source_text。";
+    const prompt = fillTemplate(tpl, { input, description: "", retention: "", type: "", duration: "" });
+
+    let plan = null;
+    let respText = "";
+    let respChatId = "";
+    for (let attempt = 0; attempt < 2 && !plan; attempt += 1) {
+      const resp = await askCompact(state, {
+        prompt, chatId: state.planChatId, expectJson: true,
+        onLog, what: `分镜规划 片段${i + 1}/${chunks.length}`, stepKey: "plan",
+      });
+      respText = String(resp.text || "");
+      respChatId = String(resp.chatId || "");
+      try {
+        plan = validateBeatPlan(parseJsonOrFail(respText, { what: "分镜规划", onLog }));
+      } catch { plan = null; }
+    }
+    if (!plan) {
+      throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
+    }
+
+    // 重编号 beat / batch，避免跨片段重复
+    const beatMap = {};
+    for (const b of plan.beat_plan) {
+      beatIndex += 1;
+      beatMap[b.index] = beatIndex;
+      state.beatPlan.push({ ...b, index: beatIndex });
+    }
+    for (const bt of plan.batches) {
+      state.planBatches.push({
+        ...bt,
+        batch_index: state.planBatches.length + 1,
+        beat_indices: bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean),
+      });
+    }
+    state.planCursor = plan.next_cursor || state.planCursor + chunk.text.length;
+    state.planSessionChars += chunk.text.length + respText.length;
+
+    // 双保险②：LLM 信号；否则沿用当前会话
+    if (plan.need_new_session || !respChatId) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+      sessionsUsed += 1;
+    } else {
+      state.planChatId = respChatId;
+    }
+    onLog("success", `片段${i + 1}/${chunks.length} 规划完成：新增 ${plan.beat_plan.length} 镜`);
+  }
+
+  state.planMeta = {
+    total_beats: state.beatPlan.length,
+    total_batches: state.planBatches.length,
+    sessions_used: sessionsUsed + (state.planChatId ? 1 : 0),
+    version: 1,
+  };
+  state.planReady = false; // 需用户确认微调后才置 true
+  onLog("success", `分镜规划完成：共 ${state.planMeta.total_beats} 镜 / ${state.planMeta.total_batches} 批 / ${state.planMeta.sessions_used} 会话，请在规划表确认后执行分镜设计`);
+  return state.planMeta;
+}
+
+/** 供 UI 调用：应用用户微调并确认规划 */
+export function confirmBeatPlan(state, edited) {
+  if (edited) applyPlanEdits(state, edited);
+  if (!state.planBatches?.length) throw new Error("规划表为空，请先执行分镜规划");
+  state.planReady = true;
+  return state.planMeta;
+}
 
 /**
  * 步骤 1 · 故事导入：compactImport 建立本地故事索引；旧模式注入模型会话。
@@ -362,7 +481,7 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
       "info",
       `本地建立故事索引：全文 ${s.chars} 字，按 ${state.chunkSize} 字切片 ${s.chunks} 片，` +
       `情节点 ${s.beats} 条，候选主体 ${s.characters} 个，台词 ${s.dialogues} 条；` +
-      `后续每批最多 ${state.maxShotsPerBatch} 镜，输出上限 ${state.maxTokens || "默认"} tokens`
+      `下一步执行「分镜规划」，由智能体决定分镜数与分批；输出上限 ${state.maxTokens || "默认"} tokens`
     );
     finishStoryImport(state, prepared.storyText, "", onLog, "本地故事索引");
     return null;
@@ -532,11 +651,15 @@ function finishOutline(state, outline, onLog) {
 }
 
 async function runStoryboardCompact(state, { token, onLog }) {
-  if (!state.storyText) throw new Error("请先执行「故事导入」步骤");
+  if (!state.storyText) throw new Error("请先执行「分镜规划」步骤");
+  // 策略3：分镜规划是唯一入口，必须先执行并确认规划表，不降级为按字数分片
+  if (!state.planReady || !Array.isArray(state.planBatches) || !state.planBatches.length) {
+    throw new Error("请先执行「分镜规划」并在规划表中确认，再执行分镜设计（本方案不再按固定字数分片）");
+  }
   checkCancelled(token);
   const sbTpl = await loadSkill("storyboard-design");
-  const packets = buildStoryboardPackets(state);
-  onLog("info", `分镜设计：按 ${packets.length} 个故事片段分批生成（每批独立上下文包）…`);
+  const packets = state.planBatches.map((bt) => buildStoryboardPacketFromPlan(state, bt));
+  onLog("info", `分镜设计：按规划表 ${packets.length} 批生成（每批镜头数由规划决定）…`);
   const collected = [];
   let globalPrompt = "";
   for (let i = 0; i < packets.length; i += 1) {

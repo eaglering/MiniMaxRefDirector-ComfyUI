@@ -7,13 +7,16 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from typing import Any
 
 import folder_paths
 
 from ..api_config import api_config_manager, parse_provider_value
 from .image import has_image, tensor_to_base64
+from . import service_registry
 from .llama_server import endpoint as _llama_server_endpoint, status as _llama_server_status
 from .strata_server import ensure_running as _strata_ensure_running, status as _strata_status
+from .ollama_server import ensure_running as _ollama_ensure_running, status as _ollama_status
 
 log = logging.getLogger(__name__)
 
@@ -361,32 +364,80 @@ def _clamp_seed_32(seed: int | None) -> int | None:
 
 
 def unload_llama_models(keep: set | None = None) -> None:
-    """兼容旧接口：确保 llama-server 已停止（释放其显存占用）。
+    """停止全部由本插件启动的本地 LLM 服务（释放显存/RAM）。
 
-    旧语义为卸载进程内 llama-cpp 模型；llama-server / strata 模式下模型在外部
-    进程，ComfyUI 节点开始视频生成（Guide 编码 / VRAM 清理节点）前调用本函数
-    停止本地 LLM 服务，实现"LLM 生成与视频生成串行"。与进行中的 LLM 推理互斥：
-    持 _LLM_INFER_LOCK 排队，不会打断正在进行的生成。keep 参数仅为签名兼容，
-    忽略。
+    旧语义为卸载进程内 llama-cpp 模型；现 llama-server / strata / ollama 模型都在
+    外部进程。ComfyUI 节点开始视频生成（Guide 编码 / VRAM 清理节点）前调用本函数
+    关闭"所有已启动的服务"——不再只关 LLM 设置里的 llama-server / strata，还包括
+    ollama。只关闭 service_registry 登记的、由本插件拉起的进程，外部手动运行的
+    Ollama App / Strata 桌面版不受影响。与进行中的 LLM 推理互斥：持 _LLM_INFER_LOCK
+    排队，不会打断正在进行的生成。keep 参数仅为签名兼容，忽略。
     """
     with _LLM_INFER_LOCK:
-        try:
-            st = _llama_server_status()
-            if st.get("running") or st.get("loading"):
-                from .llama_server import stop as _ls_stop
+        stop_all_started_services()
 
-                _ls_stop()
-                log.info("[llm] llama-server 已停止（节点开始视频生成前释放显存）")
-        except Exception as e:  # pragma: no cover - defensive
-            log.warning("[llm] stop llama-server failed: %s", e)
-        # strata 引擎同样占显存：一并停止释放（外部运行实例也尝试停止托管外的进程无效，
-        # 但 stop() 只回收插件托管的进程，外部 App 由用户自行管理）
-        try:
-            from .strata_server import stop as _st_stop
 
-            _st_stop()
+def stop_all_started_services() -> dict:
+    """关闭全部已登记服务（llama-server / strata / ollama）——供退出钩子与
+    工作流采样前统一调用。仅关闭本插件拉起的实例，外部服务不受影响。
+    """
+    # 逐个走各模块 stop()，确保内存句柄 + 端口残留清理逻辑都被执行；
+    # 再对注册表兜底（覆盖 ComfyUI 重启后仅剩磁盘 PID 的情况）。
+    results: dict[str, Any] = {}
+    for name, stop_fn in (
+        ("llama_server", _stop_llama_server),
+        ("strata", _st_strata_stop),
+        ("ollama", _ollama_stop),
+    ):
+        try:
+            results[name] = stop_fn()
         except Exception as e:  # pragma: no cover - defensive
-            log.warning("[llm] stop strata failed: %s", e)
+            log.warning("[llm] stop %s failed: %s", name, e)
+            results[name] = {"error": str(e)}
+    # 最后按注册表兜底清理任何遗漏的已登记进程（含将来新增服务）
+    try:
+        results["registry"] = service_registry.stop_all()
+    except Exception as e:  # pragma: no cover - defensive
+        log.warning("[llm] service_registry.stop_all failed: %s", e)
+    return results
+
+
+def _stop_llama_server() -> dict:
+    try:
+        st = _llama_server_status()
+        if st.get("running") or st.get("loading"):
+            from .llama_server import stop as _ls_stop
+
+            r = _ls_stop()
+            log.info("[llm] llama-server 已停止")
+            return r
+        # 句柄丢失但注册表可能仍有登记，stop() 内部会按 PID 兜底
+        from .llama_server import stop as _ls_stop
+
+        return _ls_stop()
+    except Exception as e:  # pragma: no cover - defensive
+        log.warning("[llm] stop llama-server failed: %s", e)
+        return {}
+
+
+def _st_strata_stop() -> dict:
+    try:
+        from .strata_server import stop as _st_stop
+
+        return _st_stop()
+    except Exception as e:  # pragma: no cover - defensive
+        log.warning("[llm] stop strata failed: %s", e)
+        return {}
+
+
+def _ollama_stop() -> dict:
+    try:
+        from .ollama_server import stop as _ol_stop
+
+        return _ollama_stop()
+    except Exception as e:  # pragma: no cover - defensive
+        log.warning("[llm] stop ollama failed: %s", e)
+        return {}
 
 
 # Env-var fallback per service id (used only when the key is missing everywhere else)
@@ -507,14 +558,17 @@ def generate_prompt_with_ollama(
 ) -> str:
     """Generate text with a local Ollama server (native /api/chat or OpenAI-compatible endpoint).
 
+    未运行时经 ensure_running() 按需拉起（配置路径/端口来自 API 管理器 ollama 页，
+    未配置路径则按"外部运行"探测默认端口复用），就绪轮询不设硬超时。
+
     Args:
         image: ComfyUI image tensor [B, H, W, C], optional (None = text-only mode)
         prompt: full user prompt (with the H3 skills template baked in)
         model: Ollama model tag (e.g. "llava", "qwen2.5vl:7b"). Falls back to the
             API 管理器 ollama service model, then to "llava".
-        base_url: Ollama endpoint. Defaults to "http://localhost:11434/api/chat".
-            Point it at an OpenAI-compatible "…/v1/chat/completions" URL to use
-            that API instead (both response formats are accepted).
+        base_url: Ollama endpoint. Defaults to configured/managed endpoint (or
+            "http://localhost:11434/api/chat"). OpenAI-compatible "…/v1/chat/completions"
+            URL also works (both response formats are accepted).
         api_key: Ollama does not require a real key; any non-empty placeholder
             is fine (default "ollama").
         seed: sampling seed, clamped into the signed 32-bit int range
@@ -523,7 +577,22 @@ def generate_prompt_with_ollama(
     Returns:
         str: the raw generated text (parsing is left to the caller)
     """
-    resolved_url = (base_url or "").strip() or "http://localhost:11434/api/chat"
+    # 按需拉起：显式传了自定义 base_url（如远端 Ollama）时不接管，直接按用户地址调用。
+    # 否则未配置路径时仅探测外部 Ollama，配置后定时轮询直到 /api/tags 就绪。
+    explicit_url = (base_url or "").strip()
+    default_ep = "http://127.0.0.1:11434"
+    if not explicit_url:
+        try:
+            ollama_st = _ollama_ensure_running()
+            log.info("[llm] Ollama 已就绪（endpoint=%s，pid=%s）",
+                     ollama_st.get("endpoint"), ollama_st.get("pid"))
+            default_ep = str(ollama_st.get("endpoint") or default_ep).rstrip("/")
+        except Exception as e:
+            raise RuntimeError(
+                "[llm] Ollama 自动启动失败：" + str(e)
+                + "（也可在 ComfyUI 设置 → API 管理器（ollama 页）配置路径/端口）"
+            ) from e
+    resolved_url = explicit_url or (default_ep + "/api/chat")
     resolved_model = (model or "").strip()
     if not resolved_model:
         cfg = api_config_manager.get_config_for("vlm", service_id="ollama") or {}

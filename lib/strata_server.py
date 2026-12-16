@@ -32,6 +32,7 @@ from typing import Any
 
 import folder_paths
 
+from . import service_registry
 from .proc_util import (
     build_external_command,
     terminate_pid_tree,
@@ -402,8 +403,13 @@ def status() -> dict:
         # 已就绪的外部实例误报为 loading（提示词导入因此失败）。
         if _health_ok(cfg_port):
             model, ctx = _detect_runtime(cfg_port)
+            # 注册表有上次拉起的 PID 且仍存活 -> 回报该 PID（重启后据此判断服务在运行）
+            reg_pid = None
+            info = service_registry.get(service_registry.SERVICE_STRATA)
+            if info and service_registry.pid_alive(int(info.get("pid") or 0)):
+                reg_pid = int(info["pid"])
             return {
-                "running": True, "loading": False, "pid": None,
+                "running": True, "loading": False, "pid": reg_pid,
                 "endpoint": endpoint(cfg_port),
                 "model": model, "port": cfg_port,
                 "context": ctx, "configured_context": cfg_ctx,
@@ -487,16 +493,15 @@ def start(
         auto: True = 由生成链路自动拉起（参与空闲自动回收）；
             False = 用户手动启动（不回收）
         unload_comfy: 是否先卸载 ComfyUI 已加载的显存模型（自动拉起时传 False）
-        wait_ready_s: 非 None 时最多等待该秒数；进程仍在下载/加载引擎时直接
-            返回 loading 状态而不回收进程，避免生成请求被挂起数分钟。
-            手动启动不传则用 timeout_s 充分等待。
+        timeout_s / wait_ready_s: 兼容旧签名，不再作为硬超时——就绪改为定时
+            轮询直到服务启动（首次下载/加载引擎再久也不会被误杀）。
 
     Returns:
         就绪状态 dict（含 /v1/models 探测到的当前模型名）。
 
     Raises:
         ValueError: 路径未配置或不存在
-        RuntimeError: 启动超时或进程立即退出（附日志尾部）
+        RuntimeError: 进程退出（附日志尾部）
     """
     path = (path or "").strip()
     argv = _coerce_argv(args)
@@ -546,13 +551,25 @@ def start(
         _MODEL = ""
         _ARGS = arg_key
 
-        # /v1/models 轮询就绪；进程提前退出立即报错
-        deadline = time.monotonic() + (timeout_s if wait_ready_s is None else wait_ready_s)
-        while time.monotonic() < deadline:
+        # 登记 PID 到磁盘：ComfyUI 重启后据此判断服务是否仍在运行
+        service_registry.register(
+            service_registry.SERVICE_STRATA,
+            _PROC.pid,
+            port=port,
+            health_url=endpoint(port) + "/v1/models",
+            endpoint=endpoint(port),
+        )
+
+        # 不设硬超时：定时轮询 /v1/models 直到就绪；仅在进程退出时报错。
+        # himo 任务据此"循环请求直到服务启动再往后执行"，首次 695MB 引擎下载/
+        # 大模型冷加载再久也不会被超时误杀。
+        poll_n = 0
+        while True:
             if _PROC.poll() is not None:
                 _PROC = None
+                service_registry.unregister(service_registry.SERVICE_STRATA)
                 raise RuntimeError(
-                    f"strata 启动失败（进程立即退出，退出码见日志）：\n{tail_log(30)}"
+                    f"strata 启动失败（进程退出，退出码见日志）：\n{tail_log(30)}"
                 )
             if _health_ok(port):
                 _MODEL = _detect_model(port)
@@ -561,17 +578,11 @@ def start(
                     endpoint(port), _MODEL or "default", _PROC.pid,
                 )
                 return _status_of(_PROC, _PORT, _MODEL)
+            poll_n += 1
+            if poll_n % 15 == 0:  # 每 30s 一条进度日志
+                log.info("[strata] 等待就绪中（pid=%s，约 %ss，可能正在下载/加载引擎）",
+                         _PROC.pid, poll_n * 2)
             time.sleep(2.0)
-        # 快速返回模式：进程仍在下载/加载引擎，保留进程并回报 loading
-        if wait_ready_s is not None:
-            log.info("[strata] 引擎未就绪（可能正在下载/加载），后台继续：%s", endpoint(port))
-            return _status_of(_PROC, _PORT, _MODEL)
-        # 完整超时：回收进程
-        _terminate(_PROC)
-        _PROC = None
-        raise RuntimeError(
-            f"strata 启动超时（{int(timeout_s)}s 内 /v1/models 未就绪）：\n{tail_log(30)}"
-        )
 
 
 def stop() -> dict:
@@ -602,6 +613,11 @@ def stop() -> dict:
             for pid in left:
                 terminate_pid_tree(pid)
             time.sleep(0.5)
+    # 清掉注册表登记（本次停止后不再视为"由我启动"）
+    reg_info = service_registry.get(service_registry.SERVICE_STRATA)
+    if reg_info:
+        service_registry.unregister(service_registry.SERVICE_STRATA)
+        managed = True
     # 清掉外部 PID 探测缓存，避免 status() 紧接着读到停止前的旧状态
     _EXISTING_PID_CACHE = (0.0, [])
     stopped = managed or bool(swept)
@@ -685,9 +701,8 @@ def ensure_running() -> dict:
         _ensure_watchdog()
         return st
     if st.get("loading"):
-        # 已在加载引擎：等待上限 60s
-        deadline = time.monotonic() + START_WAIT_S
-        while time.monotonic() < deadline:
+        # 已在加载引擎：不设硬超时，定时轮询直到就绪
+        while True:
             st = status()
             if st.get("running"):
                 mark_activity()

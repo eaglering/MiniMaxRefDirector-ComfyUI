@@ -32,6 +32,7 @@ from typing import Any
 
 import folder_paths
 
+from . import service_registry
 from .proc_util import build_external_command, parse_extra_args, terminate_process_tree
 
 log = logging.getLogger(__name__)
@@ -140,7 +141,25 @@ def status() -> dict:
     with _LOCK:
         proc, port = _PROC, _PORT
         model, mmproj = _MODEL_BASENAME, _MMPROJ_BASENAME
-    return _status_of(proc, port, model, mmproj)
+    st = _status_of(proc, port, model, mmproj)
+    if st.get("running") or st.get("loading"):
+        return st
+    # 句柄丢失（ComfyUI 重启）：用注册表 PID 判断上次启动的服务是否仍在运行
+    info = service_registry.get(service_registry.SERVICE_LLAMA)
+    if info:
+        pid = int(info.get("pid") or 0)
+        rport = int(info.get("port") or 0) or DEFAULT_PORT
+        if service_registry.pid_alive(pid) and _health_ok(rport):
+            # 恢复端口，让 endpoint()/generate_prompt_with_llama 用对地址（自定义端口）
+            with _LOCK:
+                if not _PROC and not _PORT:
+                    _PORT = rport
+            return {
+                "running": True, "loading": False, "pid": pid,
+                "endpoint": endpoint(rport), "port": rport,
+                "model": str(info.get("model") or ""), "mmproj": str(info.get("mmproj") or ""),
+            }
+    return st
 
 
 def _status_of(proc, port, model, mmproj) -> dict:
@@ -230,13 +249,14 @@ def start(
             False = 用户手动启动（不回收）
         unload_comfy: 是否先卸载 ComfyUI 已加载的显存模型（自动拉起时传 False，
             避免工作流执行中途释放模型导致重载开销）
+        timeout_s: 兼容旧签名，不再作为硬超时——就绪改为定时轮询直到服务启动。
 
     Returns:
         status() 的就绪状态 dict。
 
     Raises:
         ValueError: 路径/模型文件不存在
-        RuntimeError: 启动超时或进程立即退出（附日志尾部）
+        RuntimeError: 进程立即退出（附日志尾部）
     """
     path = (path or "").strip()
     gguf_path = resolve_model_file(gguf_path)
@@ -316,13 +336,27 @@ def start(
         _CTX, _NGL, _THREADS = ctx, ngl, threads
         _EXTRA_ARGS = extra_key
 
-        # /health 轮询就绪；进程提前退出立即报错
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
+        # 登记 PID 到磁盘：ComfyUI 重启后据此判断服务是否仍在运行
+        service_registry.register(
+            service_registry.SERVICE_LLAMA,
+            _PROC.pid,
+            port=port,
+            health_url=endpoint(port) + "/health",
+            endpoint=endpoint(port),
+            model=_MODEL_BASENAME,
+            mmproj=_MMPROJ_BASENAME,
+        )
+
+        # 不设硬超时：定时轮询 /health 直到就绪；仅在进程提前退出时报错。
+        # 这样 himo 任务可"循环请求直到服务启动再往后执行"，大模型冷加载再久也不会
+        # 被硬超时误杀。
+        poll_n = 0
+        while True:
             if _PROC.poll() is not None:
                 _PROC = None
+                service_registry.unregister(service_registry.SERVICE_LLAMA)
                 raise RuntimeError(
-                    f"llama-server 启动失败（进程立即退出，退出码见日志）：\n{tail_log(30)}"
+                    f"llama-server 启动失败（进程退出，退出码见日志）：\n{tail_log(30)}"
                 )
             if _health_ok(port):
                 log.info(
@@ -330,17 +364,14 @@ def start(
                     endpoint(port), _MODEL_BASENAME, _MMPROJ_BASENAME or "无", _PROC.pid,
                 )
                 return _status_of(_PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME)
+            poll_n += 1
+            if poll_n % 30 == 0:  # 每 30s 一条进度日志，避免刷屏
+                log.info("[llama-server] 等待就绪中（pid=%s，已等待约 %ss）", _PROC.pid, poll_n)
             time.sleep(1.0)
-        # 超时：回收进程
-        _terminate(_PROC)
-        _PROC = None
-        raise RuntimeError(
-            f"llama-server 启动超时（{int(timeout_s)}s 内 /health 未就绪）：\n{tail_log(30)}"
-        )
 
 
 def stop() -> dict:
-    """停止 llama-server 并回收进程。"""
+    """停止 llama-server 并回收进程（含注册表 PID 兜底）。"""
     with _LOCK:
         global _PROC, _PORT, _MODEL_BASENAME, _MMPROJ_BASENAME, _CTX, _NGL, _THREADS
         proc = _PROC
@@ -349,13 +380,24 @@ def stop() -> dict:
         _MODEL_BASENAME = ""
         _MMPROJ_BASENAME = ""
         _CTX = _NGL = _THREADS = 0
-    if proc is not None and proc.poll() is None:
+    stopped = False
+    if _alive(proc):
         log.info("[llama-server] 停止（pid=%s）", proc.pid)
         _terminate(proc)
-    elif proc is None:
-        # 兜底：ComfyUI 重启后句柄丢失，但旧 llama-server 进程可能仍在
+        stopped = True
+    # 兜底：ComfyUI 重启后内存句柄丢失，按注册表 PID 回收上次启动的实例
+    info = service_registry.get(service_registry.SERVICE_LLAMA)
+    if info:
+        reg_pid = int(info.get("pid") or 0)
+        if service_registry.pid_alive(reg_pid):
+            log.info("[llama-server] 按注册表 PID 停止（pid=%s）", reg_pid)
+            service_registry.stop_service(service_registry.SERVICE_LLAMA)
+            stopped = True
+        else:
+            service_registry.unregister(service_registry.SERVICE_LLAMA)
+    if not stopped:
         log.info("[llama-server] 无运行中的实例句柄")
-    return {"running": False, "stopped": proc is not None}
+    return {"running": False, "stopped": stopped}
 
 
 def mark_activity() -> None:
@@ -424,9 +466,8 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
         _ensure_watchdog()
         return st
     if st.get("loading"):
-        # 已在加载中：等待就绪，避免 start() 误判"模型变更"而重启
-        deadline = time.monotonic() + HEALTH_TIMEOUT_S
-        while time.monotonic() < deadline:
+        # 已在加载中：不设硬超时，定时轮询直到就绪（避免 start() 误判"模型变更"而重启）
+        while True:
             st = status()
             if st.get("running"):
                 mark_activity()
@@ -435,10 +476,6 @@ def ensure_running(gguf_path: str = "", mmproj_path: str = "") -> dict:
             if not st.get("loading"):
                 break
             time.sleep(1.0)
-        raise RuntimeError(
-            "llama-server 正在加载模型，稍后重试；或直接访问 "
-            + str(st.get("endpoint") or "")
-        )
 
     cfg_ls: dict[str, Any] = {}
     cfg_spa: dict[str, Any] = {}

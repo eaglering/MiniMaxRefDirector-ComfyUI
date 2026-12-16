@@ -643,6 +643,32 @@ export function strataServerLog(lines = 60) {
   return getJSON(`/llm/strata/log?lines=${encodeURIComponent(lines)}`);
 }
 
+// ---------------- ollama 进程管理（配置路径后按需拉起 / 手动启停） ----------------
+
+// 启动 ollama serve（无硬超时，就绪轮询在服务端）→ { running, pid, endpoint, ... }
+export function ollamaServerStart({ path = "", port = 0 } = {}) {
+  return postJSON("/llm/ollama/start", { path, port });
+}
+
+// 停止并回收进程树
+export function ollamaServerStop() {
+  return postJSON("/llm/ollama/stop", {});
+}
+
+// 当前状态 → { running, loading, pid, endpoint, port }
+export function ollamaServerStatus() {
+  return getJSON("/llm/ollama/status");
+}
+
+export function ollamaServerLog(lines = 60) {
+  return getJSON(`/llm/ollama/log?lines=${encodeURIComponent(lines)}`);
+}
+
+// 主动关闭全部已启动服务（llama-server / strata / ollama）
+export function stopAllServices() {
+  return postJSON("/llm/services/stop_all", {});
+}
+
 // 剥离 markdown 围栏并解析 JSON（流水线各步产出统一为 JSON 代码块）
 // 从 start 起找配对闭合括号（跳过字符串字面量）；找不到返回 -1。
 // 用于容忍 JSON 前后的解释文字（如千问回复 JSON 后的「需要我…吗？」尾巴），

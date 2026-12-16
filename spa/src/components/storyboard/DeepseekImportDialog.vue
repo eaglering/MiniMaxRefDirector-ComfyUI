@@ -271,121 +271,115 @@ function close() {
   <el-dialog
     :model-value="modelValue"
     :title="isBridgeSite ? `${siteLabel} 导入 · 选择会话` : `${isLocalEngine ? 'LLM' : (siteLabel || '分镜')} 导入 · 故事正文`"
-    width="560"
+    :width="isBridgeSite ? 1040 : 560"
     append-to-body
     :close-on-click-modal="false"
     class="mrd-dsi-dialog"
     @update:model-value="v => (v ? null : close())"
   >
-    <div class="mrd-dsi-select">
-      <div v-if="isBridgeSite" class="mrd-dsi-toolbar">
-        <el-input v-model="keyword" placeholder="搜索会话标题…" clearable :prefix-icon="'Search'" class="mrd-dsi-search" />
-        <el-button :icon="'Refresh'" :loading="loading" @click="loadSessions">刷新</el-button>
-      </div>
+    <div class="mrd-dsi-select" :class="{ 'mrd-dsi-cols': isBridgeSite }">
+      <!-- 左列：选择会话（仅 web-proxy） -->
+      <div v-if="isBridgeSite" class="mrd-dsi-col-left">
+        <div class="mrd-dsi-toolbar">
+          <el-input v-model="keyword" placeholder="搜索会话标题…" clearable :prefix-icon="'Search'" class="mrd-dsi-search" />
+          <el-button :icon="'Refresh'" :loading="loading" @click="loadSessions">刷新</el-button>
+        </div>
 
-      <el-alert
-        v-if="!isBridgeSite"
-        type="info"
-        :closable="false"
-        show-icon
-        title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：在下方粘贴或读入故事正文，导入后按本地索引逐步调用。"
-        class="mrd-dsi-alert"
-      />
-      <el-alert
-        v-else-if="loadError"
-        type="error"
-        :closable="false"
-        show-icon
-        :title="loadError"
-        class="mrd-dsi-alert"
-      />
-      <el-alert
-        v-else
-        type="info"
-        :closable="false"
-        show-icon
-        class="mrd-dsi-alert"
-        title="选择一个包含你创作构想的会话：导入将在该会话内提取故事大纲，随后每个步骤由你手动执行，成功后自动写入导演台。若已有完整故事文本，在下方粘贴或读入文件即可按本地索引导入。建议控制导入频率。"
-      />
-
-      <!-- 三站统一会话列表（后端拉取：DeepSeek 站内 API；豆包/千问扫描侧栏） -->
-      <div v-if="isBridgeSite" class="mrd-dsi-list">
-        <template v-if="loading">
-          <div v-for="i in 6" :key="i" class="mrd-dsi-skeleton" />
-        </template>
-        <template v-else-if="filtered.length">
-          <button
-            v-for="s in filtered"
-            :key="s.id"
-            type="button"
-            class="mrd-dsi-session"
-            :class="{ selected: s.id === selectedId }"
-            @click="selectedId = s.id"
-          >
-            <span class="mrd-dsi-session-title">{{ s.title || "（无标题会话）" }}</span>
-            <span class="mrd-dsi-session-time">{{ relTime(s.updatedAt) }}</span>
-          </button>
-        </template>
-        <el-empty v-else :description="loadError ? '会话列表加载失败' : '没有匹配的会话'" :image-size="72" />
-      </div>
-
-      <!-- 手动兜底：列表为空或扫描失败时粘贴会话链接 / ID -->
-      <div v-if="isBridgeSite" class="mrd-dsi-manual">
-        <el-input
-          v-model="manualInput"
-          :placeholder="`或手动粘贴 ${siteLabel} 会话链接 / ID（可选，留空且未选列表 = 自动新建会话）`"
-          clearable
+        <el-alert
+          v-if="loadError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="loadError"
+          class="mrd-dsi-alert"
         />
-        <div v-if="manualInput && !manualId" class="mrd-dsi-manual-err">
-          无法从输入中识别会话 ID：请粘贴形如 /chat/&lt;id&gt; 的链接或直接填会话 ID
+        <el-alert
+          v-else
+          type="info"
+          :closable="false"
+          show-icon
+          class="mrd-dsi-alert"
+          title="选择包含你创作构想的会话，或直接在右侧粘贴故事正文。第一步为「分镜规划」，由智能体分析故事并生成可微调的规划表，随后再逐批设计分镜。建议控制导入频率。"
+        />
+
+        <!-- 三站统一会话列表（后端拉取：DeepSeek 站内 API；豆包/千问扫描侧栏） -->
+        <div class="mrd-dsi-list">
+          <template v-if="loading">
+            <div v-for="i in 6" :key="i" class="mrd-dsi-skeleton" />
+          </template>
+          <template v-else-if="filtered.length">
+            <button
+              v-for="s in filtered"
+              :key="s.id"
+              type="button"
+              class="mrd-dsi-session"
+              :class="{ selected: s.id === selectedId }"
+              @click="selectedId = s.id"
+            >
+              <span class="mrd-dsi-session-title">{{ s.title || "（无标题会话）" }}</span>
+              <span class="mrd-dsi-session-time">{{ relTime(s.updatedAt) }}</span>
+            </button>
+          </template>
+          <el-empty v-else :description="loadError ? '会话列表加载失败' : '没有匹配的会话'" :image-size="72" />
+        </div>
+
+        <!-- 手动兜底：列表为空或扫描失败时粘贴会话链接 / ID -->
+        <div class="mrd-dsi-manual">
+          <el-input
+            v-model="manualInput"
+            :placeholder="`或手动粘贴 ${siteLabel} 会话链接 / ID（可选，留空且未选列表 = 自动新建会话）`"
+            clearable
+          />
+          <div v-if="manualInput && !manualId" class="mrd-dsi-manual-err">
+            无法从输入中识别会话 ID：请粘贴形如 /chat/&lt;id&gt; 的链接或直接填会话 ID
+          </div>
         </div>
       </div>
 
-      <!-- 故事正文模式：正文保存在本地并按步骤构建最小上下文包 -->
-      <div class="mrd-dsi-story">
-        <div class="mrd-dsi-story-head">
-          <span class="mrd-dsi-story-title">故事正文{{ isBridgeSite ? "（可选）" : "（必填）" }}</span>
-          <span class="mrd-dsi-story-hint">
-            {{ isBridgeSite
-              ? "填入后建立本地故事索引，分镜 / 主体 / 音频 / H3 按引用读取原文片段；不填正文时仍从所选会话拉取全文。"
-              : "服务端 LLM 模式：正文保存在本地，后续步骤按最小上下文包调用模型。" }}
-          </span>
-        </div>
-        <el-input
-          v-model="storyText"
-          type="textarea"
-          :rows="4"
-          :placeholder="`粘贴整本故事书全文，或点右侧按钮读取 txt / md 文件…`"
+      <!-- 右列：故事正文（web-proxy 时与左列并排；非 proxy 时独占整行） -->
+      <div class="mrd-dsi-col-right">
+        <el-alert
+          v-if="!isBridgeSite"
+          type="info"
+          :closable="false"
+          show-icon
+          title="当前选择服务端 LLM 模式（llama-server / Strata / API / Ollama）：在下方粘贴或读入故事正文，导入后由「分镜规划」分析并逐批设计分镜。"
+          class="mrd-dsi-alert"
         />
-        <div class="mrd-dsi-story-actions">
-          <input
-            ref="storyFileRef"
-            type="file"
-            accept=".txt,.md,.markdown,text/plain"
-            style="display: none"
-            @change="onStoryFile"
+        <!-- 故事正文模式：正文保存在本地并按步骤构建最小上下文包 -->
+        <div class="mrd-dsi-story">
+          <div class="mrd-dsi-story-head">
+            <span class="mrd-dsi-story-title">故事正文{{ isBridgeSite ? "（可选）" : "（必填）" }}</span>
+            <span class="mrd-dsi-story-hint">
+              {{ isBridgeSite
+                ? "填入后建立本地故事索引，分镜规划 / 设计 / 主体 / 音频 / H3 按引用读取原文片段；不填正文时仍从所选会话拉取全文。"
+                : "服务端 LLM 模式：正文保存在本地，后续步骤按最小上下文包调用模型。" }}
+            </span>
+          </div>
+          <el-input
+            v-model="storyText"
+            type="textarea"
+            :rows="8"
+            :placeholder="`粘贴整本故事书全文，或点下方按钮读取 txt / md 文件…`"
           />
-          <el-button size="small" @click="storyFileRef?.click()">读取 txt / md</el-button>
-          <el-button v-if="storyText" size="small" text type="danger" @click="storyText = ''">清空</el-button>
-          <el-switch
-            v-model="compactImport"
-            size="small"
-            active-text="长文优化"
-            inactive-text="旧模式"
-            title="长文优化：本地索引 + 每步最小上下文包"
-          />
-          <el-select v-model="chunkSize" size="small" class="mrd-dsi-story-control" title="故事分块大小">
-            <el-option v-for="n in CHUNK_OPTIONS" :key="n" :value="n" :label="`块 ${n}`" />
-          </el-select>
-          <el-select v-model="shotsPerBatch" size="small" class="mrd-dsi-story-control" title="每批最多镜头数">
-            <el-option v-for="n in SHOT_BATCH_OPTIONS" :key="n" :value="n" :label="`≤${n}镜/批`" />
-          </el-select>
-          <el-select v-model="maxTokens" size="small" class="mrd-dsi-story-control" title="单次输出上限（仅服务端 LLM 生效）">
-            <el-option v-for="n in MAX_TOKEN_OPTIONS" :key="n" :value="n" :label="`${n} tokens`" />
-          </el-select>
-          <span class="mrd-dsi-story-meta">
-            {{ storyText.length }} 字<template v-if="storyChunkCount"> · {{ compactImport ? `预计索引 ${storyChunkCount} 片` : `预计注入 ${storyChunkCount} 条消息` }}<template v-if="storyChunkCount > 15 && !compactImport">（较多，请耐心等待）</template></template>
-          </span>
+          <div class="mrd-dsi-story-actions">
+            <input
+              ref="storyFileRef"
+              type="file"
+              accept=".txt,.md,.markdown,text/plain"
+              style="display: none"
+              @change="onStoryFile"
+            />
+            <el-button size="small" @click="storyFileRef?.click()">读取 txt / md</el-button>
+            <el-button v-if="storyText" size="small" text type="danger" @click="storyText = ''">清空</el-button>
+            <span class="mrd-dsi-story-meta" title="策略3：分镜数与分批由智能体规划，无需手选">分镜数/分批：智能体自动规划</span>
+            <el-select v-model="maxTokens" size="small" class="mrd-dsi-story-control" title="单次输出上限（仅服务端 LLM 生效）">
+              <el-option v-for="n in MAX_TOKEN_OPTIONS" :key="n" :value="n" :label="`${n} tokens`" />
+            </el-select>
+            <span class="mrd-dsi-story-meta">
+              {{ storyText.length }} 字<template v-if="storyChunkCount"> · 预计索引 {{ storyChunkCount }} 片</template>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -413,6 +407,11 @@ function close() {
 
 <style scoped>
 .mrd-dsi-select { display: flex; flex-direction: column; gap: 12px; }
+.mrd-dsi-select.mrd-dsi-cols { flex-direction: row; align-items: stretch; gap: 14px; }
+.mrd-dsi-col-left, .mrd-dsi-col-right { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.mrd-dsi-cols .mrd-dsi-col-left { flex: 0 0 44%; }
+.mrd-dsi-cols .mrd-dsi-col-right { flex: 1 1 56%; }
+.mrd-dsi-cols .mrd-dsi-story { flex: 1; }
 .mrd-dsi-toolbar { display: flex; gap: 8px; }
 .mrd-dsi-search { flex: 1; }
 .mrd-dsi-alert { border-radius: 8px; }
