@@ -5,7 +5,7 @@
 // - 导入步骤能力与原弹窗完全一致（proxy 网页桥接 / 服务端 generateText）
 // - 执行成功经 setImportSyncHandler 注册的回调写入导演台（Storyboard.vue 注册）
 // - 发送提示词与回复镜像进 Himo 会话（站点正文块，不含思考）；全局提示词由配置决定展示
-import { reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
 import { useHimo } from "../stores/himo.js";
@@ -43,6 +43,7 @@ const runError = ref("");
 const stateRef = ref(null); // ImportState（站点会话 / 大纲 / 分镜缓存）
 const tokenRef = ref(null);
 const storyboardSynced = ref(false);
+const storyboardFailures = ref([]); // 分镜逐批失败记录 [{batch_index, label, error}]
 export const autoRunning = ref(false);
 const autoCancelled = ref(false);
 const elapsed = ref(0);
@@ -54,6 +55,11 @@ const recoveringLast = ref(false);
 // H3 回复解析失败决策对话框（HimoTaskList 渲染）
 const h3Fail = reactive({ visible: false, info: null, resolve: null });
 export const planTableVisible = ref(false); // 策略3：规划完成后弹出可微调表格
+// 规划表已生成但尚未确认：用于任务行显示「处理规划表」入口（稍后再说后仍可 reopen）
+const planPending = computed(() => {
+  const s = stateRef.value;
+  return !!(s && (s.planBatches || []).length && !s.planReady);
+});
 
 // 统一任务配置（由 configureImport 设置）
 const config = reactive({
@@ -81,6 +87,84 @@ let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
 
 export function setImportSyncHandler(fn) {
   onSync = typeof fn === "function" ? fn : null;
+}
+
+// ---- 每会话任务快照：切 tab 时保存当前会话、恢复目标会话，避免多会话数据串台 ----
+// 快照只存内存，不进 localStorage（含函数引用/AbortController，且任务态不适合持久化）
+const sessionSnapshots = new Map(); // sessionId → snapshot
+
+function captureSnapshot(id) {
+  if (!id) return;
+  sessionSnapshots.set(String(id), {
+    config: { ...config },
+    stepState: { ...stepState },
+    taskDocs: { ...taskDocs },
+    taskSelectedDocs: { ...taskSelectedDocs },
+    logs: logs.value.slice(),
+    runError: runError.value,
+    state: stateRef.value,
+    token: tokenRef.value,
+    storyboardSynced: storyboardSynced.value,
+    storyboardFailures: storyboardFailures.value.slice(),
+    autoRunning: autoRunning.value,
+    autoCancelled: autoCancelled.value,
+    elapsed: elapsed.value,
+    stageText: stageText.value,
+    debugTail: debugTail.value.slice(),
+    lastAttempt: lastAttempt.value ? { ...lastAttempt.value } : null,
+    recoveringLast: recoveringLast.value,
+    promptImporting: promptImporting.value,
+    h3Fail: { visible: h3Fail.visible, info: h3Fail.info, resolve: h3Fail.resolve },
+    planTableVisible: planTableVisible.value,
+  });
+}
+
+function restoreSnapshot(id) {
+  resetRun(); // 清空为默认态（不动 config 字段本身）
+  config.himoSessionId = String(id || "");
+  planTableVisible.value = false;
+  h3Fail.visible = false;
+  h3Fail.info = null;
+  h3Fail.resolve = null;
+  const snap = sessionSnapshots.get(String(id));
+  if (!snap) return; // 该会话没跑过任务 → 保持空任务列表
+  Object.assign(config, snap.config);
+  config.himoSessionId = String(id || ""); // 防止旧快照覆盖当前绑定
+  Object.assign(stepState, snap.stepState);
+  Object.assign(taskDocs, snap.taskDocs);
+  Object.assign(taskSelectedDocs, snap.taskSelectedDocs);
+  logs.value = snap.logs.slice();
+  runError.value = snap.runError;
+  stateRef.value = snap.state;
+  tokenRef.value = snap.token;
+  storyboardSynced.value = snap.storyboardSynced;
+  storyboardFailures.value = snap.storyboardFailures.slice();
+  autoRunning.value = snap.autoRunning;
+  autoCancelled.value = snap.autoCancelled;
+  elapsed.value = snap.elapsed;
+  stageText.value = snap.stageText;
+  debugTail.value = snap.debugTail.slice();
+  lastAttempt.value = snap.lastAttempt ? { ...snap.lastAttempt } : null;
+  recoveringLast.value = snap.recoveringLast;
+  promptImporting.value = snap.promptImporting;
+  h3Fail.visible = snap.h3Fail.visible;
+  h3Fail.info = snap.h3Fail.info;
+  h3Fail.resolve = snap.h3Fail.resolve;
+  planTableVisible.value = snap.planTableVisible;
+}
+
+let activeSwitchWatchRegistered = false;
+function ensureActiveSwitchWatch() {
+  if (activeSwitchWatchRegistered) return;
+  activeSwitchWatchRegistered = true;
+  const himo = useHimo();
+  watch(() => himo.activeId, (newId, oldId) => {
+    if (!newId || newId === oldId) return;
+    // 当前控制器绑定的会话就是离开的 tab → 保存它的任务态
+    if (oldId === config.himoSessionId) captureSnapshot(oldId);
+    // 进入的 tab 若不是刚配置好的绑定会话，则恢复它自己的任务态
+    if (newId !== config.himoSessionId) restoreSnapshot(newId);
+  });
 }
 // 每个 task 的技能文档多选：点击切换，再次点击同一文档则取消该项
 export function selectTaskDoc(key, id) {
@@ -122,6 +206,15 @@ export function confirmPlan(edited) {
 }
 export function closePlanTable() {
   planTableVisible.value = false;
+}
+// 「稍后再说」后重新打开规划表：规划结果仍在 ImportState，确认前随时可处理
+export function openPlanTable() {
+  const s = stateRef.value;
+  if (!s || !(s.planBatches || []).length) {
+    ElMessage.info("暂无可处理的分镜规划表，请先执行「分镜规划」");
+    return;
+  }
+  planTableVisible.value = true;
 }
 
 // {{key}} 占位符替换（命中替换，未提供清空）
@@ -351,6 +444,9 @@ export function configureImport({
   onBringBack = null, onShotH3 = null, title = "", kind = "", modeLocked = true,
   compactImport = true, chunkSize = 4000, maxShotsPerBatch = 3, maxTokens = 32768,
 } = {}) {
+  // 切 tab 后任务态按会话隔离：先保存上一次绑定会话的任务态，再重置为本次任务
+  ensureActiveSwitchWatch();
+  captureSnapshot(config.himoSessionId);
   // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
   // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
   const explicitMode = LLM_MODES.some((m) => m.value === mode) ? String(mode) : "";
@@ -451,11 +547,13 @@ function resetRun() {
   for (const k of Object.keys(stepState)) delete stepState[k];
   for (const k of Object.keys(taskDocs)) delete taskDocs[k];
   for (const k of Object.keys(taskSelectedDocs)) delete taskSelectedDocs[k];
+  config.taskList = []; // 避免切到未配置任务的 tab 时残留上一个会话的步骤
   logs.value = [];
   runError.value = "";
   debugTail.value = [];
   runningStep.value = "";
   storyboardSynced.value = false;
+  storyboardFailures.value = [];
   stateRef.value = null;
   autoRunning.value = false;
   autoCancelled.value = false;
@@ -787,14 +885,40 @@ async function execStep(step) {
       && !(state.compactImport && key === "storyboard"),
   };
   startElapsed();
+  // 分镜逐批即时写入导演台回调：只追加本批新镜头，避免全部成功后才一次性写
+  const onBatchSync = key === "storyboard" && state.compactImport && onSync
+    ? (newShots) => onSync({ type: "storyboard", segments: newShots.map((s) => ({ ...s })), global_prompt: "" })
+    : null;
+  const retryIndices = key === "storyboard" && Array.isArray(state.storyboardFailures)
+    ? state.storyboardFailures.map((f) => f.batch_index).filter((n) => Number.isFinite(n))
+    : [];
   try {
-    const result = await STEP_RUNNERS[key](state, { token, onLog: addLog, askH3Fail });
+    const result = await STEP_RUNNERS[key](state, { token, onLog: addLog, askH3Fail, onBatchSync, retryIndices });
     lastAttempt.value = null;
+    // 分镜失败批次记录 → UI 展示「重试失败批次」
+    if (key === "storyboard") storyboardFailures.value = (state.storyboardFailures || []).slice();
     st.status = "done";
     st.synced = false;
     st.summary = summarize(key, result);
-    // 执行成功即自动写入导演台（大纲仅缓存，作为后续步骤输入）
-    await autoSync(key, step);
+    // 分镜逐批已写入导演台：这里只补齐全局提示词并标记，避免整批重复追加
+    if (key === "storyboard" && state.compactImport && onBatchSync) {
+      const gp = String(state.globalPrompt || "").trim();
+      if (gp && onSync) onSync({ type: "storyboard", segments: [], global_prompt: gp });
+      if (onSync) {
+        stepOf(key).synced = true;
+        storyboardSynced.value = true;
+        stepOf("firstframe").synced = false;
+      }
+      if (storyboardFailures.value.length) {
+        addLog("warn", `分镜部分完成：${storyboardFailures.value.length} 批失败，可点「重试失败批次」继续`);
+      } else {
+        addLog("success", `「${step.label}」已自动写入导演台`);
+      }
+      st.summary = `${(result || []).length} 个镜头${storyboardFailures.value.length ? ` · ${storyboardFailures.value.length} 批失败` : ""}`;
+    } else {
+      // 执行成功即自动写入导演台（大纲仅缓存，作为后续步骤输入）
+      await autoSync(key, step);
+    }
   } catch (e) {
     st.status = "error";
     runError.value = e.message || String(e);
@@ -970,6 +1094,15 @@ async function cancelRun() {
   await cancelStep();
 }
 
+// 重试分镜失败批次：复用常规执行入口，runner 会按 storyboardFailures 只重跑失败批
+async function retryStoryboard() {
+  if (!stateRef.value || !storyboardFailures.value.length) return;
+  const step = (config.taskList || []).find((t) => t.key === "storyboard");
+  if (!step) return;
+  addLog("info", `重试 ${storyboardFailures.value.length} 个失败批次…`);
+  await runStep(step);
+}
+
 function stepBadge(st) {
   if (st.status === "running") return { text: "执行中", cls: "running" };
   if (st.status === "error") return { text: "失败", cls: "error" };
@@ -1006,13 +1139,13 @@ function hhmmss(ts) {
 
 export {
   // 状态
-  stepState, logs, runningStep, runError, storyboardSynced,
+  stepState, logs, runningStep, runError, storyboardSynced, storyboardFailures,
   autoCancelled, elapsed, stageText, debugTail, h3Fail, promptImporting,
-  lastAttempt, recoveringLast, taskDocs, taskSelectedDocs,
+  lastAttempt, recoveringLast, taskDocs, taskSelectedDocs, planPending,
   config as importConfig,
   // 步骤
   IMPORT_STEPS, canRun, runHint, runStep, runAllSteps, cancelRun, recoverLastOutput,
-  cleanupSessions, stepBadge, stepLabel, stepHint, hhmmss,
+  retryStoryboard, cleanupSessions, stepBadge, stepLabel, stepHint, hhmmss,
   // H3 失败决策
   askH3Fail, h3FailDecide, h3FailClosed,
 };

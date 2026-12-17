@@ -215,10 +215,26 @@ export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
   ].join("\n");
 }
 
+/** 把一段原文切成 count 份互斥子片段：优先按句子边界，不足则按字符均分 */
+function splitParagraphForBeats(para, count) {
+  if (count <= 1) return [para];
+  const sentences = String(para || "")
+    .split(/(?<=[。！？!?；;])\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length >= count) {
+    const per = Math.ceil(sentences.length / count);
+    return Array.from({ length: count }, (_, i) => sentences.slice(i * per, (i + 1) * per).join(""));
+  }
+  const text = String(para || "");
+  const size = Math.max(1, Math.ceil(text.length / count));
+  return Array.from({ length: count }, (_, i) => text.slice(i * size, (i + 1) * size).trim()).filter(Boolean);
+}
+
 /**
  * P0：按 source_ref 顺序把片段原文切成「每镜一段」的互斥片段。
- * 规划阶段不再把整段原文重复填进每个 batch 的 source_text；每段原文按故事顺序
- * 只归属一个镜，再由镜的批次归属决定 batch 的 source_text，从根上杜绝重复下发。
+ * 镜数多于段落数时拆分长段落继续向后分配，绝不回绕到第 1 段（旧实现用
+ * next % paras.length，导致 4 段原文时第 5 镜重复第 1 镜、之后每 4 镜循环）。
  * 纯函数：不修改入参。
  */
 export function assignBeatSources(chunkText, beatPlan) {
@@ -227,16 +243,34 @@ export function assignBeatSources(chunkText, beatPlan) {
     .map((s) => s.trim())
     .filter(Boolean);
   const beats = Array.isArray(beatPlan) ? beatPlan : [];
-  if (!paras.length) return beats.map((b) => ({ ...b, source_text: "" }));
+  if (!paras.length || !beats.length) return beats.map((b) => ({ ...(b || {}), source_text: "" }));
+
+  // 先按 source_ref 单调分配到段落索引；越界时钳到最后一段，绝不回绕
+  const assigned = [];
   let next = 0;
-  return beats.map((b) => {
-    const ref = Number(b.source_ref);
+  for (const b of beats) {
+    const ref = Number(b?.source_ref);
     let idx = Number.isInteger(ref) && ref >= 0 && ref < paras.length ? ref : next;
-    if (idx < next) idx = next;                         // 顺序独占：不回头占用已分配段落
-    if (idx >= paras.length) idx = next % paras.length; // 越界兜底（镜数多于段落时回绕）
+    if (idx < next) idx = next;                                // 顺序独占：不回头占用已分配段落
+    if (idx >= paras.length) idx = Math.min(next, paras.length - 1); // 钳位，不取模回绕
+    assigned.push(idx);
     next = Math.min(idx + 1, paras.length);
-    return { ...b, source_text: paras[idx] };
+  }
+
+  // 同一段落被多个镜引用时，按句子/字符拆成互斥子片段，保证每镜的原文不同
+  const groups = new Map();
+  assigned.forEach((paraIdx, i) => {
+    if (!groups.has(paraIdx)) groups.set(paraIdx, []);
+    groups.get(paraIdx).push(i);
   });
+  const result = beats.map((b) => ({ ...(b || {}), source_text: "" }));
+  for (const [paraIdx, indices] of groups) {
+    const pieces = splitParagraphForBeats(paras[paraIdx], indices.length);
+    indices.forEach((idx, j) => {
+      result[idx].source_text = pieces[j] || pieces[pieces.length - 1] || paras[paraIdx];
+    });
+  }
+  return result;
 }
 
 /** 执行阶段：按规划好的某一批构造分镜设计输入（纯函数，不依赖旧的按字数分片前缀） */
@@ -247,7 +281,7 @@ export function buildStoryboardPacketFromPlan(state, batch) {
   // P2：通用镜头/台词/扩写/音频规则全部由 sbTpl（storyboard-design）与所选技能文档提供，
   // 这里只保留策略3 特有约束（本批精确镜数、原文引用），避免同一套规则重复下发。
   const prefix = [
-    `本批需输出恰好 ${beatCount} 个镜头，对应上面 ${beatCount} 个情节点，逐字保留原文台词与字幕；只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。`,
+    `本批需输出恰好 ${beatCount} 个镜头，与下面【情节点 1】~【情节点 ${beatCount}】一一对应：第 k 个 segment 只能依据第 k 个情节点生成，禁止把不同情节点写成相同提示词，禁止复用上一镜的用户提示词。逐字保留原文台词与字幕；只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。`,
     `每个 segment 的 source_refs 用本批编号，例如 [{"chunkIndex":${Number(batch?.batch_index) || 1}}]。`,
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,
@@ -314,13 +348,13 @@ export function applyPlanEdits(state, edited) {
   const batches = (Array.isArray(edited?.batches) ? edited.batches : []).map((bt, i) => {
     const beat_indices = (Array.isArray(bt.beat_indices) ? bt.beat_indices : [])
       .map(Number).filter((n) => n >= 1 && n <= beatPlan.length);
-    const seen = new Set();
     const parts = [];
-    for (const n of beat_indices) {
-      const s = slices[n - 1];
-      if (s && !seen.has(s)) { seen.add(s); parts.push(s); }
-    }
-    const source_text = parts.join("\n");
+    beat_indices.forEach((n, j) => {
+      const s = String(slices[n - 1] || "").trim();
+      const event = String(beatPlan[n - 1]?.event || "");
+      if (s) parts.push(`【情节点 ${j + 1}｜beat ${n}${event ? `：${event}` : ""}】\n${s}`);
+    });
+    const source_text = parts.join("\n\n");
     return {
       batch_index: i + 1,
       beat_indices,

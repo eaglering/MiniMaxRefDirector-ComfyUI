@@ -13,6 +13,7 @@ import {
   importConfig, stepState, taskDocs, taskSelectedDocs, selectTaskDoc,
   runningStep, runError, autoRunning, elapsed, stageText, debugTail, logs,
   lastAttempt, recoveringLast, recoverLastOutput,
+  storyboardFailures, retryStoryboard, planPending, openPlanTable,
   canRun, runHint, runStep, runAllSteps, cancelRun, cleanupSessions,
   stepBadge, hhmmss,
   h3Fail, h3FailDecide,
@@ -64,7 +65,7 @@ function skillLabel(key) {
 </script>
 
 <template>
-  <div v-if="session && (session.kind === 'import' || session.kind === 'generate')" class="mrd-himo-tasks">
+  <div v-if="session && (session.kind === 'import' || session.kind === 'generate') && steps.length" class="mrd-himo-tasks">
     <!-- 头部：收起/展开 + Task List x/y + （导入）批量操作 -->
     <div class="mrd-himo-tasks-head">
       <button type="button" class="mrd-himo-tasks-toggle" @click="collapsed = !collapsed">
@@ -140,6 +141,13 @@ function skillLabel(key) {
           <!-- <span class="mrd-himo-task-badge" :class="st.badge.cls">{{ st.badge.text }}</span> -->
           <el-button type="primary" link class="mrd-himo-task-run" :loading="st.status === 'running'" :disabled="!st.canRun" @click="st.run()">执行</el-button>
         </template>
+        <!-- 规划已生成但尚未确认：plan 步骤完成后 status=done，必须放在上面的 v-if 之外 -->
+        <el-button
+          v-if="st.key === 'plan' && planPending && !runningStep && !autoRunning"
+          type="warning" link class="mrd-himo-task-run"
+          title="重新打开规划表微调并确认（稍后再说后可从这里继续）"
+          @click="openPlanTable"
+        >处理规划表</el-button>
       </div>
     </div>
 
@@ -149,6 +157,27 @@ function skillLabel(key) {
         已用时 {{ elapsed }}s<template v-if="stageText"> · {{ stageText }}</template>
       </div>
       <el-alert v-if="runError" type="error" :closable="false" show-icon :title="runError" class="mrd-himo-tasks-alert" />
+      <el-alert
+        v-if="storyboardFailures.length && !runError"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="mrd-himo-tasks-alert"
+        title="分镜部分批次失败，其余已写入导演台"
+      >
+        <template #default>
+          <div class="mrd-himo-task-fail-reason">
+            失败批次：{{ storyboardFailures.map((f) => f.label || f.batch_index).join('、') }}
+          </div>
+          <div class="mrd-himo-task-fail-actions">
+            <el-button
+              size="small" type="warning" plain
+              :disabled="!!runningStep || autoRunning"
+              @click="retryStoryboard"
+            >重试失败批次（{{ storyboardFailures.length }}）</el-button>
+          </div>
+        </template>
+      </el-alert>
       <details v-if="logs.length" class="mrd-himo-tasks-log">
         <summary>执行日志（{{ logs.length }} 条，已同步到对话）</summary>
         <div class="mrd-himo-tasks-logbody">

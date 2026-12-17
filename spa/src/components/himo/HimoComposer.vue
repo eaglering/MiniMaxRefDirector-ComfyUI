@@ -1,7 +1,7 @@
 <script setup>
 // 输入区：左下角 Auto（LLM 设置切换，只作用当前会话）+ skills（技能选择），
 // 右下角"全局提示词"勾选 + 发送按钮
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { fetchSkillEnhances } from "../../api/client.js";
 import { useHimo } from "../../stores/himo.js";
@@ -19,14 +19,39 @@ const ws = useWorkspace();
 
 const input = ref("");
 const sending = computed(() => !!props.session?.busy);
+// 本地消息过长也预判为不可用（刷新后站点历史不可见，避免再次发出必然失败的请求）
+const contextTooLarge = computed(() => {
+  const msgs = props.session?.messages || [];
+  let total = 0;
+  for (const m of msgs) total += String(m?.fullText || m?.text || "").length;
+  return total > 200000;
+});
+const inputDisabled = computed(() => !props.session || sending.value || !!props.session.sendBlocked || contextTooLarge.value);
+const blockReason = computed(() => {
+  if (props.session?.sendBlocked) return props.session.sendBlockReason || "会话上下文已超出模型上限";
+  if (contextTooLarge.value) return "本会话消息过长，可能超出模型上下文，请新建会话";
+  return "";
+});
+let switchingSession = false; // 切会话恢复草稿时，避免 watchdog 把值写回旧会话
+
+// 输入内容按会话持久化：切 tab 后草稿保存在 session.draft，切回来继续展示
+watch(input, (v) => {
+  if (switchingSession || !props.session) return;
+  props.session.draft = v;
+  ws.markDirty();
+});
 
 // 待发送任务预填：新建的功能入口会话（增强/生成）把 initialTask.prompt 原样
 // 放进输入框（不加任何包裹提示词），用户点击「发送」才发给 LLM
 watch(
   () => props.session?.id,
   () => {
+    switchingSession = true;
     const s = props.session;
-    input.value = (s?.initialTask?.prompt && !s.taskSent) ? String(s.initialTask.prompt) : "";
+    input.value = (s?.initialTask?.prompt && !s.taskSent)
+      ? String(s.initialTask.prompt)
+      : String(s?.draft || "");
+    nextTick(() => { switchingSession = false; });
   },
   { immediate: true }
 );
@@ -123,7 +148,7 @@ const selectedSkillName = computed(() => {
 
 // ---- 发送 ----
 async function send() {
-  if (!props.session || sending.value) return;
+  if (!props.session || sending.value || inputDisabled.value) return;
   if (skillRequiredMissing.value) {
     ElMessage.warning("本会话技能必选：请先选择一个技能");
     return;
@@ -157,13 +182,19 @@ function onKeydown(e) {
         border
       />
     </div>
+    <el-alert
+      v-if="blockReason"
+      type="warning" :closable="false" show-icon class="mrd-himo-block-alert"
+      title="该会话已禁用发送"
+      :description="`${blockReason}。请点右上「+」新建会话。`"
+    />
     <div class="mrd-himo-input-area">
       <el-input
         v-model="input"
         type="textarea"
         class="mrd-himo-input"
-        :placeholder="session ? '输入消息…（选技能后可直接发送；Enter 发送，Shift+Enter 换行）' : '先新增或选择一个会话'"
-        :disabled="!session"
+        :placeholder="blockReason ? '会话上下文超限，输入已禁用；请新建会话' : (session ? '输入消息…（选技能后可直接发送；Enter 发送，Shift+Enter 换行）' : '先新增或选择一个会话')"
+        :disabled="inputDisabled"
         rows="3"
         @keydown="onKeydown"
       />
@@ -232,8 +263,8 @@ function onKeydown(e) {
             type="primary"
             :loading="sending"
             :icon="Promotion"
-            :disabled="!session || sending || (!input.trim() && !selectedIds.length) || skillRequiredMissing"
-            :title="skillRequiredMissing ? '技能必选：请先选择一个技能' : '输入消息，或仅选择技能后发送'"
+            :disabled="!session || sending || inputDisabled || (!input.trim() && !selectedIds.length) || skillRequiredMissing"
+            :title="blockReason ? '会话上下文超限，发送已禁用' : (skillRequiredMissing ? '技能必选：请先选择一个技能' : '输入消息，或仅选择技能后发送')"
             @click="send"
           ></el-button>
         </div>
@@ -245,6 +276,8 @@ function onKeydown(e) {
 <style scoped>
 .mrd-himo-composer { display: flex; flex-direction: column; gap: 6px; margin: 0 12px 12px; padding: 4px; background: #242629; border-radius: 10px; }
 .mrd-himo-cfgline { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
+.mrd-himo-block-alert { padding: 4px 8px; }
+.mrd-himo-block-alert :deep(.el-alert__description) { font-size: 11px; }
 .mrd-himo-mode-tag {
   font-size: 10.5px;
   padding: 1px 8px;

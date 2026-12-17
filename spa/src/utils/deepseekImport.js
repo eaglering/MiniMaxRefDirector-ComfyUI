@@ -211,6 +211,9 @@ export function createImportState(opts = {}) {
     createdSessions: [],   // 本次导入新建的会话 id（「清理会话」按钮统一删除）
     storyboardChatId: "",  // 分镜设计新建/复用的会话（后续步骤复用）
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
+    // 分镜逐批执行：成功批次缓存（batch_index → shots）+ 失败批次，用于断点续跑/重试
+    storyboardDone: {},
+    storyboardFailures: [], // [{batch_index, label, error}]
     // 策略3：智能分镜规划状态
     planChatId: "",        // 规划阶段当前会话
     planReady: false,      // 规划表是否已确认（storyboard 前置条件）
@@ -430,13 +433,14 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
     }
     for (const bt of plan.batches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
-      const seen = new Set();
+      // 每个 beat 的原文按序号单独列出，不再按字符串去重 —— 相同的短句也可能属于不同镜头
       const parts = [];
-      for (const bi of beat_indices) {
-        const s = state.beatPlan.find((x) => x.index === bi)?.source_text || "";
-        if (s && !seen.has(s)) { seen.add(s); parts.push(s); }
-      }
-      const source_text = parts.join("\n");
+      beat_indices.forEach((bi, j) => {
+        const beat = state.beatPlan.find((x) => x.index === bi);
+        const s = String(beat?.source_text || "").trim();
+        if (s) parts.push(`【情节点 ${j + 1}｜beat ${bi}${beat?.event ? `：${beat.event}` : ""}】\n${s}`);
+      });
+      const source_text = parts.join("\n\n");
       state.planBatches.push({
         batch_index: state.planBatches.length + 1,
         beat_indices,
@@ -472,6 +476,10 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
 /** 供 UI 调用：应用用户微调并确认规划 */
 export function confirmBeatPlan(state, edited) {
   if (edited) applyPlanEdits(state, edited);
+  // 每次确认规划表都重置分镜续跑缓存：确认是重新执行分镜的入口，
+  // 避免按 batch_index 复用修复前生成的重复镜头
+  state.storyboardDone = {};
+  state.storyboardFailures = [];
   if (!state.planBatches?.length) throw new Error("规划表为空，请先执行分镜规划");
   state.planReady = true;
   return state.planMeta;
@@ -663,7 +671,7 @@ function finishOutline(state, outline, onLog) {
   return outline;
 }
 
-async function runStoryboardCompact(state, { token, onLog }) {
+async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, retryIndices = [] }) {
   if (!state.storyText) throw new Error("请先执行「分镜规划」步骤");
   // 策略3：分镜规划是唯一入口，必须先执行并确认规划表，不降级为按字数分片
   if (!state.planReady || !Array.isArray(state.planBatches) || !state.planBatches.length) {
@@ -672,49 +680,96 @@ async function runStoryboardCompact(state, { token, onLog }) {
   checkCancelled(token);
   const sbTpl = await loadSkill("storyboard-design");
   const packets = state.planBatches.map((bt) => buildStoryboardPacketFromPlan(state, bt));
-  onLog("info", `分镜设计：按规划表 ${packets.length} 批生成（每批镜头数由规划决定）…`);
+  // 断点续跑：每批成功结果按 batch_index 缓存，重跑/重试时复用，避免重复请求与重复写入
+  if (!state.storyboardDone || typeof state.storyboardDone !== "object" || Array.isArray(state.storyboardDone)) {
+    state.storyboardDone = {};
+  }
+  const done = state.storyboardDone;
+  const force = new Set((Array.isArray(retryIndices) ? retryIndices : []).map(Number));
   const collected = [];
-  let globalPrompt = "";
+  const failures = [];
+  let globalPrompt = String(state.globalPrompt || "");
+  onLog("info", `分镜设计：按规划表 ${packets.length} 批生成（每批镜头数由规划决定）${force.size ? `，重试 ${force.size} 批` : ""}…`);
+
   for (let i = 0; i < packets.length; i += 1) {
     checkCancelled(token);
-    if (i > 0) await humanGap(2, 5);
     const packet = packets[i];
+    const key = String(packet.chunkIndex);
+    // 已成功的批次直接复用，不重复请求、不重复写入导演台
+    if (!force.has(packet.chunkIndex) && Array.isArray(done[key])) {
+      collected.push(...done[key]);
+      continue;
+    }
+    if (i > 0) await humanGap(2, 5);
     const prompt = fillTemplate(sbTpl, {
       input: packet.prompt,
       timeline_digest: state.timelineDigest,
       frame_rate: state.frameRate,
     });
-    const resp = await askCompactJson(state, {
-      prompt,
-      what: `分镜设计 ${packet.label}`,
-      onLog,
-      stepKey: "storyboard",
-    });
-    const shots = Array.isArray(resp.json?.segments) && resp.json.segments.length
-      ? resp.json.segments
-      : (Array.isArray(resp.json) ? resp.json : null);
-    if (!shots) throw new Error(`分镜提取失败：${packet.label} 返回 JSON 缺少 segments 数组`);
-    collected.push(...normalizeStoryboardShots(shots, packet.chunkIndex));
+    // 批级重试：单批 JSON 解析失败 / 缺 segments 时最多重试 3 次，不中断整批任务
+    let shots = null;
+    let resp = null;
+    let lastErr = "";
+    for (let attempt = 0; attempt < 3 && !shots; attempt += 1) {
+      try {
+        resp = await askCompactJson(state, {
+          prompt,
+          what: `分镜设计 ${packet.label}`,
+          onLog,
+          stepKey: "storyboard",
+        });
+        shots = Array.isArray(resp.json?.segments) && resp.json.segments.length
+          ? resp.json.segments
+          : (Array.isArray(resp.json) ? resp.json : null);
+        if (!shots) lastErr = "返回 JSON 缺少 segments 数组";
+      } catch (e) {
+        lastErr = e?.message || String(e);
+      }
+      if (!shots && attempt < 2) {
+        onLog("warn", `${packet.label} 第 ${attempt + 1} 次失败（${lastErr}），重试…`);
+        await humanGap(2, 5);
+      }
+    }
+    if (!shots) {
+      // fail-soft：记录失败批次并继续后续批次，不让一批拖垮整次任务
+      failures.push({ batch_index: packet.chunkIndex, label: packet.label, error: lastErr });
+      delete done[key];
+      state.storyboardFailures = failures.slice();
+      onLog("error", `${packet.label} 分镜失败（已重试 3 次）：${lastErr}`);
+      continue;
+    }
+    const normalized = normalizeStoryboardShots(shots, packet.chunkIndex);
+    done[key] = normalized;
+    collected.push(...normalized);
     state.shots = collected.slice();
     if (resp.chatId) state.storyboardChatId = resp.chatId;
     const gp = String(resp.json?.global_prompt || "").trim();
-    if (gp) globalPrompt = globalPrompt ? `${globalPrompt}\n${gp}` : gp;
+    if (gp && !globalPrompt.includes(gp)) globalPrompt = globalPrompt ? `${globalPrompt}\n${gp}` : gp;
+    state.globalPrompt = globalPrompt;
+    state.storyboardFailures = failures.slice();
+    // 逐批即时写入导演台：只追加本批新镜头
+    if (onBatchSync && normalized.length) onBatchSync(normalized, gp);
     onLog("success", `${packet.label} 分镜完成：${shots.length} 个镜头（累计 ${collected.length}）`);
   }
-  if (!collected.length) throw new Error("分镜提取失败：没有生成任何镜头");
   state.shots = collected;
   state.globalPrompt = globalPrompt;
-  if (globalPrompt) onLog("success", `全局提示词已生成（${globalPrompt.length} 字，写入导演台时自动带入）`);
-  onLog("success", `分镜设计完成：${collected.length} 个镜头（后续步骤按引用继续）`);
+  state.storyboardFailures = failures.slice();
+  if (!collected.length) throw new Error("分镜提取失败：没有生成任何镜头");
+  if (failures.length) {
+    onLog("warn", `分镜部分完成：${collected.length} 个镜头，${failures.length} 批失败（可点「重试失败批次」继续）`);
+  } else {
+    if (globalPrompt) onLog("success", `全局提示词已生成（${globalPrompt.length} 字，写入导演台时自动带入）`);
+    onLog("success", `分镜设计完成：${collected.length} 个镜头（后续步骤按引用继续）`);
+  }
   return collected;
 }
 
 /**
  * 步骤 2：分镜设计：compactImport 按故事片段分批生成；旧模式在会话内依据全文生成。
  */
-export async function runStoryboardStep(state, { token = null, onLog = () => {} } = {}) {
+export async function runStoryboardStep(state, { token = null, onLog = () => {}, onBatchSync = null, retryIndices = [] } = {}) {
   if (state.storyImported) {
-    if (state.compactImport) return runStoryboardCompact(state, { token, onLog });
+    if (state.compactImport) return runStoryboardCompact(state, { token, onLog, onBatchSync, retryIndices });
     if (state.site && !state.sessionId) throw new Error("请先执行「故事导入」步骤");
     checkCancelled(token);
     onLog("info", state.site
@@ -1079,7 +1134,7 @@ export async function runH3Step(
       reply = await askShot(prompt);
     } catch (e) {
       const isRisk = !!e?.risk || RISK_HINTS.some((w) => String(e?.message || "").includes(w));
-      const reason = isRisk
+      let reason = isRisk
         ? `疑似站点风控（发送未生效 / 未检测到回复）：${e?.message || e}`
         : `发送失败：${e?.message || e}`;
       console.log(`[MRD 导入] 镜头 ${i + 1} ${reason}`);

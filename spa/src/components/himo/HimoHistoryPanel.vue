@@ -84,8 +84,8 @@ function remove(s) {
           </div>
         </div>
         <div class="mrd-himo-history-ops">
-          <el-button size="small" type="primary" plain @click="restore(s)">还原</el-button>
-          <el-button size="small" type="danger" plain @click="remove(s)">删除</el-button>
+          <el-button size="small" link type="primary" plain @click="restore(s)">还原</el-button>
+          <el-button size="small" link type="danger" plain @click="remove(s)">删除</el-button>
         </div>
       </div>
     </div>
@@ -95,7 +95,7 @@ function remove(s) {
 <style scoped>
 .mrd-himo-history {
   position: absolute;
-  top: 44px;
+  top: 0;
   right: 12px;
   width: 300px;
   max-height: 60%;
@@ -138,12 +138,13 @@ function remove(s) {
 }
 .mrd-himo-history-info { flex: 1; min-width: 0; }
 .mrd-himo-history-title {
-  font-size: 12.5px;
+  font-size: 11px;
   color: #e8eaf0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 .mrd-himo-history-meta { font-size: 10.5px; color: #6b7488; margin-top: 2px; }
-.mrd-himo-history-ops { display: flex; gap: 4px; flex: none; }
+.mrd-himo-history-ops { display: flex; flex: none; }
+.mrd-himo-history-ops :deep(.el-button) { padding: 0; font-size: 11px; }
 </style>

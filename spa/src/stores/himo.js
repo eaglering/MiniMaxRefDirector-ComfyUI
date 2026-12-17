@@ -53,6 +53,16 @@ async function resolveSkillMd(session) {
   };
 }
 
+// 上下文超限后永久禁用该会话输入（持久化到 session，刷新后仍禁用）
+const CONTEXT_OVERFLOW_RE = /context window|exceeds the context|context_length_exceeded|requests are never truncated|上下文.{0,6}(超限|超出|过长)/i;
+function markSendBlocked(session, err) {
+  const msg = String(err?.message || err || "");
+  if (!CONTEXT_OVERFLOW_RE.test(msg)) return false;
+  session.sendBlocked = true;
+  session.sendBlockReason = msg;
+  return true; // 随后的 addMessage 会 markDirty 落盘
+}
+
 function newSessionData(config = {}) {
   return {
     id: genId(),
@@ -76,6 +86,9 @@ function newSessionData(config = {}) {
     // 初始任务配置（提示词生成 / 增强 / 导入由调用方传入；LLM 切换重启时重发）
     initialTask: config.initialTask ? { ...config.initialTask } : null,
     taskSent: false,
+    draft: "", // 输入框草稿（按会话保存，切 tab 后回来继续编辑）
+    sendBlocked: false, // 上下文超限后禁用发送（持久化，刷新后仍禁用）
+    sendBlockReason: "", // 禁用原因
     // 带回按钮（提示词增强场景展示；点击把最后助手回复带回原提示词框）
     bringBack: !!config.bringBack,
     bringBackUsed: false,
@@ -195,6 +208,12 @@ export const useHimo = defineStore("himo", () => {
         }
       }
       return r;
+    } catch (e) {
+      // 上下文超限：站点会话再追问必然失败，禁用本会话输入并提示新建会话
+      if (markSendBlocked(session, e)) {
+        addMessage(session, "system", "会话上下文已超出模型上限，输入已禁用。请新建会话，或切换 LLM 后重新发送。");
+      }
+      throw e;
     } finally {
       session.busy = false;
       markDirty();
@@ -323,6 +342,9 @@ export const useHimo = defineStore("himo", () => {
       // 2) 记录会话级模式（只影响本会话，不改全局设置）
       session.mode = mode;
       session.taskSent = false;
+      // 换模型会新建站点会话，旧上下文已清空 → 解除上下文超限禁用
+      session.sendBlocked = false;
+      session.sendBlockReason = "";
       addMessage(session, "system", `已切换 LLM（${siteLabelOf(mode)}），会话任务已回到待发送区，点击「发送」重新执行`);
       markDirty();
       session.busy = false;

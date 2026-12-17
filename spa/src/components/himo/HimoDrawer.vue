@@ -45,11 +45,17 @@ function onNew() {
     <div class="mrd-himo-body">
       <HimoSessionTabs @new="onNew" @history="showHistory = !showHistory" />
       <div class="mrd-himo-stage">
-        <HimoMessageList :session="session" />
+        <!-- 按会话 id 重挂载：切换 tab 时消息区虚拟滚动、任务列表/日志、输入框一起切换 -->
+        <HimoMessageList :key="session?.id || 'none'" :session="session" />
         <HimoHistoryPanel v-model="showHistory" />
       </div>
       <!-- 任务列表（timeline）：分镜导入 / 生成提示词 会话，输入框上方 -->
-      <HimoTaskList v-if="session?.kind === 'import' || session?.kind === 'generate'" :session="session" />
+      <HimoTaskList
+        v-if="session?.kind === 'import' || session?.kind === 'generate'"
+        :key="`tasks-${session?.id}`"
+        :session="session"
+      />
+      <!-- 输入框不按会话重挂载：草稿已存在 session.draft，重挂载反而丢失输入焦点与本地技能列表 -->
       <HimoComposer :session="session" />
     </div>
   </el-drawer>
