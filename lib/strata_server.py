@@ -560,28 +560,43 @@ def start(
             endpoint=endpoint(port),
         )
 
-        # 不设硬超时：定时轮询 /v1/models 直到就绪；仅在进程退出时报错。
+        # 不设硬超时：定时轮询 /v1/models 直到就绪；启动器退出后再给宽限期。
         # himo 任务据此"循环请求直到服务启动再往后执行"，首次 695MB 引擎下载/
         # 大模型冷加载再久也不会被超时误杀。
+        # 启动器退出不能立刻判失败：strata.cmd 会把引擎派生为脱离 cmd.exe 的
+        # 子进程，启动器可能先退出、服务稍后才监听端口。继续按 /v1/models
+        # 健康探测，启动器退出后仍给一段宽限时间。
         poll_n = 0
+        exit_deadline = None
+        grace_s = max(30.0, float(wait_ready_s or START_WAIT_S))
         while True:
-            if _PROC.poll() is not None:
-                _PROC = None
-                service_registry.unregister(service_registry.SERVICE_STRATA)
-                raise RuntimeError(
-                    f"strata 启动失败（进程退出，退出码见日志）：\n{tail_log(30)}"
-                )
             if _health_ok(port):
                 _MODEL = _detect_model(port)
-                log.info(
-                    "[strata] 就绪：%s（model=%s pid=%s）",
-                    endpoint(port), _MODEL or "default", _PROC.pid,
-                )
-                return _status_of(_PROC, _PORT, _MODEL)
+                st = _status_of(_PROC, _PORT, _MODEL)
+                if not st.get("running"):
+                    # 启动器已退出但派生服务已就绪：按健康状态回报可用
+                    runtime_model, ctx = _detect_runtime(port)
+                    st.update({
+                        "running": True, "loading": False, "pid": None,
+                        "endpoint": endpoint(port), "port": port,
+                        "model": runtime_model or _MODEL or "default", "context": ctx,
+                    })
+                log.info("[strata] 就绪：%s（model=%s pid=%s）",
+                         endpoint(port), st.get("model") or "default", st.get("pid"))
+                return st
+            if _PROC.poll() is not None:
+                if exit_deadline is None:
+                    exit_deadline = time.monotonic() + grace_s
+                    log.info("[strata] 启动器已退出，继续等待派生服务就绪（宽限 %.0fs）", grace_s)
+                if time.monotonic() >= exit_deadline:
+                    _PROC = None
+                    service_registry.unregister(service_registry.SERVICE_STRATA)
+                    raise RuntimeError(
+                        f"strata 启动失败（启动器已退出且 {grace_s:.0f}s 内服务未就绪，退出码见日志）：\n{tail_log(30)}"
+                    )
             poll_n += 1
             if poll_n % 15 == 0:  # 每 30s 一条进度日志
-                log.info("[strata] 等待就绪中（pid=%s，约 %ss，可能正在下载/加载引擎）",
-                         _PROC.pid, poll_n * 2)
+                log.info("[strata] 等待就绪中（约 %ss，可能正在下载/加载引擎）", poll_n * 2)
             time.sleep(2.0)
 
 

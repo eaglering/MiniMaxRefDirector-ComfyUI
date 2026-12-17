@@ -7,13 +7,15 @@
 // - 收起/展开（Task List x/y）；完成划线；全部完成显示 all tasks completed
 // - 发送内容与回复已镜像进会话（回复取自站点正文块，不含思考）
 import { computed, ref } from "vue";
-import { CaretBottom } from "@element-plus/icons-vue";
+import { CaretBottom, CaretRight } from "@element-plus/icons-vue";
 import BeatPlanTable from "./BeatPlanTable.vue";
 import {
   importConfig, stepState, taskDocs, taskSelectedDocs, selectTaskDoc,
+  getTaskDialogueIntensity, setTaskDialogueIntensity,
   runningStep, runError, autoRunning, elapsed, stageText, debugTail, logs,
   lastAttempt, recoveringLast, recoverLastOutput,
   storyboardFailures, retryStoryboard, planPending, openPlanTable,
+  writebackMissing, resumeInterrupted,
   canRun, runHint, runStep, runAllSteps, cancelRun, cleanupSessions,
   stepBadge, hhmmss,
   h3Fail, h3FailDecide,
@@ -40,6 +42,7 @@ const steps = computed(() => (importConfig.taskList || []).map((task) => {
   };
 }));
 const doneCount = computed(() => steps.value.filter((s) => s.status === "done").length);
+const hasInterrupted = computed(() => steps.value.some((s) => s.status === "interrupted"));
 const showBatch = computed(() => props.session?.kind === "import");
 const canRecoverLast = computed(() =>
   !!lastAttempt.value?.recoverable && !runningStep.value && !autoRunning.value
@@ -61,6 +64,12 @@ function skillLabel(key) {
   if (ids.length > 1) return `技能 · ${ids.length}`;
   const doc = docsOf(key).find((d) => String(d.id) === String(ids[0]));
   return doc ? (doc.title || doc.name || doc.id) : "技能";
+}
+function hasExpandSkill(key) {
+  return docsOf(key).some((d) => String(d.title || d.name || d.id || "").includes("分镜扩写") && isSelected(key, d.id));
+}
+function intensityLabel(v) {
+  return v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡" : v <= 80 ? "偏多" : "密集";
 }
 </script>
 
@@ -95,6 +104,39 @@ function skillLabel(key) {
         >一键导入</el-button>
       </div>
     </div>
+
+    <!-- 刷新后恢复：任务态已还原，但进行中的请求已断开，改为可续跑的中断态 -->
+    <el-alert
+      v-if="!collapsed && hasInterrupted"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="任务在页面刷新时中断"
+      class="mrd-himo-tasks-alert"
+    >
+      <template #default>
+        <div class="mrd-himo-task-fail-reason">已恢复步骤、日志与规划表；已成功的批次不会重复生成。</div>
+        <div class="mrd-himo-task-fail-actions">
+          <el-button
+            size="small" type="warning" plain
+            :disabled="!!runningStep || autoRunning"
+            @click="resumeInterrupted"
+          >继续执行</el-button>
+        </div>
+      </template>
+    </el-alert>
+    <el-alert
+      v-if="!collapsed && writebackMissing"
+      type="info"
+      :closable="false"
+      show-icon
+      title="带回目标暂不可用"
+      class="mrd-himo-tasks-alert"
+    >
+      <template #default>
+        <div class="mrd-himo-task-fail-reason">请从原主体/镜头卡片重新打开该任务，以启用结果带回。</div>
+      </template>
+    </el-alert>
 
     <!-- timeline 步骤（字体 11px；完成划线；每个 task 行内技能文档多选按钮） -->
     <div v-if="!collapsed" class="mrd-himo-timeline">
@@ -134,6 +176,22 @@ function skillLabel(key) {
                     />
                     <span>{{ d.title || d.name || d.id }}</span>
                   </label>
+                  <div
+                    v-if="st.key === 'storyboard' && hasExpandSkill(st.key)"
+                    class="mrd-himo-dialogue-setting"
+                    @click.stop
+                  >
+                    <div class="mrd-himo-dialogue-head">
+                      <span>对话强度</span>
+                      <span>{{ getTaskDialogueIntensity(st.key) }} · {{ intensityLabel(getTaskDialogueIntensity(st.key)) }}</span>
+                    </div>
+                    <el-slider
+                      :model-value="getTaskDialogueIntensity(st.key)"
+                      :min="0" :max="100" :step="5"
+                      @input="(v) => setTaskDialogueIntensity(st.key, v)"
+                      @change="(v) => setTaskDialogueIntensity(st.key, v)"
+                    />
+                  </div>
                 </div>
               </el-dropdown-menu>
             </template>
@@ -433,4 +491,7 @@ function skillLabel(key) {
 }
 .mrd-himo-doc-row:hover { background: rgba(108, 92, 231, 0.12); }
 .mrd-himo-doc-row input { accent-color: #6c5ce7; margin: 0; }
+.mrd-himo-dialogue-setting { min-width: 220px; padding: 6px 8px 2px; border-top: 1px solid rgba(148, 163, 184, 0.18); }
+.mrd-himo-dialogue-head { display: flex; justify-content: space-between; font-size: 11px; color: #cbd5e1; margin-bottom: 2px; }
+.mrd-himo-dialogue-head span:last-child { color: #a5b4fc; }
 </style>

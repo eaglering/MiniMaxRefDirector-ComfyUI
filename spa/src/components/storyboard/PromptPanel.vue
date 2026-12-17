@@ -37,6 +37,7 @@ function openPromptGen(mode) {
     kind: "generate",
     taskList: [],
     onBringBack: (t) => applyPromptGen(t),
+    writebackTarget: { type: "segment.field", segmentId: props.segment.id, field: "prompt" },
   });
 }
 
@@ -255,6 +256,7 @@ async function generateH3(lang) {
         ws.markDirty();
         ElMessage.success(outLang === "zh" ? "中文 H3 提示词已写入（可在会话内继续追问调整）" : "英文 H3 提示词已写入（可在会话内继续追问调整）");
       },
+      writebackTarget: { type: "segment.h3", segmentId: seg.id },
     });
   } catch (e) {
     ElMessage.error(`转H3准备失败：${e.message || e}`);

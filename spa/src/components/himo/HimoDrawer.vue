@@ -1,8 +1,10 @@
 <script setup>
 // Himo 对话精灵抽屉：宽度可拖拽（360-800px），组合 tab 条 / 消息区 / 输入区 /
 // 历史面板 / 新增会话配置弹窗；带回按钮在 HimoComposer 顶栏（与全局提示词同级）
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useHimo } from "../../stores/himo.js";
+import { useWorkspace } from "../../stores/workspace.js";
+import { initTaskSnapshots } from "../../utils/importController.js";
 import HimoSessionTabs from "./HimoSessionTabs.vue";
 import HimoMessageList from "./HimoMessageList.vue";
 import HimoTaskList from "./HimoTaskList.vue";
@@ -11,6 +13,7 @@ import HimoNewSessionDialog from "./HimoNewSessionDialog.vue";
 import HimoHistoryPanel from "./HimoHistoryPanel.vue";
 
 const himo = useHimo();
+const ws = useWorkspace();
 
 const visible = computed({
   get: () => himo.drawerVisible,
@@ -28,6 +31,15 @@ function onNew() {
   showHistory.value = false;
   showNew.value = true;
 }
+
+watch(
+  () => ws.loaded,
+  (loaded) => {
+    // 刷新后数据到位：还原任务列表/日志/规划表，并标记被中断的步骤
+    if (loaded) initTaskSnapshots();
+  },
+  { immediate: true }
+);
 </script>
 
 <template>

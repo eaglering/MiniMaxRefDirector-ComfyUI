@@ -87,6 +87,7 @@ function newSessionData(config = {}) {
     initialTask: config.initialTask ? { ...config.initialTask } : null,
     taskSent: false,
     draft: "", // 输入框草稿（按会话保存，切 tab 后回来继续编辑）
+    taskSnapshot: null, // 任务列表/日志/规划表/执行进度的可序列化快照（刷新后恢复）
     sendBlocked: false, // 上下文超限后禁用发送（持久化，刷新后仍禁用）
     sendBlockReason: "", // 禁用原因
     // 带回按钮（提示词增强场景展示；点击把最后助手回复带回原提示词框）

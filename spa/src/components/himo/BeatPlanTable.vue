@@ -1,7 +1,8 @@
 <script setup>
 // 策略3：分镜规划表微调面板。规划完成后弹出，用户可增删事件镜、改事件描述/时长、
 // 调整批次归属，确认后写回 ImportState，再由分镜设计步骤按规划逐批执行。
-import { ref, watch } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
+import { Rank } from "@element-plus/icons-vue";
 import {
   planTableVisible, getPlanTable, confirmPlan, closePlanTable,
 } from "../../utils/importController.js";
@@ -32,38 +33,72 @@ function removeBeat(idx) {
   beats.value = beats.value.filter((b) => b.index !== idx);
 }
 
-// 原生行拖拽排序（零依赖）：手柄仅放在「镜」列，避免与输入框拖拽选字冲突
-const dragFrom = ref(null);
+// 仅手柄可拖：pointer 事件自绘图标 ghost + 插入线，不触发浏览器原生行占位拖拽
+const dragState = ref(null);     // { from, x, y, pointerId }
+const dragIndicator = ref(null); // { top, left, width }
 function rowClassName({ row }) { return `mrd-plan-row mrd-plan-row-${row.index}`; }
-function onDragStart(e, row) {
-  dragFrom.value = beats.value.findIndex((b) => b.index === row.index);
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", String(row.index));
-  }
+
+function clearDrag() {
+  dragState.value = null;
+  dragIndicator.value = null;
+  document.body.style.userSelect = "";
+  document.body.style.cursor = "";
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("pointercancel", onPointerCancel);
 }
-function onDragOver(e) {
+onBeforeUnmount(clearDrag);
+
+function startDrag(e, row) {
+  if (e.button != null && e.button !== 0) return;
+  const from = beats.value.findIndex((b) => b.index === row.index);
+  if (from < 0) return;
   e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+  dragState.value = { from, x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+  dragIndicator.value = null;
+  document.body.style.userSelect = "none";
+  document.body.style.cursor = "grabbing";
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerCancel);
 }
-function onDrop(e) {
-  e.preventDefault();
-  const tr = e.target.closest?.("tr.mrd-plan-row") || e.target.closest?.("tr");
-  const from = dragFrom.value;
-  dragFrom.value = null;
-  if (from == null || from < 0 || !tr) return;
+
+function onPointerMove(e) {
+  const d = dragState.value;
+  if (!d || (d.pointerId != null && e.pointerId !== d.pointerId)) return;
+  d.x = e.clientX;
+  d.y = e.clientY;
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  const tr = el?.closest?.("tr.mrd-plan-row");
+  if (!tr) { dragIndicator.value = null; return; }
   const m = String(tr.className || "").match(/mrd-plan-row-(\d+)/);
   if (!m) return;
-  const to = beats.value.findIndex((b) => b.index === Number(m[1]));
-  if (to < 0 || from === to) return;
+  const rect = tr.getBoundingClientRect();
+  const before = e.clientY < rect.top + rect.height / 2;
+  dragIndicator.value = {
+    top: before ? rect.top : rect.bottom,
+    left: rect.left,
+    width: rect.width,
+    to: beats.value.findIndex((b) => b.index === Number(m[1])) + (before ? 0 : 1),
+  };
+}
+
+function onPointerUp(e) {
+  const d = dragState.value;
+  if (!d || (d.pointerId != null && e.pointerId !== d.pointerId)) return;
+  const to = dragIndicator.value?.to;
+  const from = d.from;
+  clearDrag();
+  if (to == null || to < 0 || to > beats.value.length) return;
+  // 落到原位或紧邻后方均视为不变；splice 前移后目标索引需 -1
+  if (to === from || to === from + 1) return;
   const arr = beats.value.slice();
   const [moved] = arr.splice(from, 1);
-  // 放到目标行所在位置：从前往后拖时目标已前移一位，需 -1
-  arr.splice(from < to ? to - 1 : to, 0, moved);
+  arr.splice(to > from ? to - 1 : to, 0, moved);
   // 拖拽后重新编号，保持 index 与显示顺序一致（source_ref / origin_batch 不变）
   beats.value = arr.map((b, i) => ({ ...b, index: i + 1 }));
 }
-function onDragEnd() { dragFrom.value = null; }
+function onPointerCancel() { clearDrag(); }
 
 function maxBatch() {
   return Math.max(1, ...beats.value.map((b) => Number(b.batch) || 1));
@@ -118,15 +153,14 @@ function groupBatches() {
     <el-table
       :data="beats" size="small" border height="440" class="mrd-plan-table"
       :row-class-name="rowClassName"
-      @dragover="onDragOver" @drop="onDrop" @dragend="onDragEnd"
     >
       <el-table-column label="排序" width="56">
         <template #default="{ row }">
           <span
-            class="mrd-plan-handle" draggable="true"
-            title="按住拖拽排序"
-            @dragstart="onDragStart($event, row)"
-          >⠿</span>
+            class="mrd-plan-handle"
+            title="按住图标拖拽排序"
+            @pointerdown="startDrag($event, row)"
+          ><el-icon><Rank /></el-icon></span>
         </template>
       </el-table-column>
       <el-table-column label="镜" width="46" type="index" />
@@ -153,6 +187,16 @@ function groupBatches() {
         </template>
       </el-table-column>
     </el-table>
+    <div
+      v-if="dragState"
+      class="mrd-plan-drag-ghost"
+      :style="{ left: `${dragState.x + 12}px`, top: `${dragState.y + 12}px` }"
+    ><el-icon><Rank /></el-icon></div>
+    <div
+      v-if="dragIndicator"
+      class="mrd-plan-drop-line"
+      :style="{ top: `${dragIndicator.top}px`, left: `${dragIndicator.left}px`, width: `${dragIndicator.width}px` }"
+    ></div>
     <template #footer>
       <el-button @click="closePlanTable">稍后再说</el-button>
       <el-button type="primary" @click="onConfirm">确认规划并生成分镜</el-button>
@@ -165,10 +209,20 @@ function groupBatches() {
 .mrd-plan-table { width: 100%; }
 .mrd-plan-handle {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 22px; height: 22px; cursor: grab; user-select: none;
+  width: 22px; height: 22px; cursor: grab; user-select: none; touch-action: none;
   color: #909399; font-size: 16px; line-height: 1; border-radius: 4px;
 }
 .mrd-plan-handle:hover { color: #409eff; background: rgba(64, 158, 255, 0.12); }
 .mrd-plan-handle:active { cursor: grabbing; }
+.mrd-plan-drag-ghost {
+  position: fixed; z-index: 3000; pointer-events: none;
+  width: 26px; height: 26px; display: flex; align-items: center; justify-content: center;
+  background: #409eff; color: #fff; border-radius: 6px; font-size: 15px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+.mrd-plan-drop-line {
+  position: fixed; z-index: 2999; pointer-events: none;
+  height: 2px; background: #409eff; box-shadow: 0 0 6px rgba(64, 158, 255, 0.85);
+}
 :deep(.mrd-plan-row) { transition: background 0.15s; }
 </style>

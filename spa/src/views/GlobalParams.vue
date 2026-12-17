@@ -54,14 +54,16 @@ onMounted(() => {
 <style scoped>
 .mrd-global {
   width: 100%;
-  min-height: calc(100vh - 24px);
+  /* 高度跟随内容（供 sticky 在整个右侧滚动区间生效），最低占满可视区 */
+  min-height: calc(100vh - 72px); /* 顶栏 52px + .mrd-main 上下 padding 各 10px */
   display: flex;
   gap: 18px;
-  align-items: stretch;
+  align-items: flex-start;
 }
 .mrd-global-nav {
   flex: none;
   width: 200px;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -69,9 +71,18 @@ onMounted(() => {
   border-radius: 12px;
   background: #1a1d29;
   border: 1px solid #262c3d;
+  /* 固定为可视高度，超出时菜单内部滚动；不随右侧内容滚动 */
   position: sticky;
-  top: 12px;
+  top: 0;
+  height: calc(100vh - 72px);
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #2f3548 transparent;
 }
+.mrd-global-nav::-webkit-scrollbar { width: 6px; }
+.mrd-global-nav::-webkit-scrollbar-thumb { background: #2f3548; border-radius: 3px; }
 .mrd-global-nav-item {
   position: relative;
   display: flex;

@@ -41,6 +41,9 @@
 
 把事件镜打包成批次，每批对应一次「分镜设计」调用：
 - `beat_indices` = 该批包含的事件镜 `index` 列表。
+- `summary` = 每批一句简短故事摘要（≤80 字）：写清「之前发生了什么 / 本批从什么状态接续、
+  本批讲什么」，让下一步「分镜设计」知道承接关系与起点。摘要只用于定位，不得新增剧情。
+  输入若给出【前情摘要】，务必据此写出承接句。
 - `source_text`、`context_chars` **留空**（填 `""` / `0`）：原文片段由系统按每个
   beat 的 `source_ref` 精确切分并自动回填，**不要自己摘录或复制整段原文**——
   重复摘录整段原文会导致后续分镜内容重复，是严格禁止的。
@@ -65,7 +68,7 @@
     {"index": 1, "source_ref": 0, "event": "艾琳首次守夜听见地底低语", "suggested_duration": 10}
   ],
   "batches": [
-    {"batch_index": 1, "beat_indices": [1, 2, 3], "source_text": "", "context_chars": 0}
+    {"batch_index": 1, "beat_indices": [1, 2, 3], "summary": "前情：艾琳首次守夜；本批从地底低语再现接续，讲她追查声源", "source_text": "", "context_chars": 0}
   ],
   "need_new_session": false,
   "next_cursor": 1234
@@ -75,6 +78,7 @@
 ## 自检（不输出）
 
 - 每个事件镜都有准确的 `source_ref`（本片段内段落序号），能回溯到原文。
+- 每个批次都有简短 `summary`，写清前情与本批接续点，且不含原文大段摘录。
 - `batches[].source_text` 全部留空，未复制任何原文段落。
 - `beat_indices` 覆盖本片段所有事件镜，不重不漏。
 - 不把元数据行（"类型：""核心人物："）当成事件镜。

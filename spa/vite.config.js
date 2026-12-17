@@ -48,8 +48,12 @@ export default defineConfig(({ command }) => ({
           // 无任何报错，重启 vite dev server 清空连接池后才恢复）。
           // 本地回环新建 TCP 连接成本极低，keepAlive:false 是最稳妥的修复。
           agent: new http.Agent({ keepAlive: false, maxSockets: 256 }),
-          timeout: 60_000,
-          proxyTimeout: 60_000,
+          // LLM 生成（strata / ollama / 本地模型）单次可达数分钟，前端预算
+          // LONG_TIMEOUT_MS=720s、后端 strata 请求 timeout=480s。代理超时必须
+          // 更大，否则 60s 就掐断连接 → 浏览器 ERR_EMPTY_RESPONSE，前端误判
+          // 失败后用同一个 prompt 重试（控制台出现两次相同的 generated 日志）。
+          timeout: 720_000,
+          proxyTimeout: 720_000,
           // 代理错误日志：econnreset / socket hang up 等一目了然
           configure: (proxy, _opts) => {
             proxy.on("error", (err, req) => {

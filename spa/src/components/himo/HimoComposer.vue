@@ -19,17 +19,11 @@ const ws = useWorkspace();
 
 const input = ref("");
 const sending = computed(() => !!props.session?.busy);
-// 本地消息过长也预判为不可用（刷新后站点历史不可见，避免再次发出必然失败的请求）
-const contextTooLarge = computed(() => {
-  const msgs = props.session?.messages || [];
-  let total = 0;
-  for (const m of msgs) total += String(m?.fullText || m?.text || "").length;
-  return total > 200000;
-});
-const inputDisabled = computed(() => !props.session || sending.value || !!props.session.sendBlocked || contextTooLarge.value);
+// 只在真正触发过上下文超限错误后禁用；不按本地消息长度预判
+// （导入会话会镜像长回复，按长度误判会把正常会话锁死，抽屉隐藏再开尤其明显）
+const inputDisabled = computed(() => !props.session || sending.value || !!props.session.sendBlocked);
 const blockReason = computed(() => {
   if (props.session?.sendBlocked) return props.session.sendBlockReason || "会话上下文已超出模型上限";
-  if (contextTooLarge.value) return "本会话消息过长，可能超出模型上下文，请新建会话";
   return "";
 });
 let switchingSession = false; // 切会话恢复草稿时，避免 watchdog 把值写回旧会话

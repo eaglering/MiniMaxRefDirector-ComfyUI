@@ -141,6 +141,7 @@ function openFrameGen(which, mode) {
       emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
     }],
     onBringBack: (t) => applyFrameGen(which, t),
+    writebackTarget: { type: "segment.field", segmentId: props.segment.id, field: FRAME_FIELD[which] },
   });
 }
 function applyFrameGen(which, text) {

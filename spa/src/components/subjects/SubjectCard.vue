@@ -183,6 +183,7 @@ function openVoiceGen(mode) {
       emptyHint: "请先输入参考音频提示词或主体描述",
     }],
     onBringBack: applyVoicePrompt,
+    writebackTarget: { type: "subject.field", subjectId: props.subject.id, field: "voicePrompt" },
   });
 }
 
@@ -420,6 +421,7 @@ function openPromptDialog(mode) {
       emptyHint: "请先输入主体描述",
     }],
     onBringBack: applyPromptToDescription,
+    writebackTarget: { type: "subject.field", subjectId: props.subject.id, field: "description" },
   });
 }
 function applyPromptToDescription(text) {

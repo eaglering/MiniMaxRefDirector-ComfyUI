@@ -30,12 +30,14 @@ import {
   splitStoryChunks,
 } from "./deepseekImport.js";
 import { ensureImportSession, registerImportClose, setImportContext } from "./himoImportBridge.js";
+import { prepareStoryContext } from "./storyContext.js";
 
 // ---- 响应式状态（模块级单例；HimoTaskList 与入口弹窗共享） ----
 const stepState = reactive({}); // key → { status, synced, summary }
 // 每个 task 独立的技能文档选择（来自 configureImport 推入的 docs / docCategory）
 const taskDocs = reactive({}); // key → [{ id, title, key, category }]
 const taskSelectedDocs = reactive({}); // key → [docId, ...]（多选，空数组 = 未选）
+const taskSettings = reactive({}); // key → { dialogueIntensity }（每任务技能参数）
 const promptImporting = ref(false); // 提示词导入进行中（防止与后续任务并发）
 const logs = ref([]);
 const runningStep = ref("");
@@ -81,6 +83,7 @@ const config = reactive({
   chunkSize: 4000,
   maxShotsPerBatch: 3,
   maxTokens: 32768,
+  writebackTarget: null, // 可序列化的带回目标（刷新后重建 onBringBack/onShotH3）
 });
 
 let onSync = null; // Storyboard.vue 注册：payload → 写入导演台
@@ -89,9 +92,262 @@ export function setImportSyncHandler(fn) {
   onSync = typeof fn === "function" ? fn : null;
 }
 
-// ---- 每会话任务快照：切 tab 时保存当前会话、恢复目标会话，避免多会话数据串台 ----
-// 快照只存内存，不进 localStorage（含函数引用/AbortController，且任务态不适合持久化）
-const sessionSnapshots = new Map(); // sessionId → snapshot
+// ---- 每会话任务快照：切 tab 隔离 + 刷新后恢复 ----
+// runtime 快照（含函数引用/AbortController）只存内存；持久化快照只含 JSON 安全字段。
+const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_MAX_CHARS = 2_000_000;
+const sessionSnapshots = new Map(); // sessionId → runtime snapshot
+const writebackMissing = ref(false); // 恢复后无法重绑带回回调时提示
+let hydrating = false;
+let snapshotsLoaded = false;
+
+function jsonClone(value) {
+  try { return JSON.parse(JSON.stringify(value ?? null)); } catch { return null; }
+}
+
+function plainConfig() {
+  return jsonClone({
+    site: config.site, mode: config.mode, llm: config.llm, sessionId: config.sessionId,
+    himoSessionId: config.himoSessionId, prompt: config.prompt, cdp: config.cdp,
+    taskList: config.taskList, useGlobalPrompt: config.useGlobalPrompt, subject: config.subject,
+    kind: config.kind, compactImport: config.compactImport, chunkSize: config.chunkSize,
+    maxShotsPerBatch: config.maxShotsPerBatch, maxTokens: config.maxTokens,
+    writebackTarget: config.writebackTarget || null,
+  });
+}
+
+const STATE_PLAIN_KEYS = [
+  "cdp", "site", "llm", "sessionId", "storyText", "compactImport", "chunkSize",
+  "maxShotsPerBatch", "maxTokens", "stepChatIds", "lastContextChars", "timelineDigest",
+  "frameRate", "existingSubjects", "createdSessions", "storyboardChatId", "storyImported",
+  "storyboardDone", "storyboardFailures", "expandSelected", "expandDoc", "expandedDone", "dialogueIntensity",
+  "planChatId", "planReady", "beatPlan", "planBatches",
+  "planCursor", "planSessionChars", "planMeta", "localMessages", "outline", "shots",
+  "globalPrompt", "characters", "audios", "systemExtra",
+];
+
+function plainState() {
+  const out = {};
+  const src = stateRef.value || {};
+  for (const k of STATE_PLAIN_KEYS) out[k] = jsonClone(src[k]);
+  return out;
+}
+
+function buildPlainSnapshot() {
+  const p = {
+    version: SNAPSHOT_VERSION,
+    savedAt: Date.now(),
+    config: plainConfig(),
+    stepState: jsonClone(stepState),
+    taskDocs: jsonClone(taskDocs),
+    taskSelectedDocs: jsonClone(taskSelectedDocs),
+    taskSettings: jsonClone(taskSettings),
+    logs: jsonClone(logs.value.slice(-300)),
+    runError: runError.value,
+    state: plainState(),
+    storyboardSynced: storyboardSynced.value,
+    storyboardFailures: jsonClone(storyboardFailures.value),
+    autoRunning: autoRunning.value,
+    autoCancelled: autoCancelled.value,
+    elapsed: elapsed.value,
+    stageText: stageText.value,
+    debugTail: [],
+    lastAttempt: jsonClone(lastAttempt.value),
+    recoveringLast: false,
+    promptImporting: false,
+    planTableVisible: planTableVisible.value,
+  };
+  const size = () => JSON.stringify(p)?.length || 0;
+  if (size() > SNAPSHOT_MAX_CHARS) {
+    p.logs = (p.logs || []).slice(-60);
+    p.state.localMessages = (p.state.localMessages || []).slice(-8);
+  }
+  if (size() > SNAPSHOT_MAX_CHARS && p.state) {
+    p.state.existingSubjects = [];
+    p.state.timelineDigest = "";
+  }
+  return p;
+}
+
+// localStorage 是 workspace 存档之外的同步兜底：F5 / beforeunload 时
+// workspace 的 500ms 防抖保存来不及发出，但 localStorage 可以同步写完。
+const LS_SNAPSHOT_PREFIX = "mrd.taskSnapshot.";
+function readLocalSnapshot(id) {
+  try {
+    const text = localStorage.getItem(`${LS_SNAPSHOT_PREFIX}${id}`);
+    if (!text) return null;
+    const p = JSON.parse(text);
+    return p?.version === SNAPSHOT_VERSION ? p : null;
+  } catch { return null; }
+}
+function writeLocalSnapshot(id, plain) {
+  try {
+    const text = JSON.stringify(plain);
+    if (text.length > 1_500_000) return; // localStorage 配额保守上限
+    localStorage.setItem(`${LS_SNAPSHOT_PREFIX}${id}`, text);
+  } catch { /* 隐私模式 / 配额满时忽略，workspace 存档仍是主路径 */ }
+}
+
+function persistPlain(id = config.himoSessionId) {
+  if (!id || hydrating) return;
+  try {
+    const himo = useHimo();
+    const session = himo.sessionOf(String(id));
+    if (!session) return;
+    const plain = buildPlainSnapshot();
+    session.taskSnapshot = plain;
+    himo.markDirty();
+    writeLocalSnapshot(String(id), plain);
+  } catch (e) {
+    console.warn("[importController] 任务快照持久化失败", e);
+  }
+}
+
+let persistTimer = null;
+function schedulePersist() {
+  if (hydrating) return;
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistPlain();
+  }, 700);
+}
+function flushPersist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  persistPlain();
+}
+
+function hydrateState(plain) {
+  const p = plain || {};
+  const s = createImportState({
+    cdpEndpoint: p.cdp, site: p.site, llm: p.llm, sessionId: p.sessionId,
+    storyText: p.storyText, compactImport: p.compactImport, chunkSize: p.chunkSize,
+    maxShotsPerBatch: p.maxShotsPerBatch, maxTokens: p.maxTokens,
+    timelineDigest: p.timelineDigest, frameRate: p.frameRate,
+    existingSubjects: p.existingSubjects,
+  });
+  for (const k of STATE_PLAIN_KEYS) {
+    if (k in p) s[k] = jsonClone(p[k]);
+  }
+  // 派生索引不落盘，按 storyText 重建，避免快照体积膨胀
+  const ctx = prepareStoryContext(s.storyText, splitStoryChunks(s.storyText, s.chunkSize));
+  s.storyChunks = ctx.storyChunks;
+  s.storyBible = ctx.storyBible;
+  s.contextStats = ctx.contextStats;
+  s.mirror = {
+    user: (t) => mirrorToHimo("user", t),
+    assistant: (t) => mirrorToHimo("assistant", t),
+  };
+  return s;
+}
+
+function findWritebackTarget(target) {
+  if (!target || typeof target !== "object") return null;
+  try {
+    const ws = useWorkspace();
+    if (target.type === "subject.field") {
+      return (ws.subjects?.subjects || []).find((s) => String(s?.id) === String(target.subjectId)) || null;
+    }
+    if (target.type === "segment.field" || target.type === "segment.h3") {
+      return (ws.timeline?.segments || []).find((s) => String(s?.id) === String(target.segmentId)) || null;
+    }
+  } catch { /* pinia 未就绪 */ }
+  return null;
+}
+
+function applyWriteback(target, payload, lang = "") {
+  const obj = findWritebackTarget(target);
+  if (!obj) return false;
+  try {
+    const ws = useWorkspace();
+    if (target.type === "subject.field") {
+      obj[target.field] = String(payload || "");
+    } else if (target.type === "segment.field") {
+      obj[target.field] = String(payload || "");
+    } else if (target.type === "segment.h3") {
+      const h3 = obj.h3PromptJson && typeof obj.h3PromptJson === "object" ? obj.h3PromptJson : {};
+      for (const k of ["summary", "detailed_description", "overall_soundscape", "non_diegetic_music"]) {
+        if (payload && k in payload) h3[k] = payload[k];
+      }
+      obj.h3PromptJson = h3;
+      ElMessage.success(lang === "en" ? "英文 H3 提示词已写入（可从来源重新打开继续调整）" : "中文 H3 提示词已写入（可从来源重新打开继续调整）");
+    }
+    ws.markDirty();
+    return true;
+  } catch { return false; }
+}
+
+function rebindCallbacks(id, plain) {
+  const target = plain?.config?.writebackTarget;
+  writebackMissing.value = false;
+  if (!target) return;
+  if (!findWritebackTarget(target)) {
+    writebackMissing.value = true;
+    return;
+  }
+  const himo = useHimo();
+  const isH3 = (plain.config.taskList || []).some((t) => t?.runner === "shotH3");
+  config.getPrompt = () => String(useHimo().sessionOf(String(id))?.initialTask?.prompt || plain.config.prompt || "");
+  config.onBringBack = isH3 ? null : (text) => applyWriteback(target, text);
+  config.onShotH3 = isH3 ? (data, lang) => applyWriteback(target, data, lang) : null;
+  himo.registerCallbacks(String(id), { onBringBack: config.onBringBack });
+}
+
+function safeHydrateState(plain) {
+  try { return hydrateState(plain); } catch (e) {
+    console.warn("[importController] 导入上下文重建失败，退化为基础状态", e);
+    const s = createImportState({ storyText: plain?.storyText || "" });
+    for (const k of STATE_PLAIN_KEYS) {
+      if (k in (plain || {})) s[k] = jsonClone(plain[k]);
+    }
+    s.chunkSize = Math.max(500, Number(s.chunkSize) || 4000);
+    s.storyChunks = splitStoryChunks(s.storyText, s.chunkSize);
+    s.storyBible = null;
+    s.contextStats = null;
+    s.mirror = {
+      user: (t) => mirrorToHimo("user", t),
+      assistant: (t) => mirrorToHimo("assistant", t),
+    };
+    return s;
+  }
+}
+
+function hydrateRuntimeSnapshot(plain) {
+  const snap = {
+    config: { ...(plain.config || {}) },
+    stepState: jsonClone(plain.stepState) || {},
+    taskDocs: jsonClone(plain.taskDocs) || {},
+    taskSelectedDocs: jsonClone(plain.taskSelectedDocs) || {},
+    taskSettings: jsonClone(plain.taskSettings) || {},
+    logs: jsonClone(plain.logs) || [],
+    runError: plain.runError || "",
+    state: safeHydrateState(plain.state),
+    token: null,
+    storyboardSynced: !!plain.storyboardSynced,
+    storyboardFailures: jsonClone(plain.storyboardFailures) || [],
+    autoRunning: false,
+    autoCancelled: false,
+    elapsed: Number(plain.elapsed) || 0,
+    stageText: plain.stageText || "",
+    debugTail: jsonClone(plain.debugTail) || [],
+    lastAttempt: jsonClone(plain.lastAttempt),
+    recoveringLast: false,
+    promptImporting: false,
+    h3Fail: { visible: false, info: jsonClone(plain.h3Fail?.info) || null, resolve: null },
+    planTableVisible: !!plain.planTableVisible,
+    plain,
+    hydrated: true,
+  };
+  // 刷新会断开进行中的 HTTP 请求，不能假装仍在跑：改成可续跑的中断态
+  for (const st of Object.values(snap.stepState)) {
+    if (st?.status === "running") st.status = "interrupted";
+  }
+  snap.config.taskList = Array.isArray(snap.config.taskList) ? snap.config.taskList : [];
+  return snap;
+}
 
 function captureSnapshot(id) {
   if (!id) return;
@@ -100,6 +356,7 @@ function captureSnapshot(id) {
     stepState: { ...stepState },
     taskDocs: { ...taskDocs },
     taskSelectedDocs: { ...taskSelectedDocs },
+    taskSettings: { ...taskSettings },
     logs: logs.value.slice(),
     runError: runError.value,
     state: stateRef.value,
@@ -116,7 +373,9 @@ function captureSnapshot(id) {
     promptImporting: promptImporting.value,
     h3Fail: { visible: h3Fail.visible, info: h3Fail.info, resolve: h3Fail.resolve },
     planTableVisible: planTableVisible.value,
+    hydrated: false,
   });
+  persistPlain(String(id));
 }
 
 function restoreSnapshot(id) {
@@ -133,6 +392,7 @@ function restoreSnapshot(id) {
   Object.assign(stepState, snap.stepState);
   Object.assign(taskDocs, snap.taskDocs);
   Object.assign(taskSelectedDocs, snap.taskSelectedDocs);
+  Object.assign(taskSettings, snap.taskSettings || {});
   logs.value = snap.logs.slice();
   runError.value = snap.runError;
   stateRef.value = snap.state;
@@ -151,6 +411,7 @@ function restoreSnapshot(id) {
   h3Fail.info = snap.h3Fail.info;
   h3Fail.resolve = snap.h3Fail.resolve;
   planTableVisible.value = snap.planTableVisible;
+  if (snap.hydrated) rebindCallbacks(String(id), snap.plain);
 }
 
 let activeSwitchWatchRegistered = false;
@@ -166,6 +427,59 @@ function ensureActiveSwitchWatch() {
     if (newId !== config.himoSessionId) restoreSnapshot(newId);
   });
 }
+
+/** 页面加载后调用一次：把会话里持久化的快照还原到内存，并恢复当前激活会话 */
+export function initTaskSnapshots() {
+  if (snapshotsLoaded) return;
+  // 抽屉比 workspace 加载更早挂载；数据未到位时不标记已加载，等 loaded 后再调
+  if (!useWorkspace().loaded) return;
+  snapshotsLoaded = true;
+  hydrating = true;
+  try {
+    const himo = useHimo();
+    for (const s of himo.sessions || []) {
+      const plain = s?.taskSnapshot || readLocalSnapshot(String(s.id));
+      if (!plain || plain.version !== SNAPSHOT_VERSION) continue;
+      try {
+        const snap = hydrateRuntimeSnapshot(plain);
+        sessionSnapshots.set(String(s.id), snap);
+        console.info("[importController] 已恢复任务快照", {
+          id: s.id, steps: (snap.config.taskList || []).length, from: s?.taskSnapshot ? "workspace" : "localStorage",
+        });
+      } catch (e) {
+        console.warn("[importController] 任务快照恢复失败", s.id, e);
+      }
+    }
+  } finally {
+    hydrating = false;
+  }
+  ensureActiveSwitchWatch();
+  const active = String(useHimo().activeId || "");
+  if (active && active !== config.himoSessionId && sessionSnapshots.has(active)) {
+    restoreSnapshot(active);
+  }
+}
+
+/** 刷新中断后继续：把 interrupted 步骤归位，复用一键导入跳过已完成步骤 */
+export function resumeInterrupted() {
+  const keys = (config.taskList || [])
+    .filter((t) => stepState[t.key]?.status === "interrupted")
+    .map((t) => t.key);
+  if (!keys.length) return;
+  hydrating = false;
+  for (const k of keys) {
+    stepState[k].status = "idle";
+    stepState[k].summary = "已从刷新中断处恢复，等待继续";
+  }
+  runError.value = "";
+  autoCancelled.value = false;
+  schedulePersist();
+  void runAllSteps();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", flushPersist);
+}
 // 每个 task 的技能文档多选：点击切换，再次点击同一文档则取消该项
 export function selectTaskDoc(key, id) {
   const sid = String(id || "");
@@ -175,6 +489,18 @@ export function selectTaskDoc(key, id) {
   if (idx >= 0) arr.splice(idx, 1);
   else arr.push(sid);
   taskSelectedDocs[key] = arr;
+  schedulePersist();
+}
+
+/** 每任务技能参数：分镜扩写对话强度（0-100） */
+export function getTaskDialogueIntensity(key) {
+  const v = Number(taskSettings[key]?.dialogueIntensity);
+  return Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 50;
+}
+export function setTaskDialogueIntensity(key, value) {
+  const v = Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+  taskSettings[key] = { ...(taskSettings[key] || {}), dialogueIntensity: v };
+  schedulePersist();
 }
 export function getImportState() {
   return stateRef.value;
@@ -330,6 +656,7 @@ function mirrorToHimo(role, text) {
 function addLog(level, msg) {
   logs.value.push({ level, msg, time: new Date().toLocaleTimeString() });
   logToHimo(level, msg);
+  schedulePersist();
 }
 
 // 导入状态（懒建）：自动导入提示词与各步骤共用同一份上下文
@@ -423,6 +750,7 @@ async function autoImportPrompt() {
     ElMessage.error(`提示词导入失败：${msg}`);
   } finally {
     promptImporting.value = false;
+    schedulePersist();
   }
   // 分镜导入流程：索引建立成功后自动执行首个 task「分镜规划」（generate 流程无该 task，不触发）
   if (ok && config.kind !== "generate") {
@@ -441,12 +769,15 @@ async function autoImportPrompt() {
 export function configureImport({
   site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
   taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
-  onBringBack = null, onShotH3 = null, title = "", kind = "", modeLocked = true,
+  onBringBack = null, onShotH3 = null, writebackTarget = null,
+  title = "", kind = "", modeLocked = true,
   compactImport = true, chunkSize = 4000, maxShotsPerBatch = 3, maxTokens = 32768,
 } = {}) {
   // 切 tab 后任务态按会话隔离：先保存上一次绑定会话的任务态，再重置为本次任务
+  initTaskSnapshots();
   ensureActiveSwitchWatch();
   captureSnapshot(config.himoSessionId);
+  writebackMissing.value = false;
   // mode 必须来自 LLM_MODES：split-button 的主按钮 click 会把 PointerEvent
   // 传给 goRun，若不清洗会把 "[object PointerEvent]" 写进会话 LLM 设置。
   const explicitMode = LLM_MODES.some((m) => m.value === mode) ? String(mode) : "";
@@ -465,6 +796,7 @@ export function configureImport({
   config.getPrompt = typeof getPrompt === "function" ? getPrompt : null;
   config.onBringBack = typeof onBringBack === "function" ? onBringBack : null;
   config.onShotH3 = typeof onShotH3 === "function" ? onShotH3 : null;
+  config.writebackTarget = writebackTarget ? jsonClone(writebackTarget) : null;
   config.kind = String(kind || "");
   config.compactImport = compactImport !== false;
   config.chunkSize = Math.max(500, Number(chunkSize) || 4000);
@@ -498,6 +830,7 @@ export function configureImport({
   for (const task of config.taskList) {
     taskDocs[task.key] = [];
     taskSelectedDocs[task.key] = [];
+    if (taskSettings[task.key] == null) taskSettings[task.key] = { dialogueIntensity: 50 };
     // 分镜规划由内置 storyboard-plan 文档驱动，无可选技能、不解析技能文档
     if (task.auto || task.key === "plan") continue;
     void resolveTaskDocs(task).then((docs) => {
@@ -532,6 +865,8 @@ export function configureImport({
       registerImportClose(s.id, { site: config.site, chatId: config.sessionId });
     }
     config.himoSessionId = String(s.id || "");
+    // 立刻落一份骨架快照：刷新发生在规划开始前也能保住任务列表
+    persistPlain(config.himoSessionId);
     himo.activeId = config.himoSessionId;
     himo.drawerVisible = true;
   } catch (e) {
@@ -547,6 +882,7 @@ function resetRun() {
   for (const k of Object.keys(stepState)) delete stepState[k];
   for (const k of Object.keys(taskDocs)) delete taskDocs[k];
   for (const k of Object.keys(taskSelectedDocs)) delete taskSelectedDocs[k];
+  for (const k of Object.keys(taskSettings)) delete taskSettings[k];
   config.taskList = []; // 避免切到未配置任务的 tab 时残留上一个会话的步骤
   logs.value = [];
   runError.value = "";
@@ -784,6 +1120,7 @@ async function runShotH3Task(task) {
   } finally {
     runningStep.value = "";
     stopElapsed();
+    schedulePersist();
   }
 }
 
@@ -832,6 +1169,7 @@ async function runGenerateTask(task) {
   } finally {
     runningStep.value = "";
     stopElapsed();
+    schedulePersist();
   }
 }
 
@@ -857,7 +1195,21 @@ async function execStep(step) {
   ensureState();
   // 本步骤所选技能文档（任务行技能按钮，单选）的 md → system 注入本步骤全部 LLM 调用
   const state0 = stateRef.value;
-  state0.systemExtra = await resolveTaskSystem(step, config.prompt);
+  const extra = await resolveTaskSystem(step, config.prompt);
+  if (key === "storyboard") state0.dialogueIntensity = getTaskDialogueIntensity("storyboard");
+  // 策略3 分镜设计：勾选「分镜扩写」时把扩写文档拆出来供前置扩写阶段使用，
+  // 设计调用只保留其余文档，避免扩写文档在设计阶段二次生效（先扩写、后设计）
+  if (key === "storyboard" && state0.compactImport && state0.planReady) {
+    const blocks = String(extra || "").split(/(?=【技能文档：)/).map((s) => s.trim()).filter(Boolean);
+    const expandBlocks = blocks.filter((b) => b.startsWith("【技能文档：分镜扩写】"));
+    state0.expandSelected = expandBlocks.length > 0;
+    state0.expandDoc = expandBlocks.map((b) => b.replace(/^【技能文档：分镜扩写】\s*/, "")).join("\n\n");
+    state0.systemExtra = blocks.filter((b) => !b.startsWith("【技能文档：分镜扩写】")).join("\n\n");
+  } else {
+    state0.expandSelected = false;
+    state0.expandDoc = "";
+    state0.systemExtra = extra;
+  }
   if (config.prompt && key === "outline") {
     addLog("info", config.compactImport
       ? "故事导入模式：正文已建立本地故事索引，后续步骤按最小上下文包执行"
@@ -870,6 +1222,7 @@ async function execStep(step) {
   const st = stepOf(key);
   st.status = "running";
   runError.value = "";
+  schedulePersist();
   // 记录本次网页步骤的会话上下文：调用失败但站点已产出时用于补救读取
   lastAttempt.value = {
     key,
@@ -900,6 +1253,7 @@ async function execStep(step) {
     st.status = "done";
     st.synced = false;
     st.summary = summarize(key, result);
+    schedulePersist();
     // 分镜逐批已写入导演台：这里只补齐全局提示词并标记，避免整批重复追加
     if (key === "storyboard" && state.compactImport && onBatchSync) {
       const gp = String(state.globalPrompt || "").trim();
@@ -928,6 +1282,7 @@ async function execStep(step) {
     runningStep.value = "";
     stopElapsed();
     tokenRef.value = null;
+    schedulePersist();
   }
 }
 
@@ -1105,6 +1460,7 @@ async function retryStoryboard() {
 
 function stepBadge(st) {
   if (st.status === "running") return { text: "执行中", cls: "running" };
+  if (st.status === "interrupted") return { text: "已中断", cls: "error" };
   if (st.status === "error") return { text: "失败", cls: "error" };
   if (st.status === "done" && st.synced) return { text: "已写入", cls: "synced" };
   if (st.status === "done" || st.status === "warn") return { text: "已完成", cls: "done" };
@@ -1141,7 +1497,7 @@ export {
   // 状态
   stepState, logs, runningStep, runError, storyboardSynced, storyboardFailures,
   autoCancelled, elapsed, stageText, debugTail, h3Fail, promptImporting,
-  lastAttempt, recoveringLast, taskDocs, taskSelectedDocs, planPending,
+  lastAttempt, recoveringLast, taskDocs, taskSelectedDocs, taskSettings, planPending, writebackMissing,
   config as importConfig,
   // 步骤
   IMPORT_STEPS, canRun, runHint, runStep, runAllSteps, cancelRun, recoverLastOutput,

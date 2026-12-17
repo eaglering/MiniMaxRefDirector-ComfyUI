@@ -214,6 +214,11 @@ export function createImportState(opts = {}) {
     // 分镜逐批执行：成功批次缓存（batch_index → shots）+ 失败批次，用于断点续跑/重试
     storyboardDone: {},
     storyboardFailures: [], // [{batch_index, label, error}]
+    // 分镜设计前置扩写：仅勾选「分镜扩写」时启用；文档与设计文档分开注入，避免重复扩写
+    expandSelected: false,
+    expandDoc: "",
+    expandedDone: {},      // batch_index → 扩写后的批次原文（断点续跑缓存）
+    dialogueIntensity: 50, // 分镜扩写对话强度 0-100（50 = 技能默认框架）
     // 策略3：智能分镜规划状态
     planChatId: "",        // 规划阶段当前会话
     planReady: false,      // 规划表是否已确认（storyboard 前置条件）
@@ -379,7 +384,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
   if (!tpl) {
     tpl = "# 分镜规划师\n把故事拆成事件镜并分批，只输出 JSON：\n{{input}}\n"
         + "输出 {beat_plan:[{index,source_ref,event,suggested_duration}],"
-        + "batches:[{batch_index,beat_indices,source_text,context_chars}],need_new_session,next_cursor}";
+        + "batches:[{batch_index,beat_indices,summary,source_text,context_chars}],need_new_session,next_cursor}";
   }
 
   const chunks = splitStoryChunksImpl(text, CONTEXT_LIMITS.planChunkChars);
@@ -401,7 +406,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
     }
     const packet = buildBeatPlanPacket(state, chunk, state.planCursor);
     // P1 文案同步：source_text 由本地按 source_ref 精确切分，不再让 LLM 摘录整段原文（那是重复源头）
-    const input = packet + "\n\n请为每个 beat 标注准确的 source_ref（本片段内的段落序号）；batches 只需给出 beat_indices，source_text 留空由系统按引用自动切分。";
+    const input = packet + "\n\n请为每个 beat 标注准确的 source_ref（本片段内的段落序号）；batches 只需给出 beat_indices 与简短 summary（前情+本批接续点），source_text 留空由系统按引用自动切分。";
     const prompt = fillTemplate(tpl, { input, description: "", retention: "", type: "", duration: "" });
 
     let plan = null;
@@ -416,7 +421,10 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       respChatId = String(resp.chatId || "");
       try {
         plan = validateBeatPlan(parseJsonOrFail(respText, { what: "分镜规划", onLog }));
-      } catch { plan = null; }
+      } catch (e) {
+        plan = null;
+        onLog("warn", `片段 ${i + 1}/${chunks.length} 第 ${attempt + 1} 次规划结果无法解析（${e?.message || e}）${attempt < 1 ? "，重试…" : ""}`);
+      }
     }
     if (!plan) {
       throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
@@ -438,12 +446,16 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       beat_indices.forEach((bi, j) => {
         const beat = state.beatPlan.find((x) => x.index === bi);
         const s = String(beat?.source_text || "").trim();
-        if (s) parts.push(`【情节点 ${j + 1}｜beat ${bi}${beat?.event ? `：${beat.event}` : ""}】\n${s}`);
+        if (s) parts.push(`【情节点 ${j + 1}】（规划事件仅供参考：${beat?.event || "无"}）\n${s}`);
       });
       const source_text = parts.join("\n\n");
+      const summary = String(bt.summary || "").slice(0, 120)
+        || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
+          .filter(Boolean).join("；").slice(0, 120);
       state.planBatches.push({
         batch_index: state.planBatches.length + 1,
         beat_indices,
+        summary,
         source_text,
         context_chars: source_text.length,
       });
@@ -479,6 +491,7 @@ export function confirmBeatPlan(state, edited) {
   // 每次确认规划表都重置分镜续跑缓存：确认是重新执行分镜的入口，
   // 避免按 batch_index 复用修复前生成的重复镜头
   state.storyboardDone = {};
+  state.expandedDone = {};
   state.storyboardFailures = [];
   if (!state.planBatches?.length) throw new Error("规划表为空，请先执行分镜规划");
   state.planReady = true;
@@ -671,6 +684,118 @@ function finishOutline(state, outline, onLog) {
   return outline;
 }
 
+/** 对话强度（0-100）→ 覆盖扩写技能「密度由戏定」的明确指令；50 = 技能默认框架 */
+function dialogueIntensityInstruction(level) {
+  const v = Math.min(100, Math.max(0, Number(level) || 0));
+  const band = v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡（技能默认：密度由戏定）" : v <= 80 ? "偏多" : "密集";
+  const detail = v <= 20
+    ? "只保留原文已有的台词，一律不主动补对白/心声；空镜与动作镜用呼吸、脚步、环境音承担表演。"
+    : v <= 40
+      ? "仅在原文已有对戏且情绪/信息明显需要时补 1 句点睛台词或极短心声；动作、赶路、环境镜不补。"
+      : v <= 60
+        ? "按技能文档第四节框架自行判断：对峙/嘴仗说满，危机/动作留点睛短句，转场克制。"
+        : v <= 80
+          ? "有两人以上交流的镜头至少写 2–3 句来回（施压→回应→反应），单人镜可补一两句极短心声；赶路/纯环境镜仍不硬凑。"
+          : "对戏镜头写回合制短句交锋，15 秒台词总量控制在 60–95 字；动作/危机镜也至少留 1–2 句点睛台词或心声，沉默只作有功能的一拍。";
+  return `【对话强度覆盖：${band}（${v}/100）】\n${detail}\n此项优先于技能文档「对话密度决策框架」的参考量，但台词质量规则照旧：原文台词逐字保留、态度+信息+潜台词、泄露顺序、听者反应、不得新增角色/改剧情、相邻镜不复读。字数下限不因对话强度降低。`;
+}
+
+/** 通用扩写调用：只注入扩写文档，返回与输入同序的 prompt 数组；失败返回 [] */
+async function expandSegmentsWithSkill(state, segments, expandTpl, { onLog, token, what, extraInstruction = "", failHint = "降级使用原文" }) {
+  if (!segments.length) return [];
+  const llmState = { ...state, systemExtra: "" }; // 屏蔽设计文档，避免指令冲突
+  const adapter = [
+    "下面是待扩写的 segments。请严格按「分镜扩写」技能文档，把每个 segment.prompt 从静态描写扩写成正在发生的过程；原文已有的台词/字幕/音效/环境音逐字保留，其余五个字段一律保持原值。",
+    extraInstruction,
+    "【输入】",
+    "```json",
+    JSON.stringify({ segments }, null, 2),
+    "```",
+    "只输出一个 JSON 代码块，结构与输入相同（每个 segment 仍只含五个字段），按原顺序返回。",
+  ].filter(Boolean).join("\n");
+  const system = `【技能文档：分镜扩写】\n${expandTpl}`;
+
+  let expanded = null;
+  let lastErr = "";
+  for (let attempt = 0; attempt < 3 && !expanded; attempt += 1) {
+    checkCancelled(token);
+    try {
+      const resp = await askCompactJson(llmState, { system, prompt: adapter, what, onLog, stepKey: "expand" });
+      const segs = Array.isArray(resp.json?.segments) ? resp.json.segments : null;
+      if (segs && segs.length === segments.length) {
+        expanded = segs.map((s, i) => String(s?.prompt || segments[i].prompt).trim());
+      } else {
+        lastErr = `扩写返回 ${segs ? segs.length : 0} 段，期望 ${segments.length} 段`;
+      }
+    } catch (e) {
+      lastErr = e?.message || String(e);
+    }
+    if (!expanded && attempt < 2) {
+      onLog("warn", `${what} 第 ${attempt + 1} 次失败（${lastErr}），重试…`);
+      await humanGap(2, 5);
+    }
+  }
+  if (!expanded) {
+    onLog("warn", `${what} 失败（${lastErr}），${failHint}`);
+    return [];
+  }
+  return expanded;
+}
+
+/** 前置扩写：复用「分镜扩写」文档，把批次原文按情节点扩写成过程性描述 */
+async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }) {
+  const beatIndices = Array.isArray(batch?.beat_indices) ? batch.beat_indices : [];
+  const beats = beatIndices.map((n) => (state.beatPlan || []).find((b) => Number(b.index) === Number(n)));
+  const segments = beats.map((b) => ({
+    prompt: String(b?.source_text || b?.event || "").trim(),
+    duration_seconds: Math.min(15, Math.max(5, Number(b?.suggested_duration) || 10)),
+    guide_strength: 22,
+    first_frame_prompt: "",
+    last_frame_prompt: "",
+  })).filter((s) => s.prompt);
+  if (!segments.length) return "";
+
+  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
+    onLog, token, what,
+    extraInstruction: [
+      `【本批故事摘要（仅供承接定位，不得据此新增剧情）】\n${String(batch?.summary || "").slice(0, 120)}`,
+      dialogueIntensityInstruction(state.dialogueIntensity),
+    ].join("\n"),
+    failHint: "本批降级使用原始批次文本",
+  });
+  if (!prompts.length) return "";
+  return beats.map((b, j) => `【情节点 ${j + 1}】（规划事件仅供参考：${b?.event || "无"}）\n${prompts[j]}`).join("\n\n");
+}
+
+/** 兜底修复：设计后若提示词短于 duration_seconds×75，用扩写技能补回字数 */
+async function repairShortShotPrompts(state, shots, expandTpl, { onLog, token, what }) {
+  const floor = (s) => Math.max(1, Number(s?.duration_seconds) || 10) * 75;
+  const idxs = shots.map((_, i) => i).filter((i) => String(shots[i]?.prompt || "").length < floor(shots[i]));
+  if (!idxs.length) return 0;
+  const segments = idxs.map((i) => {
+    const s = shots[i];
+    return {
+      prompt: String(s.prompt || ""),
+      duration_seconds: Math.min(20, Math.max(3, Number(s.duration_seconds) || 10)),
+      guide_strength: Number(s.guide_strength) || 22,
+      first_frame_prompt: String(s.first_frame_prompt || ""),
+      last_frame_prompt: String(s.last_frame_prompt || ""),
+    };
+  });
+  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
+    onLog, token, what,
+    extraInstruction: [
+      `【硬性目标】每个 prompt 必须达到 duration_seconds × 75 个中文字符（15 秒 ≥1125 字）；当前 ${idxs.length} 个镜头不达标，请按扩写技能补全过程细节直到达标。`,
+      "【只补过程，不改事实】保留原 prompt 里的全部台词 <#角色名:...> 逐字不变，不得新增角色/场景/道具、不得改剧情。",
+      dialogueIntensityInstruction(state.dialogueIntensity),
+    ].join("\n"),
+    failHint: "保留原提示词，不再修复",
+  });
+  if (!prompts.length) return 0;
+  idxs.forEach((i, k) => { shots[i] = { ...shots[i], prompt: prompts[k] }; });
+  return idxs.length;
+}
+
 async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, retryIndices = [] }) {
   if (!state.storyText) throw new Error("请先执行「分镜规划」步骤");
   // 策略3：分镜规划是唯一入口，必须先执行并确认规划表，不降级为按字数分片
@@ -684,8 +809,23 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
   if (!state.storyboardDone || typeof state.storyboardDone !== "object" || Array.isArray(state.storyboardDone)) {
     state.storyboardDone = {};
   }
+  if (!state.expandedDone || typeof state.expandedDone !== "object" || Array.isArray(state.expandedDone)) {
+    state.expandedDone = {};
+  }
   const done = state.storyboardDone;
+  const expanded = state.expandedDone;
   const force = new Set((Array.isArray(retryIndices) ? retryIndices : []).map(Number));
+  // 勾选「分镜扩写」时先逐批扩写原文，再做分镜设计；未勾选保持原流程
+  const useExpand = !!state.expandSelected;
+  let expandTpl = "";
+  if (useExpand) {
+    expandTpl = String(state.expandDoc || "").trim();
+    if (!expandTpl) {
+      try { expandTpl = await loadSkill("storyboard-expand"); }
+      catch (e) { onLog("warn", `未找到「分镜扩写」技能文档（${e?.message || e}），本步按原流程设计`); }
+    }
+    if (expandTpl) onLog("info", "已启用前置扩写：用「分镜扩写」逐批扩写原文后再做分镜设计");
+  }
   const collected = [];
   const failures = [];
   let globalPrompt = String(state.globalPrompt || "");
@@ -701,6 +841,17 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
       continue;
     }
     if (i > 0) await humanGap(2, 5);
+    if (useExpand && expandTpl && !expanded[key]) {
+      expanded[key] = await expandBatchSource(state, state.planBatches[i], expandTpl, {
+        onLog, token, what: `${packet.label} 前置扩写`,
+      });
+    }
+    if (expanded[key]) {
+      packet.prompt = buildStoryboardPacketFromPlan(state, state.planBatches[i], expanded[key], {
+        expandEnabled: true,
+        dialogueIntensity: state.dialogueIntensity,
+      }).prompt;
+    }
     const prompt = fillTemplate(sbTpl, {
       input: packet.prompt,
       timeline_digest: state.timelineDigest,
@@ -739,6 +890,12 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
       continue;
     }
     const normalized = normalizeStoryboardShots(shots, packet.chunkIndex);
+    if (useExpand && expandTpl) {
+      const fixed = await repairShortShotPrompts(state, normalized, expandTpl, {
+        onLog, token, what: `${packet.label} 字数兜底修复`,
+      });
+      if (fixed) onLog("warn", `${packet.label} 有 ${fixed} 个镜头提示词短于下限，已用扩写技能补齐`);
+    }
     done[key] = normalized;
     collected.push(...normalized);
     state.shots = collected.slice();
