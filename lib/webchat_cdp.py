@@ -497,9 +497,16 @@ async def _complete(
     def _cancelled() -> bool:
         return cancel_evt.is_set()
 
+    # sent_text：实际提交给站点的完整正文（含 layer_rule/system/prompt/图片转述），
+    # 原样回传前端供 Himo 气泡镜像，前端不再自行拼装“假请求”。
+    sent_text = text
+
     def _result(ok: bool, msg: str = "", reply: str = "", cid: str = "", risk: bool = False) -> dict:
         st["cancel"] = None
-        return {"ok": ok, "text": reply, "error": msg, "chat_id": cid, "risk": bool(risk)}
+        return {
+            "ok": ok, "text": reply, "error": msg, "chat_id": cid,
+            "risk": bool(risk), "sent_text": sent_text,
+        }
 
     async def _cooldown(seconds: float) -> None:
         """可取消的冷却等待。"""
@@ -541,6 +548,7 @@ async def _complete(
                         caption = _caption_images(image_paths)
                         if caption:
                             send_text = f"{text}\n\n【参考图片说明（原图无法经网页上传，已转述）】\n{caption}"
+                sent_text = send_text
                 baseline = await driver.send_prompt(mgr, page, send_text, _cancelled)
                 reply = await driver.get_reply(
                     mgr, page, baseline, expect_json, min(REPLY_TIMEOUT_S, budget), _cancelled

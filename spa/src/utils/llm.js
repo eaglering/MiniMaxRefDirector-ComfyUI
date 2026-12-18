@@ -65,6 +65,7 @@ async function webchatComplete({
       chat_id: String(data.chatId || ""),
       error: String(data.error || ""),
       risk: !!data.risk,
+      sentText: String(data.sentText || data.sent_text || ""),
     };
   } catch (e) {
     const aborted = e?.name === "AbortError";
@@ -90,6 +91,7 @@ function throwCompleteError(resp, site) {
   err.risk = !!resp?.risk || /未检测到|发送未生效/.test(resp?.error || "");
   // 失败响应也带回会话 id：站点可能已产出，只是本端未捕捉到回复流
   err.chatId = String(resp?.chat_id || "");
+  err.sentText = String(resp?.sentText || resp?.sent_text || "");
   throw err;
 }
 
@@ -502,6 +504,23 @@ export async function deepseekCompleteNewSession(
   });
   if (!resp.ok) throwCompleteError(resp, site);
   return { text: resp.text, chatId: resp.chat_id };
+}
+
+// 带 sentText 的会话内调用：sentText 是后端实际提交给站点的完整正文，
+// 供 Himo 气泡原样镜像，前端不自行拼装替代文本。
+export async function deepseekCompleteInSessionMeta(_extensionId, opts = {}) {
+  const site = String(opts.site || "deepseek");
+  const resp = await webchatComplete({ ...opts, site, sessionMode: "reuse" });
+  if (!resp.ok) throwCompleteError(resp, site);
+  return { text: resp.text, chatId: String(resp.chatId || ""), sentText: resp.sentText };
+}
+
+// 带 sentText 的新会话调用；字段含义同上。
+export async function deepseekCompleteNewSessionMeta(_extensionId, opts = {}) {
+  const site = String(opts.site || "deepseek");
+  const resp = await webchatComplete({ ...opts, site, sessionMode: "new" });
+  if (!resp.ok) throwCompleteError(resp, site);
+  return { text: resp.text, chatId: String(resp.chatId || ""), sentText: resp.sentText };
 }
 
 // 页面自检：CDP 连接状态 + 三站标签页与页面定位状态，便于快速排查

@@ -821,6 +821,7 @@ async def spa_webchat_complete(request: web.Request) -> web.Response:
             "success": True, "ok": bool(result.get("ok")),
             "text": str(result.get("text") or ""),
             "chatId": str(result.get("chat_id") or ""),
+            "sentText": str(result.get("sent_text") or ""),
             "error": str(result.get("error") or ""),
         })
     except ValueError as e:

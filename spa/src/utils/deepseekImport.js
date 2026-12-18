@@ -19,8 +19,8 @@
 import { fetchSkillDoc, fetchSkillLibrary } from "../api/client.js";
 import {
   buildWebChatH3System,
-  deepseekCompleteInSession,
-  deepseekCompleteNewSession,
+  deepseekCompleteInSessionMeta,
+  deepseekCompleteNewSessionMeta,
   deepseekDeleteSession,
   generateText,
   normalizeH3Json,
@@ -32,7 +32,7 @@ import {
   STORY_CHUNK_SIZE,
   CONTEXT_LIMITS,
   applyPlanEdits,
-  assignBeatSources,
+  storyParagraphs,
   attachBibleIds,
   buildAudioPacket,
   buildBeatPlanPacket,
@@ -161,12 +161,13 @@ async function genJsonInSession(state, chatId, prompt, what = "网页会话", on
   }
   let text;
   if (state.site) {
-    mirrorUser(state, prompt);
-    text = await deepseekCompleteInSession("", {
+    const r = await deepseekCompleteInSessionMeta("", {
       prompt, chatId, expectJson: true, site: state.site,
       system: withExtraSystem(state, "", prompt), cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
     });
+    mirrorSentUser(state, r.sentText, prompt);
+    text = r.text;
     mirrorAssistant(state, text);
   } else {
     text = await serverComplete(state, { prompt, withHistory: true });
@@ -271,6 +272,10 @@ function mirrorUser(state, text) {
 function mirrorAssistant(state, text) {
   try { state.mirror?.assistant?.(text); } catch { /* 同上 */ }
 }
+// 只镜像后端回传的 sentText（真正提交给站点的正文）；无 sentText 时用调用方提供的原包兜底
+function mirrorSentUser(state, sentText, fallback = "") {
+  mirrorUser(state, String(sentText || fallback));
+}
 
 function serverLlmOptions(state) {
   const llm = { ...(state.llm || {}) };
@@ -286,8 +291,9 @@ async function serverComplete(state, { system = "", prompt = "", withHistory = f
         .join("\n\n")
     : "";
   const full = history ? `${history}\n\n用户：${prompt}` : prompt;
-  const text = await generateText(serverLlmOptions(state), { system: withExtraSystem(state, system, full), prompt: full });
-  mirrorUser(state, prompt);
+  const actualSystem = withExtraSystem(state, system, full);
+  const text = await generateText(serverLlmOptions(state), { system: actualSystem, prompt: full });
+  mirrorSentUser(state, actualSystem ? `${actualSystem}\n\n${full}` : full, prompt);
   mirrorAssistant(state, text);
   if (withHistory) {
     state.localMessages.push({ role: "user", text: prompt });
@@ -299,11 +305,11 @@ async function serverComplete(state, { system = "", prompt = "", withHistory = f
 // 新会话发送（proxy 返回 { text, chatId }；服务端 chatId 恒空）
 async function transportNew(state, { system = "", prompt = "", expectJson = false, keepSession = false }) {
   if (state.site) {
-    mirrorUser(state, prompt);
-    const r = await deepseekCompleteNewSession("", {
+    const r = await deepseekCompleteNewSessionMeta("", {
       site: state.site, system: withExtraSystem(state, system, prompt), prompt, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession,
     });
+    mirrorSentUser(state, r.sentText, prompt);
     mirrorAssistant(state, r.text);
     return r;
   }
@@ -313,13 +319,13 @@ async function transportNew(state, { system = "", prompt = "", expectJson = fals
 // 会话内追问（proxy 复用 state.sessionId；服务端带本地历史）
 async function transportIn(state, { system = "", prompt = "", expectJson = false }) {
   if (state.site) {
-    mirrorUser(state, prompt);
-    const text = await deepseekCompleteInSession("", {
+    const r = await deepseekCompleteInSessionMeta("", {
       site: state.site, system: withExtraSystem(state, system, prompt), prompt, chatId: state.sessionId, expectJson,
       cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
     });
-    mirrorAssistant(state, text);
-    return text;
+    mirrorSentUser(state, r.sentText, prompt);
+    mirrorAssistant(state, r.text);
+    return r.text;
   }
   return serverComplete(state, { system, prompt, withHistory: true });
 }
@@ -333,23 +339,31 @@ async function askCompact(state, {
   if (!state.site) {
     return { text: await serverComplete(state, { system, prompt: packet }), chatId: "" };
   }
+  const baseOpts = {
+    site: state.site,
+    system: withExtraSystem(state, system, packet),
+    prompt: packet,
+    expectJson,
+    cdpEndpoint: state.cdp,
+    timeoutMs: LONG_TIMEOUT_MS,
+  };
   if (chatId) {
-    mirrorUser(state, packet);
-    const text = await deepseekCompleteInSession("", {
-      site: state.site, system: withExtraSystem(state, system, packet), prompt: packet, chatId,
-      expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
-    });
-    mirrorAssistant(state, text);
-    return { text: String(text || ""), chatId };
+    let r;
+    try {
+      r = await deepseekCompleteInSessionMeta("", { ...baseOpts, chatId });
+    } catch (e) {
+      if (e?.sentText) mirrorSentUser(state, e.sentText, packet);
+      throw e;
+    }
+    mirrorSentUser(state, r.sentText, packet);
+    mirrorAssistant(state, r.text);
+    return { text: String(r.text || ""), chatId };
   }
-  mirrorUser(state, packet);
   let resp;
   try {
-    resp = await deepseekCompleteNewSession("", {
-      site: state.site, system: withExtraSystem(state, system, packet), prompt: packet,
-      expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession: true,
-    });
+    resp = await deepseekCompleteNewSessionMeta("", { ...baseOpts, keepSession: true });
   } catch (e) {
+    if (e?.sentText) mirrorSentUser(state, e.sentText, packet);
     // 超时/风控失败时后端仍可能带回会话 id；记下来供「获取回复并重试」补救读取
     const failedChatId = String(e?.chatId || "");
     if (failedChatId) {
@@ -359,6 +373,7 @@ async function askCompact(state, {
     }
     throw e;
   }
+  mirrorSentUser(state, resp.sentText, packet);
   mirrorAssistant(state, resp.text);
   const nextChatId = String(resp.chatId || "");
   if (nextChatId) {
@@ -416,6 +431,10 @@ function enforcePlanBatches(sliced, plan, state) {
   const raw = Array.isArray(plan?.batches) ? plan.batches : [];
   const groups = [];
   const covered = new Set();
+  const spanOf = (ids) => {
+    const refs = ids.map((id) => Number(beatById.get(id)?.source_ref)).filter((n) => Number.isInteger(n));
+    return refs.length ? Math.max(...refs) - Math.min(...refs) + 1 : 1;
+  };
 
   for (const bt of raw) {
     const ids = [];
@@ -435,7 +454,7 @@ function enforcePlanBatches(sliced, plan, state) {
       chars = 0;
     };
     for (const id of ids) {
-      const len = String(beatById.get(id)?.source_text || "").length;
+      const len = spanOf([id]);
       if (cur.length >= maxShots || (cur.length && chars + len > maxChars)) flush(false);
       cur.push(id);
       chars += len;
@@ -455,13 +474,17 @@ function enforcePlanBatches(sliced, plan, state) {
     const ids = g.ids.filter((id) => beatById.has(id));
     const summary = String(g.summary || "").slice(0, 120)
       || ids.map((id) => String(beatById.get(id)?.event || "").trim()).filter(Boolean).slice(0, 2).join("；").slice(0, 120);
-    const contextChars = ids.reduce((n, id) => n + String(beatById.get(id)?.source_text || "").length, 0);
+    const refs = ids.map((id) => Number(beatById.get(id)?.source_ref)).filter((n) => Number.isInteger(n));
+    const source_start = refs.length ? Math.min(...refs) : 0;
+    const source_end = refs.length ? Math.max(...refs) : 0;
     return {
       batch_index: i + 1,
       beat_indices: ids,
       summary,
+      source_start,
+      source_end,
       source_text: "",
-      context_chars: contextChars,
+      context_chars: 0,
     };
   });
 }
@@ -545,15 +568,19 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
     }
 
-    // P0：按 source_ref 顺序把本片段原文切成每镜独占片段，不信任 LLM 填的 source_text
-    const sliced = assignBeatSources(chunk.text, plan.beat_plan);
+    // 规划只输出摘要与起止位置；代码按位置从原文原样截取，不识别/剔除任何行
+    const paras = storyParagraphs(chunk.text);
+    const sliced = plan.beat_plan.map((b) => ({
+      ...b,
+      source_text: paras[Number(b.source_ref)] || "",
+    }));
     // 本地强制分批：web-proxy 模型常把所有 beat 塞进一批，不能照单全收
     const modelBatchCount = Array.isArray(plan.batches) ? plan.batches.length : 0;
     const forcedBatches = enforcePlanBatches(sliced, plan, state);
     if (forcedBatches.length > modelBatchCount) {
       onLog("warn", `模型只给出 ${modelBatchCount} 批，本地按每批最多 ${state.maxShotsPerBatch} 镜拆成 ${forcedBatches.length} 批（web-proxy 同样分批执行）`);
     }
-    // 重编号 beat / batch，避免跨片段重复；每镜附带自己的原文片段
+    // 重编号 beat / batch，避免跨片段重复；故事正文由代码按 source_start/end 截取
     const beatMap = {};
     for (const b of sliced) {
       beatIndex += 1;
@@ -562,14 +589,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
     }
     for (const bt of forcedBatches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
-      // 每个 beat 的原文按序号单独列出，不再按字符串去重 —— 相同的短句也可能属于不同镜头
-      const parts = [];
-      beat_indices.forEach((bi, j) => {
-        const beat = state.beatPlan.find((x) => x.index === bi);
-        const s = String(beat?.source_text || "").trim();
-        if (s) parts.push(`【情节点 ${j + 1}】（规划事件仅供参考：${beat?.event || "无"}）\n${s}`);
-      });
-      const source_text = parts.join("\n\n");
+      const source_text = paras.slice(bt.source_start, bt.source_end + 1).join("\n");
       const summary = String(bt.summary || "").slice(0, 120)
         || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
           .filter(Boolean).join("；").slice(0, 120);
@@ -577,6 +597,8 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
         batch_index: state.planBatches.length + 1,
         beat_indices,
         summary,
+        source_start: bt.source_start,
+        source_end: bt.source_end,
         source_text,
         context_chars: source_text.length,
       });
@@ -669,8 +691,7 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
     `每收到一条只回复「已收到」三个字，不要分析、不要总结、不要展开；` +
     `等我明确说全文发送完毕并给出任务指令后，再开始正式任务。\n\n` +
     `【第 1/${total} 部分】\n${chunks[0]}`;
-  mirrorUser(state, firstPrompt);
-  const firstResp = await deepseekCompleteNewSession("", {
+  const firstResp = await deepseekCompleteNewSessionMeta("", {
     prompt: firstPrompt,
     expectJson: false,
     site: state.site,
@@ -678,6 +699,7 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
     timeoutMs: LONG_TIMEOUT_MS,
     keepSession: true,
   });
+  mirrorSentUser(state, firstResp.sentText, firstPrompt);
   mirrorAssistant(state, firstResp.text);
   if (!firstResp.chatId) {
     throw new Error("已发送第 1 条正文，但未能取得新会话 id（无法继续导入，请重试）");
@@ -694,8 +716,7 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
     onLog("info", `等待 ${gap}s 后发送第 ${i + 1} 条正文…`);
     await humanGap(3, 9);
     const chunkPrompt = `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`;
-    mirrorUser(state, chunkPrompt);
-    const reply = await deepseekCompleteInSession("", {
+    const r = await deepseekCompleteInSessionMeta("", {
       prompt: chunkPrompt,
       chatId,
       expectJson: false,
@@ -703,6 +724,8 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
     });
+    mirrorSentUser(state, r.sentText, chunkPrompt);
+    const reply = r.text;
     mirrorAssistant(state, reply);
     const brief = String(reply || "").replace(/\s+/g, "");
     if (brief.length > 30) {
@@ -716,8 +739,7 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
   await humanGap(3, 6);
   const finalPrompt = `以上 ${total} 条消息就是完整故事全文，现已全部发送完毕。` +
     `请只回复「已收到」，不要分析、不要总结；后续任务指令马上发出。`;
-  mirrorUser(state, finalPrompt);
-  const finalReply = await deepseekCompleteInSession("", {
+  const finalR = await deepseekCompleteInSessionMeta("", {
     prompt: finalPrompt,
     chatId,
     expectJson: false,
@@ -725,7 +747,8 @@ export async function runStoryImport(state, storyText, { token = null, onLog = (
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
   });
-  mirrorAssistant(state, finalReply);
+  mirrorSentUser(state, finalR.sentText, finalPrompt);
+  mirrorAssistant(state, finalR.text);
 
   // 导入成功：标记模式；本会话即后续分镜 / 主体 / 音频步骤的上下文载体。
   // 重复执行导入会重建会话：重置分镜会话指针与已产出结果，提示后续步骤需重跑
@@ -826,134 +849,45 @@ function dialogueIntensityInstruction(level) {
   return `【对话强度覆盖：${band}（${v}/100）】\n${detail}\n此项优先于技能文档「对话密度决策框架」的参考量，但台词质量规则照旧：原文台词逐字保留、态度+信息+潜台词、泄露顺序、听者反应、不得新增角色/改剧情、相邻镜不复读。字数下限不因对话强度降低。`;
 }
 
-/** 通用扩写调用：只注入扩写文档，返回与输入同序的 prompt 数组；失败返回 [] */
-async function expandSegmentsWithSkill(state, segments, expandTpl, { onLog, token, what, extraInstruction = "", failHint = "降级使用原文" }) {
-  if (!segments.length) return [];
-  const llmState = { ...state, systemExtra: "" }; // 屏蔽设计文档，避免指令冲突
-  const adapter = [
-    "下面是待扩写的 segments。请严格按「分镜扩写」技能文档，把每个 segment.prompt 从静态描写扩写成正在发生的过程；原文已有的台词/字幕/音效/环境音逐字保留，其余五个字段一律保持原值。",
-    extraInstruction,
-    "【输入】",
-    "```json",
-    JSON.stringify({ segments }, null, 2),
-    "```",
-    "只输出一个 JSON 代码块，结构与输入相同（每个 segment 仍只含五个字段），按原顺序返回。",
+/** 前置扩写：skill.md + 本批故事原文一次性发送，纯文本输入输出，无 JSON / 编号标题 */
+async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }) {
+  const source = String(batch?.source_text || "").trim();
+  if (!source) throw new Error(`${what}：规划未截取到本批故事正文`);
+  const llmState = { ...state, systemExtra: "" }; // 技能文档直接写入 prompt，Himo 气泡可见
+  const prompt = [
+    "【技能文档：分镜扩写】",
+    String(expandTpl || "").trim(),
+    "",
+    "【本批故事原文】",
+    source,
+    "",
+    `【本批摘要（仅供承接定位，不得替代故事正文）】\n${String(batch?.summary || "").slice(0, 120)}`,
+    dialogueIntensityInstruction(state.dialogueIntensity),
+    "",
+    "请严格按上述技能文档把【本批故事原文】扩写成普通故事正文。只输出扩写后的故事正文，不输出 JSON、不输出编号标题、不输出解释。原文已有台词/字幕/音效/环境音逐字保留。",
   ].filter(Boolean).join("\n");
-  const system = `【技能文档：分镜扩写】\n${expandTpl}`;
 
-  let expanded = null;
+  let text = "";
   let lastErr = "";
-  for (let attempt = 0; attempt < 3 && !expanded; attempt += 1) {
+  for (let attempt = 0; attempt < 3 && !text; attempt += 1) {
     checkCancelled(token);
     try {
-      const resp = await askCompactJson(llmState, { system, prompt: adapter, what, onLog, stepKey: "expand" });
-      const segs = Array.isArray(resp.json?.segments) ? resp.json.segments : null;
-      if (segs && segs.length === segments.length) {
-        expanded = segs.map((s, i) => String(s?.prompt || segments[i].prompt).trim());
-      } else {
-        lastErr = `扩写返回 ${segs ? segs.length : 0} 段，期望 ${segments.length} 段`;
-      }
+      const resp = await askCompact(llmState, { prompt, what, onLog, stepKey: "expand" });
+      text = String(resp.text || "").trim();
+      if (!text) lastErr = "扩写返回空文本";
     } catch (e) {
       lastErr = e?.message || String(e);
     }
-    if (!expanded && attempt < 2) {
+    if (!text && attempt < 2) {
       onLog("warn", `${what} 第 ${attempt + 1} 次失败（${lastErr}），重试…`);
       await humanGap(2, 5);
     }
   }
-  if (!expanded) {
-    onLog("warn", `${what} 失败（${lastErr}），${failHint}`);
-    return [];
+  if (!text) {
+    onLog("warn", `${what} 失败（${lastErr}），降级使用规划截取的故事原文`);
+    return source;
   }
-  return expanded;
-}
-
-/** 前置扩写：复用「分镜扩写」文档，把批次原文按情节点扩写成过程性描述 */
-async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }) {
-  const beatIndices = Array.isArray(batch?.beat_indices) ? batch.beat_indices : [];
-  const beats = beatIndices.map((n) => (state.beatPlan || []).find((b) => Number(b.index) === Number(n)));
-  const segments = beats.map((b) => ({
-    prompt: String(b?.source_text || b?.event || "").trim(),
-    duration_seconds: Math.min(15, Math.max(5, Number(b?.suggested_duration) || 10)),
-    guide_strength: 22,
-    first_frame_prompt: "",
-    last_frame_prompt: "",
-  })).filter((s) => s.prompt);
-  if (!segments.length) return "";
-
-  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
-    onLog, token, what,
-    extraInstruction: [
-      `【本批故事摘要（仅供承接定位，不得据此新增剧情）】\n${String(batch?.summary || "").slice(0, 120)}`,
-      "【台词补写授权】原文/规划摘要未提供台词时，只要角色身份与当下情境允许，按对话强度补写 `<#角色名:...>` / `<#旁白:...>`；补写台词属于表演层，不算新增剧情/角色/场景。",
-      dialogueIntensityInstruction(state.dialogueIntensity),
-    ].join("\n"),
-    failHint: "本批降级使用原始批次文本",
-  });
-  if (!prompts.length) return "";
-  return beats.map((b, j) => `【情节点 ${j + 1}】（规划事件仅供参考：${b?.event || "无"}）\n${prompts[j]}`).join("\n\n");
-}
-
-/** 兜底修复：设计后若提示词短于 duration_seconds×75，用扩写技能补回字数 */
-async function repairShortShotPrompts(state, shots, expandTpl, { onLog, token, what }) {
-  const floor = (s) => Math.max(1, Number(s?.duration_seconds) || 10) * 75;
-  const idxs = shots.map((_, i) => i).filter((i) => String(shots[i]?.prompt || "").length < floor(shots[i]));
-  if (!idxs.length) return 0;
-  const segments = idxs.map((i) => {
-    const s = shots[i];
-    return {
-      prompt: String(s.prompt || ""),
-      duration_seconds: Math.min(20, Math.max(3, Number(s.duration_seconds) || 10)),
-      guide_strength: Number(s.guide_strength) || 22,
-      first_frame_prompt: String(s.first_frame_prompt || ""),
-      last_frame_prompt: String(s.last_frame_prompt || ""),
-    };
-  });
-  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
-    onLog, token, what,
-    extraInstruction: [
-      `【硬性目标】每个 prompt 必须达到 duration_seconds × 75 个中文字符（15 秒 ≥1125 字）；当前 ${idxs.length} 个镜头不达标，请按扩写技能补全过程细节直到达标。`,
-      "【台词保真与补写】原 prompt 中所有 `<#角色名:...>` / `<#旁白:...>` 声音标记逐字保留，不得删除、改写或退回成“开口说话”的叙述；若本镜有 2 人及以上互动或情绪转折，按对话强度至少补 1 句台词/心声/旁白，不得以“不新增剧情/角色/场景”为由拒绝补写。新增台词只能来自画内角色当下情境，不得新增故事事实、场景或道具，不得改变剧情走向。",
-      dialogueIntensityInstruction(state.dialogueIntensity),
-    ].join("\n"),
-    failHint: "保留原提示词，不再修复",
-  });
-  if (!prompts.length) return 0;
-  idxs.forEach((i, k) => { shots[i] = { ...shots[i], prompt: prompts[k] }; });
-  return idxs.length;
-}
-
-/** 零台词补救：整批没有任何 <#...> 声音标记时，局部补写台词/心声/旁白 */
-async function repairMissingDialogue(state, shots, expandTpl, { onLog, token, what }) {
-  const level = Number(state?.dialogueIntensity) || 0;
-  if (level <= 20) return 0;
-  const hasVoice = shots.some((s) => /<#([^>]+)>/.test(String(s?.prompt || "")));
-  if (hasVoice) return 0;
-  const segments = shots.map((s) => ({
-    prompt: String(s?.prompt || ""),
-    duration_seconds: Math.min(20, Math.max(3, Number(s?.duration_seconds) || 10)),
-    guide_strength: Number(s?.guide_strength) || 22,
-    first_frame_prompt: String(s?.first_frame_prompt || ""),
-    last_frame_prompt: String(s?.last_frame_prompt || ""),
-  }));
-  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
-    onLog, token, what,
-    extraInstruction: [
-      "【局部补台词】本批所有镜头均缺少 <#...> 声音标记。每项只输出修改后的 prompt：保留原有文字、动作链、环境音、首尾帧约束与所有可见细节，不得改写、压缩、删除任何现有句子；仅在角色可见动作/表情之后插入 1–2 句 `<#角色名:...>` 台词、心声或 `<#旁白:...>`，每句短、口语、带态度与信息。2 人及以上互动必须写 2–3 句短回合。不得新增角色/场景/道具、不得改变剧情走向。",
-      "【硬底线】本批最终每个 segment.prompt 至少包含 1 个 `<#角色名:...>` 或 `<#旁白:...>` 标记；没有声音标记视为不合格。",
-      dialogueIntensityInstruction(level),
-    ].join("\n"),
-    failHint: "保留原提示词，不再补台词",
-  });
-  if (!prompts.length) return 0;
-  let fixed = 0;
-  shots.forEach((s, i) => {
-    if (prompts[i] && /<#([^>]+)>/.test(prompts[i])) {
-      s.prompt = prompts[i];
-      fixed += 1;
-    }
-  });
-  return fixed;
+  return text;
 }
 
 async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, retryIndices = [] }) {
@@ -1050,16 +984,6 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
       continue;
     }
     const normalized = normalizeStoryboardShots(shots, packet.chunkIndex);
-    if (useExpand && expandTpl) {
-      const fixed = await repairShortShotPrompts(state, normalized, expandTpl, {
-        onLog, token, what: `${packet.label} 字数兜底修复`,
-      });
-      if (fixed) onLog("warn", `${packet.label} 有 ${fixed} 个镜头提示词短于下限，已用扩写技能补齐`);
-      const fixedVoice = await repairMissingDialogue(state, normalized, expandTpl, {
-        onLog, token, what: `${packet.label} 零台词补救`,
-      });
-      if (fixedVoice) onLog("warn", `${packet.label} 原结果无声音标记，已补写 ${fixedVoice} 个镜头的台词/心声/旁白`);
-    }
     done[key] = normalized;
     collected.push(...normalized);
     state.shots = collected.slice();
@@ -1281,7 +1205,11 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
     state.planSourceText = planSourceKey(state, text);
     const chunk = { index: at + 1, text: chunks[at] };
 
-    const sliced = assignBeatSources(chunk.text, plan.beat_plan);
+    const paras = storyParagraphs(chunk.text);
+    const sliced = plan.beat_plan.map((b) => ({
+      ...b,
+      source_text: paras[Number(b.source_ref)] || "",
+    }));
     // 补救读取也要本地强制分批，保持与正常规划一致
     const forcedBatches = enforcePlanBatches(sliced, plan, state);
     if (forcedBatches.length > (Array.isArray(plan.batches) ? plan.batches.length : 0)) {
@@ -1296,13 +1224,7 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
     for (const bt of forcedBatches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
       if (!beat_indices.length) continue;
-      const parts = [];
-      beat_indices.forEach((bi, j) => {
-        const beat = state.beatPlan.find((x) => x.index === bi);
-        const s = String(beat?.source_text || "").trim();
-        if (s) parts.push(`【情节点 ${j + 1}】（规划事件仅供参考：${beat?.event || "无"}）\n${s}`);
-      });
-      const source_text = parts.join("\n\n");
+      const source_text = paras.slice(bt.source_start, bt.source_end + 1).join("\n");
       const summary = String(bt.summary || "").slice(0, 120)
         || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
           .filter(Boolean).join("；").slice(0, 120);
@@ -1310,6 +1232,8 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
         batch_index: state.planBatches.length + 1,
         beat_indices,
         summary,
+        source_start: bt.source_start,
+        source_end: bt.source_end,
         source_text,
         context_chars: source_text.length,
       });
@@ -1439,8 +1363,7 @@ export async function runH3Step(
   const askShot = async (prompt) => {
     checkCancelled(token);
     if (state.site && chatId) {
-      mirrorUser(state, prompt);
-      const text = await deepseekCompleteInSession("", {
+      const r = await deepseekCompleteInSessionMeta("", {
         site: state.site,
         system,
         prompt,
@@ -1449,16 +1372,16 @@ export async function runH3Step(
         cdpEndpoint: state.cdp,
         timeoutMs: LONG_TIMEOUT_MS,
       });
-      mirrorAssistant(state, text);
+      mirrorSentUser(state, r.sentText, prompt);
+      mirrorAssistant(state, r.text);
       usedInSession += 1;
-      return text;
+      return r.text;
     }
     if (!state.site) {
       state.lastContextChars = contextCharCount(prompt);
       return serverComplete(state, { system, prompt });
     }
-    mirrorUser(state, prompt);
-    const resp = await deepseekCompleteNewSession("", {
+    const resp = await deepseekCompleteNewSessionMeta("", {
       site: state.site,
       system,
       prompt,
@@ -1467,6 +1390,7 @@ export async function runH3Step(
       timeoutMs: LONG_TIMEOUT_MS,
       keepSession: true,
     });
+    mirrorSentUser(state, resp.sentText, prompt);
     mirrorAssistant(state, resp.text);
     if (!resp.chatId) {
       throw new Error("已发送但未能取得新会话 id（无法继续会话轮换）");

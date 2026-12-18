@@ -23,6 +23,14 @@ function cleanText(value) {
   return String(value || "").replace(/\r\n/g, "\n").trim();
 }
 
+// 原文非空行原样编号；插件不识别/剔除任何“元数据行”，故事形态由用户和规划技能自行判断
+export function storyParagraphs(value) {
+  return cleanText(value)
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function clip(value, max) {
   const text = cleanText(value);
   if (!max || text.length <= max) return text;
@@ -200,6 +208,8 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
 export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
   const text = cleanText(planChunk?.text || planChunk || "");
   const index = Number(planChunk?.index) || 1;
+  const paras = storyParagraphs(text);
+  const numberedSource = paras.map((p, i) => `[${i}] ${p}`).join("\n");
   const maxChars = CONTEXT_LIMITS.maxContextChars;
   const sessionBudget = CONTEXT_LIMITS.sessionCharBudget;
   const used = Number(state?.planSessionChars) || 0;
@@ -210,8 +220,8 @@ export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
     .map((bt) => ({ index: Number(bt?.batch_index) || 0, summary: clip(bt?.summary, 80) }))
     .filter((x) => x.summary);
   return [
-    `【故事片段 ${index}】`,
-    text,
+    `【故事片段 ${index}（source_ref 仅可使用下列编号）】`,
+    numberedSource,
     "",
     ...(recent.length ? [
       `【前情摘要（最近 ${recent.length} 批，仅供本批摘要写承接句，不得据此新增剧情）】`,
@@ -302,11 +312,11 @@ export function buildStoryboardPacketFromPlan(state, batch, sourceOverride = "",
     ] : []),
     ...(summary ? [`【本批故事摘要（仅供确定本批起点，不得据此新增原文之外的剧情/角色/场景）】\n${summary}`] : []),
     ...(opts.expandEnabled ? [
-      "【扩写成稿继承铁律】本批输入已按「分镜扩写」技能预先扩写：每个【情节点】下的长段文字就是扩写成稿，必须原样继承其中的因果动作链、对白、微表情、环境反馈与细节；只按「分镜设计」补充景别/焦段/机位/运镜/环境音/首尾帧，不得压缩、概括、改写成短句或删除台词。",
+      "【扩写成稿继承铁律】本批输入已按「分镜扩写」技能预先扩写为普通故事正文：必须逐字继承其中的因果动作链、对白、微表情、环境反馈与细节；只按「分镜设计」补充景别/焦段/机位/运镜/环境音/首尾帧，不得压缩、概括、改写成短句或删除台词。",
       `【字数硬下限】每个 segment.prompt 长度 ≥ duration_seconds × 75 个中文字符（15 秒 ≥1125 字）；${opts.dialogueIntensity != null ? `对话强度按 ${Math.min(100, Math.max(0, Number(opts.dialogueIntensity) || 0))}/100 执行，成稿台词逐字保留。` : "成稿台词逐字保留。"}低于下限视为不合格，必须补回到下限。`,
     ] : []),
-    `本批需输出恰好 ${beatCount} 个镜头，与下面【情节点 1】~【情节点 ${beatCount}】一一对应：第 k 个 segment 只依据第 k 个情节点生成，禁止把不同情节点写成相同提示词，禁止复用上一镜的用户提示词。`,
-    `下面每个情节点即使只有一句话，也必须按「分镜设计」技能文档扩写成完整镜头（因果动作链、对白、台词逐字保留），不得一句带过或跳过；不得依据任何梗概/时间线摘要自行补剧情。`,
+    `本批需输出恰好 ${beatCount} 个镜头；下面是一整段扩写后的普通故事正文，请按故事发生顺序自行拆镜并一一对应，禁止漏镜、合并或复用上一镜的用户提示词。`,
+    `下面正文即使某一句很短，也必须按「分镜设计」技能文档扩写成完整镜头（因果动作链、对白、台词逐字保留），不得一句带过或跳过；不得依据任何梗概/时间线摘要自行补剧情。`,
     `前情提要与本批摘要只用于理解承接关系与本批起点；不得读取其它批次的镜头或时间线摘要，本批原文之外的内容一律不得新增。`,
     `每个 segment 的 source_refs 用本批编号，例如 [{"chunkIndex":${Number(batch?.batch_index) || 1}}]。只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。`,
   ].join("\n");
@@ -338,16 +348,20 @@ export function validateBeatPlan(json) {
     .filter((bt) => bt && Array.isArray(bt.beat_indices))
     .map((bt, i) => {
       const indices = bt.beat_indices.map(Number).filter((n) => ids.has(n));
-      const source_text = String(bt.source_text || "");
+      const source_start = Number(bt.source_start);
+      const source_end = Number(bt.source_end);
+      if (!indices.length || !Number.isInteger(source_start) || !Number.isInteger(source_end) || source_end < source_start) return null;
       return {
         batch_index: Number(bt.batch_index) || i + 1,
         beat_indices: indices,
         summary: String(bt.summary || "").slice(0, 120),
-        source_text,
-        context_chars: Number(bt.context_chars) || source_text.length,
+        source_start,
+        source_end,
+        source_text: "",
+        context_chars: 0,
       };
     })
-    .filter((bt) => bt.beat_indices.length);
+    .filter((bt) => bt && bt.beat_indices.length);
   if (!cleanBatches.length) return null;
   return {
     beat_plan: cleanBeats,
@@ -367,7 +381,7 @@ export function applyPlanEdits(state, edited) {
     source_ref: Number(b.source_ref) || 0,
     event: String(b.event || "").slice(0, 60),
     suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
-    source_text: String(b.source_text || ""),
+    source_text: storyParagraphs(b.source_text).join("\n"),
   }));
   const slices = beatPlan.map((b) => b.source_text);
   // 用户微调批次后尽量保留原摘要：按 beat_indices 集合匹配；分组变了才由事件兜底重算
@@ -380,13 +394,16 @@ export function applyPlanEdits(state, edited) {
   const batches = (Array.isArray(edited?.batches) ? edited.batches : []).map((bt, i) => {
     const beat_indices = (Array.isArray(bt.beat_indices) ? bt.beat_indices : [])
       .map(Number).filter((n) => n >= 1 && n <= beatPlan.length);
-    const parts = [];
-    beat_indices.forEach((n, j) => {
-      const s = String(slices[n - 1] || "").trim();
-      const event = String(beatPlan[n - 1]?.event || "");
-      if (s) parts.push(`【情节点 ${j + 1}】（规划事件仅供参考：${event || "无"}）\n${s}`);
-    });
-    const source_text = parts.join("\n\n");
+    const source_text = beat_indices
+      .map((n) => String(slices[n - 1] || "").trim())
+      .filter(Boolean)
+      .join("\n\n");
+    const refs = beat_indices
+      .map((n) => Number(beatPlan[n - 1]?.source_ref))
+      .filter((n) => Number.isInteger(n));
+    if (!refs.length) return null;
+    const source_start = Math.min(...refs);
+    const source_end = Math.max(...refs);
     const key = beat_indices.map(Number).sort((a, b) => a - b).join(",");
     const summary = String(bt.summary || summaryByBeats.get(key) || "")
       .slice(0, 120)
@@ -395,10 +412,12 @@ export function applyPlanEdits(state, edited) {
       batch_index: i + 1,
       beat_indices,
       summary,
+      source_start,
+      source_end,
       source_text,
       context_chars: source_text.length,
     };
-  }).filter((bt) => bt.beat_indices.length);
+  }).filter((bt) => bt && bt.beat_indices.length);
   state.beatPlan = beatPlan;
   state.planBatches = batches;
   state.planMeta = {
