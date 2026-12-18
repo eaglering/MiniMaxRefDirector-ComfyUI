@@ -88,6 +88,8 @@ function throwCompleteError(resp, site) {
   // 疑似站点风控标记（后端 _RISK_ERROR_WORDS 判定）：供批量流程弹窗给用户
   // 「拉取会话最后回复 / 重发 / 跳过」的补救选项
   err.risk = !!resp?.risk || /未检测到|发送未生效/.test(resp?.error || "");
+  // 失败响应也带回会话 id：站点可能已产出，只是本端未捕捉到回复流
+  err.chatId = String(resp?.chat_id || "");
   throw err;
 }
 

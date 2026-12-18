@@ -214,7 +214,18 @@ function intensityLabel(v) {
       <div v-if="runningStep" class="mrd-himo-tasks-elapsed">
         已用时 {{ elapsed }}s<template v-if="stageText"> · {{ stageText }}</template>
       </div>
-      <el-alert v-if="runError" type="error" :closable="false" show-icon :title="runError" class="mrd-himo-tasks-alert" />
+      <el-alert v-if="runError" type="error" :closable="false" show-icon :title="runError" class="mrd-himo-tasks-alert">
+        <template #default>
+          <div v-if="canRecoverLast" class="mrd-himo-task-fail-actions">
+            <el-button
+              size="small" type="primary" plain
+              :loading="recoveringLast"
+              title="站点可能已产出回复：只读取最后一次回复并续跑，不重复发送已产出内容"
+              @click="recoverLastOutput"
+            >获取回复并重试</el-button>
+          </div>
+        </template>
+      </el-alert>
       <el-alert
         v-if="storyboardFailures.length && !runError"
         type="warning"

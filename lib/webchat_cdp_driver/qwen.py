@@ -884,14 +884,14 @@ class QwenDriver(BaseSiteDriver):
                     return await self._fill_chat_id(page, reply)
             if not sse.get("active") and not saw_any and time.monotonic() > no_signal_at:
                 return {
-                    "ok": False, "text": "", "chat_id": "",
+                    "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
                     "error": (
                         f"发送后 {NO_SIGNAL_S:.0f}s 内未检测到 {self.name} 回复流（未登录 / 被风控 / 页面接口变更）。"
                         f"请在 {self.name} 页面手动发一条消息确认可正常回复"
                     ),
                 }
         return {
-            "ok": False, "text": "", "chat_id": "",
+            "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
             "error": f"等待 {self.name} 回复超时（生成过久或页面接口已变更）",
         }
 

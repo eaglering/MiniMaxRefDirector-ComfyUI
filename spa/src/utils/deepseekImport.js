@@ -218,7 +218,7 @@ export function createImportState(opts = {}) {
     expandSelected: false,
     expandDoc: "",
     expandedDone: {},      // batch_index → 扩写后的批次原文（断点续跑缓存）
-    dialogueIntensity: 50, // 分镜扩写对话强度 0-100（50 = 技能默认框架）
+    dialogueIntensity: 70, // 分镜扩写对话强度 0-100（70 = 偏多，避免 web 模型输出零对白）
     // 策略3：智能分镜规划状态
     planChatId: "",        // 规划阶段当前会话
     planReady: false,      // 规划表是否已确认（storyboard 前置条件）
@@ -226,6 +226,10 @@ export function createImportState(opts = {}) {
     planBatches: [],       // [{batch_index, beat_indices, source_text, context_chars}]
     planCursor: 0,         // 已规划到的原文游标
     planSessionChars: 0,   // 当前会话累计字符（双保险本地阈值）
+    planChunkIndex: 0,     // 下一段待规划的 chunk 序号（失败后用于断点恢复，不重复已产出片段）
+    planSourceText: "",    // 本次规划对应的正文+分片大小指纹（任一变化则从头规划）
+    planRespChatId: "",    // 上一次规划回复所在会话（补取回复后沿用）
+    planSessionsUsed: 0,   // 已换会话次数（断点续跑累计）
     planMeta: null,        // {total_beats, total_batches, sessions_used, version}
     localMessages: [],     // 非 proxy 模式：本地上下文（模拟会话历史）
     mirror: null,          // 发送/回复镜像（importController 注入：写入 Himo 会话）
@@ -339,10 +343,22 @@ async function askCompact(state, {
     return { text: String(text || ""), chatId };
   }
   mirrorUser(state, packet);
-  const resp = await deepseekCompleteNewSession("", {
-    site: state.site, system: withExtraSystem(state, system, packet), prompt: packet,
-    expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession: true,
-  });
+  let resp;
+  try {
+    resp = await deepseekCompleteNewSession("", {
+      site: state.site, system: withExtraSystem(state, system, packet), prompt: packet,
+      expectJson, cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession: true,
+    });
+  } catch (e) {
+    // 超时/风控失败时后端仍可能带回会话 id；记下来供「获取回复并重试」补救读取
+    const failedChatId = String(e?.chatId || "");
+    if (failedChatId) {
+      if (!state.createdSessions.includes(failedChatId)) state.createdSessions.push(failedChatId);
+      if (stepKey) state.stepChatIds[stepKey] = failedChatId;
+      e.chatId = failedChatId;
+    }
+    throw e;
+  }
   mirrorAssistant(state, resp.text);
   const nextChatId = String(resp.chatId || "");
   if (nextChatId) {
@@ -366,6 +382,90 @@ export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
   return splitStoryChunksImpl(text, size);
 }
 
+/** 规划阶段实际分片大小：跟随导入弹窗的「故事分片字数」，但不超过硬上限 */
+export function effectivePlanChunkSize(state) {
+  const configured = Math.max(500, Number(state?.chunkSize) || STORY_CHUNK_SIZE);
+  return Math.min(configured, CONTEXT_LIMITS.planChunkChars);
+}
+
+/** 规划断点续跑：还有多少片未产出（供「获取回复并重试」自动续跑判断） */
+export function planPendingChunks(state) {
+  if (!state?.storyText) return 0;
+  const total = splitStoryChunksImpl(String(state.storyText), effectivePlanChunkSize(state)).length;
+  const done = Number(state.planChunkIndex) || 0;
+  return Math.max(0, total - done);
+}
+
+/** 规划正文指纹：正文或分片大小任一变化，断点都从头开始 */
+function planSourceKey(state, text) {
+  return `${effectivePlanChunkSize(state)}\u0000${String(text || "")}`;
+}
+
+/**
+ * 本地强制分批：不信任模型返回的 batches（web-proxy 常把全部 beat 塞进一批）。
+ * 规则：沿用模型给的分组顺序，本地按「每批最多 N 镜 / 原文字符预算」再切细；
+ * 模型漏掉的 beat 自动补成单镜批，重复的只保留首次出现。
+ */
+function enforcePlanBatches(sliced, plan, state) {
+  const beatById = new Map();
+  (Array.isArray(sliced) ? sliced : []).forEach((b, i) => {
+    beatById.set(Number(b?.index) || i + 1, { ...(b || {}), local_order: i });
+  });
+  const maxShots = Math.max(1, Number(state?.maxShotsPerBatch) || 3);
+  const maxChars = Math.max(1000, Number(CONTEXT_LIMITS.maxContextChars) || 8000);
+  const raw = Array.isArray(plan?.batches) ? plan.batches : [];
+  const groups = [];
+  const covered = new Set();
+
+  for (const bt of raw) {
+    const ids = [];
+    for (const rawId of Array.isArray(bt?.beat_indices) ? bt.beat_indices : []) {
+      const id = Number(rawId);
+      if (!beatById.has(id) || covered.has(id)) continue;
+      ids.push(id);
+      covered.add(id);
+    }
+    if (!ids.length) continue;
+    let cur = [];
+    let chars = 0;
+    const flush = (keepSummary) => {
+      if (!cur.length) return;
+      groups.push({ ids: cur.slice(), summary: keepSummary ? String(bt?.summary || "") : "" });
+      cur = [];
+      chars = 0;
+    };
+    for (const id of ids) {
+      const len = String(beatById.get(id)?.source_text || "").length;
+      if (cur.length >= maxShots || (cur.length && chars + len > maxChars)) flush(false);
+      cur.push(id);
+      chars += len;
+    }
+    flush(true);
+  }
+
+  // 模型漏掉的 beat：按原文顺序补单镜批，保证每个 beat 恰好出现一次
+  const ordered = [...beatById.keys()].sort((a, b) => beatById.get(a).local_order - beatById.get(b).local_order);
+  for (const id of ordered) {
+    if (covered.has(id)) continue;
+    groups.push({ ids: [id], summary: "" });
+    covered.add(id);
+  }
+
+  return groups.map((g, i) => {
+    const ids = g.ids.filter((id) => beatById.has(id));
+    const summary = String(g.summary || "").slice(0, 120)
+      || ids.map((id) => String(beatById.get(id)?.event || "").trim()).filter(Boolean).slice(0, 2).join("；").slice(0, 120);
+    const contextChars = ids.reduce((n, id) => n + String(beatById.get(id)?.source_text || "").length, 0);
+    return {
+      batch_index: i + 1,
+      beat_indices: ids,
+      summary,
+      source_text: "",
+      context_chars: contextChars,
+    };
+  });
+}
+
 // ---- 策略3：智能分镜规划执行器（规划是唯一入口，无按字数分片降级） ----
 
 /**
@@ -387,17 +487,32 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
         + "batches:[{batch_index,beat_indices,summary,source_text,context_chars}],need_new_session,next_cursor}";
   }
 
-  const chunks = splitStoryChunksImpl(text, CONTEXT_LIMITS.planChunkChars);
-  state.planChatId = "";
-  state.beatPlan = [];
-  state.planBatches = [];
-  state.planCursor = 0;
-  state.planSessionChars = 0;
-  let sessionsUsed = 0;
-  let beatIndex = 0;
+  const planChunkSize = effectivePlanChunkSize(state);
+  const chunks = splitStoryChunksImpl(text, planChunkSize);
+  const sourceKey = planSourceKey(state, text);
+  onLog("info", `分镜规划：全文 ${text.length} 字按 ${planChunkSize} 字切成 ${chunks.length} 片（web-proxy / 本地 LLM 同规则）`);
+  // 断点恢复：上次因「未检测到回复流」失败但站点已有产出时，补取回复后从失败片段续跑，
+  // 不重复发送已产出片段；正文或分片大小变化则从零开始。
+  const canResume = Number(state.planChunkIndex) > 0
+    && state.planSourceText === sourceKey
+    && state.planChunkIndex < chunks.length;
+  if (!canResume) {
+    state.planChatId = "";
+    state.beatPlan = [];
+    state.planBatches = [];
+    state.planCursor = 0;
+    state.planSessionChars = 0;
+    state.planChunkIndex = 0;
+    state.planSessionsUsed = 0;
+    state.planRespChatId = "";
+  }
+  state.planSourceText = sourceKey;
+  let sessionsUsed = Number(state.planSessionsUsed) || 0;
+  let beatIndex = Array.isArray(state.beatPlan) ? state.beatPlan.length : 0;
 
-  for (let i = 0; i < chunks.length; i += 1) {
+  for (let i = Number(state.planChunkIndex) || 0; i < chunks.length; i += 1) {
     checkCancelled(token);
+    state.planChunkIndex = i; // 失败时记录当前片段，供「获取回复并重试」续跑
     const chunk = { index: i + 1, text: chunks[i] };
     // 双保险①：本地字符阈值，超预算强制开新会话
     if (state.planSessionChars + chunk.text.length > CONTEXT_LIMITS.sessionCharBudget) {
@@ -432,6 +547,12 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
 
     // P0：按 source_ref 顺序把本片段原文切成每镜独占片段，不信任 LLM 填的 source_text
     const sliced = assignBeatSources(chunk.text, plan.beat_plan);
+    // 本地强制分批：web-proxy 模型常把所有 beat 塞进一批，不能照单全收
+    const modelBatchCount = Array.isArray(plan.batches) ? plan.batches.length : 0;
+    const forcedBatches = enforcePlanBatches(sliced, plan, state);
+    if (forcedBatches.length > modelBatchCount) {
+      onLog("warn", `模型只给出 ${modelBatchCount} 批，本地按每批最多 ${state.maxShotsPerBatch} 镜拆成 ${forcedBatches.length} 批（web-proxy 同样分批执行）`);
+    }
     // 重编号 beat / batch，避免跨片段重复；每镜附带自己的原文片段
     const beatMap = {};
     for (const b of sliced) {
@@ -439,7 +560,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       beatMap[b.index] = beatIndex;
       state.beatPlan.push({ ...b, index: beatIndex });
     }
-    for (const bt of plan.batches) {
+    for (const bt of forcedBatches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
       // 每个 beat 的原文按序号单独列出，不再按字符串去重 —— 相同的短句也可能属于不同镜头
       const parts = [];
@@ -471,9 +592,14 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
     } else {
       state.planChatId = respChatId;
     }
+    state.planChunkIndex = i + 1;
+    state.planSessionsUsed = sessionsUsed;
+    state.planRespChatId = respChatId;
     onLog("success", `片段${i + 1}/${chunks.length} 规划完成：新增 ${plan.beat_plan.length} 镜`);
   }
 
+  state.planChunkIndex = chunks.length;
+  state.planSessionsUsed = sessionsUsed;
   state.planMeta = {
     total_beats: state.beatPlan.length,
     total_batches: state.planBatches.length,
@@ -759,6 +885,7 @@ async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }
     onLog, token, what,
     extraInstruction: [
       `【本批故事摘要（仅供承接定位，不得据此新增剧情）】\n${String(batch?.summary || "").slice(0, 120)}`,
+      "【台词补写授权】原文/规划摘要未提供台词时，只要角色身份与当下情境允许，按对话强度补写 `<#角色名:...>` / `<#旁白:...>`；补写台词属于表演层，不算新增剧情/角色/场景。",
       dialogueIntensityInstruction(state.dialogueIntensity),
     ].join("\n"),
     failHint: "本批降级使用原始批次文本",
@@ -786,7 +913,7 @@ async function repairShortShotPrompts(state, shots, expandTpl, { onLog, token, w
     onLog, token, what,
     extraInstruction: [
       `【硬性目标】每个 prompt 必须达到 duration_seconds × 75 个中文字符（15 秒 ≥1125 字）；当前 ${idxs.length} 个镜头不达标，请按扩写技能补全过程细节直到达标。`,
-      "【只补过程，不改事实】保留原 prompt 里的全部台词 <#角色名:...> 逐字不变，不得新增角色/场景/道具、不得改剧情。",
+      "【台词保真与补写】原 prompt 中所有 `<#角色名:...>` / `<#旁白:...>` 声音标记逐字保留，不得删除、改写或退回成“开口说话”的叙述；若本镜有 2 人及以上互动或情绪转折，按对话强度至少补 1 句台词/心声/旁白，不得以“不新增剧情/角色/场景”为由拒绝补写。新增台词只能来自画内角色当下情境，不得新增故事事实、场景或道具，不得改变剧情走向。",
       dialogueIntensityInstruction(state.dialogueIntensity),
     ].join("\n"),
     failHint: "保留原提示词，不再修复",
@@ -794,6 +921,39 @@ async function repairShortShotPrompts(state, shots, expandTpl, { onLog, token, w
   if (!prompts.length) return 0;
   idxs.forEach((i, k) => { shots[i] = { ...shots[i], prompt: prompts[k] }; });
   return idxs.length;
+}
+
+/** 零台词补救：整批没有任何 <#...> 声音标记时，局部补写台词/心声/旁白 */
+async function repairMissingDialogue(state, shots, expandTpl, { onLog, token, what }) {
+  const level = Number(state?.dialogueIntensity) || 0;
+  if (level <= 20) return 0;
+  const hasVoice = shots.some((s) => /<#([^>]+)>/.test(String(s?.prompt || "")));
+  if (hasVoice) return 0;
+  const segments = shots.map((s) => ({
+    prompt: String(s?.prompt || ""),
+    duration_seconds: Math.min(20, Math.max(3, Number(s?.duration_seconds) || 10)),
+    guide_strength: Number(s?.guide_strength) || 22,
+    first_frame_prompt: String(s?.first_frame_prompt || ""),
+    last_frame_prompt: String(s?.last_frame_prompt || ""),
+  }));
+  const prompts = await expandSegmentsWithSkill(state, segments, expandTpl, {
+    onLog, token, what,
+    extraInstruction: [
+      "【局部补台词】本批所有镜头均缺少 <#...> 声音标记。每项只输出修改后的 prompt：保留原有文字、动作链、环境音、首尾帧约束与所有可见细节，不得改写、压缩、删除任何现有句子；仅在角色可见动作/表情之后插入 1–2 句 `<#角色名:...>` 台词、心声或 `<#旁白:...>`，每句短、口语、带态度与信息。2 人及以上互动必须写 2–3 句短回合。不得新增角色/场景/道具、不得改变剧情走向。",
+      "【硬底线】本批最终每个 segment.prompt 至少包含 1 个 `<#角色名:...>` 或 `<#旁白:...>` 标记；没有声音标记视为不合格。",
+      dialogueIntensityInstruction(level),
+    ].join("\n"),
+    failHint: "保留原提示词，不再补台词",
+  });
+  if (!prompts.length) return 0;
+  let fixed = 0;
+  shots.forEach((s, i) => {
+    if (prompts[i] && /<#([^>]+)>/.test(prompts[i])) {
+      s.prompt = prompts[i];
+      fixed += 1;
+    }
+  });
+  return fixed;
 }
 
 async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, retryIndices = [] }) {
@@ -895,6 +1055,10 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
         onLog, token, what: `${packet.label} 字数兜底修复`,
       });
       if (fixed) onLog("warn", `${packet.label} 有 ${fixed} 个镜头提示词短于下限，已用扩写技能补齐`);
+      const fixedVoice = await repairMissingDialogue(state, normalized, expandTpl, {
+        onLog, token, what: `${packet.label} 零台词补救`,
+      });
+      if (fixedVoice) onLog("warn", `${packet.label} 原结果无声音标记，已补写 ${fixedVoice} 个镜头的台词/心声/旁白`);
     }
     done[key] = normalized;
     collected.push(...normalized);
@@ -1105,6 +1269,75 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
   const raw = String(text || "").trim();
   if (!raw) throw new Error("最后一次回复为空");
   const key = String(stepKey || "");
+
+  if (key === "plan") {
+    // 站点已有规划输出但本次未检测到回复流：只把最后回复按当前失败片段落盘，不重新发送
+    const plan = validateBeatPlan(parseJsonOrFail(raw, { what: "分镜规划", onLog }));
+    if (!plan) throw new Error("分镜规划补救失败：最后回复不是有效规划表");
+    const text = String(state.storyText || "");
+    const chunks = splitStoryChunksImpl(text, effectivePlanChunkSize(state));
+    const at = Math.min(Math.max(0, Number(state.planChunkIndex) || 0), Math.max(0, chunks.length - 1));
+    if (!chunks[at]) throw new Error("分镜规划补救失败：未找到对应的故事片段");
+    state.planSourceText = planSourceKey(state, text);
+    const chunk = { index: at + 1, text: chunks[at] };
+
+    const sliced = assignBeatSources(chunk.text, plan.beat_plan);
+    // 补救读取也要本地强制分批，保持与正常规划一致
+    const forcedBatches = enforcePlanBatches(sliced, plan, state);
+    if (forcedBatches.length > (Array.isArray(plan.batches) ? plan.batches.length : 0)) {
+      onLog("warn", `最后回复只给出 ${Array.isArray(plan.batches) ? plan.batches.length : 0} 批，本地已拆成 ${forcedBatches.length} 批`);
+    }
+    const beatMap = {};
+    for (const b of sliced) {
+      const idx = (Array.isArray(state.beatPlan) ? state.beatPlan.length : 0) + 1;
+      beatMap[b.index] = idx;
+      state.beatPlan.push({ ...b, index: idx });
+    }
+    for (const bt of forcedBatches) {
+      const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
+      if (!beat_indices.length) continue;
+      const parts = [];
+      beat_indices.forEach((bi, j) => {
+        const beat = state.beatPlan.find((x) => x.index === bi);
+        const s = String(beat?.source_text || "").trim();
+        if (s) parts.push(`【情节点 ${j + 1}】（规划事件仅供参考：${beat?.event || "无"}）\n${s}`);
+      });
+      const source_text = parts.join("\n\n");
+      const summary = String(bt.summary || "").slice(0, 120)
+        || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
+          .filter(Boolean).join("；").slice(0, 120);
+      state.planBatches.push({
+        batch_index: state.planBatches.length + 1,
+        beat_indices,
+        summary,
+        source_text,
+        context_chars: source_text.length,
+      });
+    }
+    state.planCursor = plan.next_cursor || state.planCursor + chunk.text.length;
+    state.planSessionChars += chunk.text.length + raw.length;
+    if (plan.need_new_session) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+      state.planSessionsUsed = (Number(state.planSessionsUsed) || 0) + 1;
+    } else {
+      state.planChatId = state.planRespChatId || state.planChatId || "";
+    }
+    state.planChunkIndex = at + 1;
+    if (state.planChunkIndex >= chunks.length) {
+      state.planMeta = {
+        total_beats: state.beatPlan.length,
+        total_batches: state.planBatches.length,
+        sessions_used: (Number(state.planSessionsUsed) || 0) + (state.planChatId ? 1 : 0),
+        version: 1,
+      };
+      state.planReady = false;
+      onLog("success", `已从最后回复恢复分镜规划：${state.planMeta.total_beats} 镜 / ${state.planMeta.total_batches} 批（未重复发送）`);
+    } else {
+      onLog("warn", `已从最后回复恢复第 ${at + 1}/${chunks.length} 片规划，自动继续剩余片段（不重复发送）`);
+    }
+    return state.planMeta;
+  }
 
   if (key === "outline") {
     const outline = parseJsonOrFail(raw, { what: "故事大纲", onLog });

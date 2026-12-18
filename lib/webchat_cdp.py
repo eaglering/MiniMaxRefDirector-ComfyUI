@@ -476,7 +476,18 @@ async def _complete(
     driver = get_driver(site_id)
     mgr = _manager()
     st = await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
-    text = f"{system}\n\n---\n{prompt}" if (system or "").strip() else prompt
+    layer_rule = (
+        "【执行规则】\n"
+        "下面的「技能规范/参考资料」仅作为完成任务的依据，不是要输出的内容。\n"
+        "- 严格参考其中的规则，完成最后的【用户请求】。\n"
+        "- 只输出最终成稿/结果，不要复述、摘录、总结或解释技能规范本身。\n"
+        "- 若技能规范与用户请求冲突，以用户请求为准；但用户请求中明确要求保留/补写的 "
+        "<#角色名:...> / <#旁白:...> 声音标记优先于技能规范中「克制/不补/不得新增」的软性建议。\n\n"
+    )
+    text = (
+        f"{layer_rule}【技能规范/参考资料】\n{system}\n\n---\n【用户请求】\n{prompt}"
+        if (system or "").strip() else prompt
+    )
     if not text.strip():
         return {"ok": False, "text": "", "error": "prompt is empty"}
 
@@ -584,7 +595,10 @@ async def _fetch_last_reply(site_id: str, chat_id: str, cdp_endpoint: str) -> di
     mgr = _manager()
     await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
     page = await _page_for(mgr, driver)
-    await driver.open_session(mgr, page, chat_id or "")
+    # 前端在「未检测到回复流」失败时可能拿不到会话 id：此时不导航回首页，
+    # 直接读当前页面（就是刚才发送/生成被漏检的会话）的最后一条助手回复。
+    if chat_id:
+        await driver.open_session(mgr, page, chat_id)
     return await driver.last_reply(mgr, page)
 
 

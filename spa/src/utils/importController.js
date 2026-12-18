@@ -13,6 +13,7 @@ import { fetchSkillDocs, fetchSkillDoc } from "../api/client.js";
 import { deepseekAttempt, deepseekCancel, webchatLastReply, PROXY_SITES, LLM_MODES, parseH3Lenient, buildWebChatH3System } from "./llm.js";
 import {
   IMPORT_STEPS,
+  planPendingChunks,
   applyLastReply,
   buildSyncPayload,
   cleanupImportSessions,
@@ -122,7 +123,8 @@ const STATE_PLAIN_KEYS = [
   "frameRate", "existingSubjects", "createdSessions", "storyboardChatId", "storyImported",
   "storyboardDone", "storyboardFailures", "expandSelected", "expandDoc", "expandedDone", "dialogueIntensity",
   "planChatId", "planReady", "beatPlan", "planBatches",
-  "planCursor", "planSessionChars", "planMeta", "localMessages", "outline", "shots",
+  "planCursor", "planSessionChars", "planChunkIndex", "planSourceText", "planRespChatId",
+  "planSessionsUsed", "planMeta", "localMessages", "outline", "shots",
   "globalPrompt", "characters", "audios", "systemExtra",
 ];
 
@@ -495,7 +497,7 @@ export function selectTaskDoc(key, id) {
 /** 每任务技能参数：分镜扩写对话强度（0-100） */
 export function getTaskDialogueIntensity(key) {
   const v = Number(taskSettings[key]?.dialogueIntensity);
-  return Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 50;
+  return Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 70;
 }
 export function setTaskDialogueIntensity(key, value) {
   const v = Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
@@ -830,7 +832,7 @@ export function configureImport({
   for (const task of config.taskList) {
     taskDocs[task.key] = [];
     taskSelectedDocs[task.key] = [];
-    if (taskSettings[task.key] == null) taskSettings[task.key] = { dialogueIntensity: 50 };
+    if (taskSettings[task.key] == null) taskSettings[task.key] = { dialogueIntensity: 70 };
     // 分镜规划由内置 storyboard-plan 文档驱动，无可选技能、不解析技能文档
     if (task.auto || task.key === "plan") continue;
     void resolveTaskDocs(task).then((docs) => {
@@ -1234,7 +1236,7 @@ async function execStep(step) {
       || "",
     error: "",
     recoverable: !!config.site
-      && ["outline", "storyboard", "subjects", "firstframe", "audio"].includes(key)
+      && ["plan", "outline", "storyboard", "subjects", "firstframe", "audio"].includes(key)
       && !(state.compactImport && key === "storyboard"),
   };
   startElapsed();
@@ -1276,7 +1278,10 @@ async function execStep(step) {
   } catch (e) {
     st.status = "error";
     runError.value = e.message || String(e);
-    if (lastAttempt.value) lastAttempt.value.error = runError.value;
+    if (lastAttempt.value) {
+      lastAttempt.value.error = runError.value;
+      if (e?.chatId) lastAttempt.value.chatId = e.chatId;
+    }
     addLog("error", runError.value);
   } finally {
     runningStep.value = "";
@@ -1294,14 +1299,16 @@ async function recoverLastOutput() {
     ElMessage.warning("本次导入上下文已重置，请重新执行该步骤");
     return;
   }
-  const chatId = a.chatId || stateRef.value.storyboardChatId || stateRef.value.sessionId || "";
-  if (!chatId) {
-    ElMessage.warning("当前步骤尚未取得站点会话 id，无法读取最后回复");
-    return;
-  }
+  const chatId = a.chatId
+    || stateRef.value.stepChatIds?.[a.key]
+    || stateRef.value.storyboardChatId
+    || stateRef.value.sessionId
+    || "";
   recoveringLast.value = true;
   try {
-    addLog("info", `读取站点最后回复（${a.key} · 会话 ${chatId.slice(0, 8)}…），不重新发送…`);
+    addLog("info", chatId
+      ? `读取站点最后回复（${a.key} · 会话 ${chatId.slice(0, 8)}…），不重新发送…`
+      : `未记录会话 id，尝试直接读取当前站点页面的最后回复（${a.key}），不重新发送…`);
     const r = await webchatLastReply({ site: a.site || config.site, chatId, cdpEndpoint: config.cdp });
     if (!r.ok || !r.text) throw new Error(r.error || "未获取到站点最后回复");
     applyLastReply(stateRef.value, a.key, r.text, addLog);
@@ -1309,9 +1316,19 @@ async function recoverLastOutput() {
     st.status = "done";
     st.synced = false;
     st.summary = `已从站点最后回复恢复（${r.text.length} 字，未重复发送）`;
-    await autoSync(a.key, stepOf(a.key));
     runError.value = "";
     lastAttempt.value = null;
+    // 规划按片段推进：恢复失败片段后若还有剩余片段，自动续跑（不重发已恢复内容）
+    const pending = a.key === "plan" ? planPendingChunks(stateRef.value) : 0;
+    if (pending > 0) {
+      st.status = "idle";
+      st.summary = `已恢复规划片段，剩余 ${pending} 片待续跑`;
+      addLog("warn", `规划还有 ${pending} 片未产出，自动继续（不重复发送已恢复内容）`);
+      ElMessage.success("已获取最后回复，继续规划剩余片段");
+      setTimeout(() => { void runStep(st); }, 600);
+      return;
+    }
+    await autoSync(a.key, stepOf(a.key));
     ElMessage.success("已获取最后一次输出并写入缓存");
   } catch (e) {
     runError.value = `获取最后一次输出失败：${e?.message || e}`;

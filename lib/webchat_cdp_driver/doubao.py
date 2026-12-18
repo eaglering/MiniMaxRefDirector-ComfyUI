@@ -674,7 +674,7 @@ class DoubaoDriver(BaseSiteDriver):
             except Exception as e:
                 raise RuntimeError(f"未能点击豆包会话的「更多」按钮（页面结构可能改版）：{e}")
         await asyncio.sleep(0.8)
-        await page.keyboard.press("Control+Alt+d")  # 站点快捷键：删除该会话
+        await page.keyboard.press("Control+Alt+D")  # 站点快捷键：删除该会话
         await asyncio.sleep(0.8)
         return await self._verify_session_gone(page, anchor, "豆包")
 
@@ -851,12 +851,11 @@ class DoubaoDriver(BaseSiteDriver):
             # 站点静默吞消息（高频连发风控），不是检测问题。文案保留「发送未生效」
             # 以命中 _RISK_ERROR_WORDS，继续走前端 risk 弹窗（拉取 / 重试 / 跳过）。
             raise RuntimeError(
-                "发送未生效（疑似风控吞消息）：输入框已清空，但会话内未出现这条消息、"
-                "也未开始任何生成（等待 45s 无任何变化）。建议冷却 1-2 分钟后再重试该镜"
+                "发送等待超时，请自行确认结果"
             )
         raise RuntimeError(
-            "发送未生效：已回车并补点发送按钮（含重试），但输入框始终未清空、页面上也没出现这条消息。"
-            f"常见原因：页面结构改版导致发送按钮/输入框定位偏移。请在 {self.name} 页面手动粘贴发送一次确认页面可用"
+            "发送等待超时，请自行确认结果。"
+            f"常见原因：响应超时或者页面结构变更更。请在 {self.name} 页面手动粘贴发送一次确认页面可用"
         )
 
     # ---- 获取消息 ----
@@ -931,15 +930,17 @@ class DoubaoDriver(BaseSiteDriver):
                 ):
                     return {"ok": True, "text": last_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
             if not sse.get("active") and not saw_any and time.monotonic() > no_signal_at:
+                # 失败也要带回当前会话 id：站点可能已经产出，只是本端没捕捉到流；
+                # 前端「获取回复并重试」需要该 id 去读取最后回复，不能再回首页盲找。
                 return {
-                    "ok": False, "text": "", "chat_id": "",
+                    "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
                     "error": (
                         f"发送后 {NO_SIGNAL_S:.0f}s 内未检测到 {self.name} 回复流（未登录 / 被风控 / 页面接口变更）。"
                         f"请在 {self.name} 页面手动发一条消息确认可正常回复"
                     ),
                 }
         return {
-            "ok": False, "text": "", "chat_id": "",
+            "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
             "error": f"等待 {self.name} 回复超时（生成过久或页面接口已变更）",
         }
 
