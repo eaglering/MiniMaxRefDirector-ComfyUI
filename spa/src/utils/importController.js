@@ -1240,10 +1240,17 @@ async function execStep(step) {
       && !(state.compactImport && key === "storyboard"),
   };
   startElapsed();
-  // 分镜逐批即时写入导演台回调：只追加本批新镜头，避免全部成功后才一次性写
-  const onBatchSync = key === "storyboard" && state.compactImport && onSync
-    ? (newShots) => onSync({ type: "storyboard", segments: newShots.map((s) => ({ ...s })), global_prompt: "" })
-    : null;
+  // 逐条/逐批即时写入导演台回调：分镜只追加本批新镜头，H3 每转出一镜立即写入
+  const onBatchSync = !onSync ? null
+    : key === "storyboard" && state.compactImport
+      ? (newShots) => onSync({ type: "storyboard", segments: newShots.map((s) => ({ ...s })), global_prompt: "" })
+      : key === "h3"
+        ? (item) => onSync({
+            type: "h3",
+            items: [{ index: item.index, shotId: item.shotId, h3: item.h3 }],
+            silent: true,
+          })
+        : null;
   const retryIndices = key === "storyboard" && Array.isArray(state.storyboardFailures)
     ? state.storyboardFailures.map((f) => f.batch_index).filter((n) => Number.isFinite(n))
     : [];
@@ -1271,6 +1278,10 @@ async function execStep(step) {
         addLog("success", `「${step.label}」已自动写入导演台`);
       }
       st.summary = `${(result || []).length} 个镜头${storyboardFailures.value.length ? ` · ${storyboardFailures.value.length} 批失败` : ""}`;
+    } else if (key === "h3" && onBatchSync) {
+      // H3 已逐条写入导演台：不再等整批结束后重复覆盖
+      stepOf(key).synced = true;
+      addLog("success", `「${step.label}」已逐条写入导演台`);
     } else {
       // 执行成功即自动写入导演台（大纲仅缓存，作为后续步骤输入）
       await autoSync(key, step);

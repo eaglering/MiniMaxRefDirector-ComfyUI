@@ -160,7 +160,8 @@ async function runImport() {
         start += seg.length;
         await registerShotMedia(rows[i], seg, stats, log.value);
         ws.timeline.segments.push(seg);
-        newSegments.push(seg);
+        // 保留响应式代理引用：H3 转出一个就立即写入，UI 不用等整批结束才刷新
+        newSegments.push(ws.timeline.segments[ws.timeline.segments.length - 1]);
         stage1.value = { done: i + 1, total: rows.length, label: `分镜 ${i + 1}` };
         await nextTickFrame();
       }
@@ -190,7 +191,9 @@ async function runImport() {
         checkCancel();
         const seg = newSegments[i];
         try {
-          seg.h3PromptJson = await convertH3(seg, ws.llm);
+          const h3 = await convertH3(seg, ws.llm);
+          seg.h3PromptJson = h3;
+          ws.markDirty();
           stats.h3Done++;
         } catch (err) {
           stats.h3Failed++;

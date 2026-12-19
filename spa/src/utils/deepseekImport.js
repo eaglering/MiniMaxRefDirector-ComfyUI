@@ -833,20 +833,22 @@ function finishOutline(state, outline, onLog) {
   return outline;
 }
 
-/** 对话强度（0-100）→ 覆盖扩写技能「密度由戏定」的明确指令；50 = 技能默认框架 */
+/** 外部对话强度 0-100：唯一控制新增对话量；0=只遵循原文对话内容 */
 function dialogueIntensityInstruction(level) {
-  const v = Math.min(100, Math.max(0, Number(level) || 0));
-  const band = v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡（技能默认：密度由戏定）" : v <= 80 ? "偏多" : "密集";
-  const detail = v <= 20
-    ? "只保留原文已有的台词，一律不主动补对白/心声；空镜与动作镜用呼吸、脚步、环境音承担表演。"
-    : v <= 40
-      ? "仅在原文已有对戏且情绪/信息明显需要时补 1 句点睛台词或极短心声；动作、赶路、环境镜不补。"
-      : v <= 60
-        ? "按技能文档第四节框架自行判断：对峙/嘴仗说满，危机/动作留点睛短句，转场克制。"
-        : v <= 80
-          ? "有两人以上交流的镜头至少写 2–3 句来回（施压→回应→反应），单人镜可补一两句极短心声；赶路/纯环境镜仍不硬凑。"
-          : "对戏镜头写回合制短句交锋，15 秒台词总量控制在 60–95 字；动作/危机镜也至少留 1–2 句点睛台词或心声，沉默只作有功能的一拍。";
-  return `【对话强度覆盖：${band}（${v}/100）】\n${detail}\n此项优先于技能文档「对话密度决策框架」的参考量，但台词质量规则照旧：原文台词逐字保留、态度+信息+潜台词、泄露顺序、听者反应、不得新增角色/改剧情、相邻镜不复读。字数下限不因对话强度降低。`;
+  const v = Math.min(100, Math.max(0, Math.round(Number(level) || 0)));
+  const band = v === 0 ? "仅原文对话" : v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡" : v <= 80 ? "偏多" : "密集";
+  const detail = v === 0
+    ? "只遵循原文对话内容：不新增任何对白、心声、独白或旁白，也不新增 `<#...>` 声音标记；只扩写动作、过程与环境反馈。"
+    : v <= 20
+      ? "极简：仅在原文已有对戏且情绪/信息明显卡住时补 1 句极短点睛台词或心声；动作、赶路、环境段落不补。"
+      : v <= 40
+        ? "克制：只给关键人物 1 句短台词或极短心声，必须服务潜台词；不写来回抢话。"
+        : v <= 60
+          ? "均衡：按场景功能判断——对峙/嘴仗说满，危机/动作留点睛短句，转场克制。"
+          : v <= 80
+            ? "偏多：两人以上交流写 2–3 句短回合（施压→回应→反应）；单人段落可补 1–2 句极短心声；纯环境/赶路不硬凑。"
+            : "密集：对戏写回合制短句交锋；动作/危机段落也至少留 1–2 句点睛台词或心声；沉默只作有功能的短暂停顿。";
+  return `【对话强度：${v}/100（${band}）】\n${detail}\n外部传值优先于技能文档中的任何默认建议；原文已有台词/字幕/音效/环境音逐字保留，新增声音标记不得改变剧情走向、不得新增角色/场景/道具。`;
 }
 
 /** 前置扩写：skill.md + 本批故事原文一次性发送，纯文本输入输出，无 JSON / 编号标题 */
@@ -1327,7 +1329,7 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
  */
 export async function runH3Step(
   state,
-  { token = null, onLog = () => {}, askH3Fail = null } = {}
+  { token = null, onLog = () => {}, askH3Fail = null, onBatchSync = null } = {}
 ) {
   if (!Array.isArray(state.shots) || !state.shots.length) {
     throw new Error("请先执行「分镜设计」步骤");
@@ -1572,6 +1574,7 @@ export async function runH3Step(
     }
     if (!obj) continue;
     shot.h3 = toH3(obj);
+    if (onBatchSync) onBatchSync({ index: i + 1, shotId: shot.id, h3: shot.h3 });
     onLog("info", `镜头 ${i + 1}/${total} 已转换`);
   }
   // 批量结束：关闭最后一个会话（无残留会话时为 no-op）
@@ -1618,7 +1621,7 @@ export function buildSyncPayload(state, stepKey) {
       return {
         type: "h3",
         items: state.shots
-          .map((s, i) => ({ index: i + 1, h3: s.h3 }))
+          .map((s, i) => ({ index: i + 1, shotId: s.id, h3: s.h3 }))
           .filter((it) => it.h3 && typeof it.h3 === "object"),
       };
     default:

@@ -224,6 +224,7 @@ function emptyH3() {
 // 单个分镜 shot → segment 的公共字段映射（storyboard 同步与首次新增共用）
 // 技能选择只认 seg.skills（{类别名: [技能 key]}，类别名与技能 key 均来自技能词典）
 function applyShotToSegment(seg, shot) {
+  seg.sourceShotId = String(shot.id || "");
   seg.prompt = String(shot.prompt || "");
   const skills = (shot.skills && typeof shot.skills === "object" && !Array.isArray(shot.skills))
     ? { ...shot.skills }
@@ -350,7 +351,10 @@ function onDeepseekSync(payload) {
   } else if (type === "h3") {
     let updated = 0;
     for (const it of payload.items || []) {
-      const seg = segments.value[(it.index || 0) - 1];
+      const byId = it.shotId
+        ? segments.value.find((s) => String(s.sourceShotId || "") === String(it.shotId))
+        : null;
+      const seg = byId || segments.value[(it.index || 0) - 1];
       if (!seg || !it.h3 || typeof it.h3 !== "object") continue;
       seg.h3PromptJson = {
         summary: String(it.h3.summary || ""),
@@ -362,8 +366,10 @@ function onDeepseekSync(payload) {
     }
     ws.markDirty();
     ws.saveNow();
-    if (updated) ElMessage.success(`已写入 ${updated} 个镜头的 H3 提示词`);
-    else ElMessage.info("没有可写入的分镜（请先同步分镜）");
+    if (!payload.silent) {
+      if (updated) ElMessage.success(`已写入 ${updated} 个镜头的 H3 提示词`);
+      else ElMessage.info("没有可写入的分镜（请先同步分镜）");
+    }
   }
 }
 
