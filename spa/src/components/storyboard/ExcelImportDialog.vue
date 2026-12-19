@@ -7,7 +7,7 @@ import { useWorkspace } from "../../stores/workspace.js";
 import { excelTemplateUrl } from "../../api/client.js";
 import {
   loadWorkbook, parseWorkbook, buildSegmentFromShot, registerShotMedia,
-  upsertSubjectEntry, convertH3, downloadTemplate,
+  upsertSubjectEntry, convertH3, downloadTemplate, exportStoryboardExcel,
 } from "../../utils/excelImport.js";
 
 const props = defineProps({
@@ -101,6 +101,21 @@ async function onDownloadTemplate() {
     } catch (err2) {
       ElMessage.error(`模板下载失败：${err2?.message || err2}`);
     }
+  }
+}
+
+async function onExportStoryboard() {
+  if (busy.value) return;
+  if (!ws.timeline.segments.length) {
+    ElMessage.warning("当前没有可导出的分镜");
+    return;
+  }
+  try {
+    const fps = Number(ws.widgets.frame_rate) || 24;
+    const n = await exportStoryboardExcel(ws.timeline.segments, ws.subjects.subjects, fps);
+    ElMessage.success(`已导出 ${n} 个分镜（含主体表）`);
+  } catch (err) {
+    ElMessage.error(`导出失败：${err?.message || err}`);
   }
 }
 
@@ -265,9 +280,20 @@ function nextTickFrame() {
         />
       </div>
 
-      <!-- 模板下载 + 勾选 -->
+      <!-- 模板下载 / 导出当前分镜 + 勾选 -->
       <div class="mrd-excel-options">
-        <el-button size="small" link type="primary" :icon="'Download'" :disabled="busy" @click="onDownloadTemplate">下载模板</el-button>
+        <div class="mrd-excel-options-left">
+          <el-button size="small" link type="primary" :icon="'Download'" :disabled="busy" @click="onDownloadTemplate">下载模板</el-button>
+          <el-button
+            v-if="!isSubjectsMode"
+            size="small"
+            link
+            type="primary"
+            :icon="'Upload'"
+            :disabled="busy || !ws.timeline.segments.length"
+            @click="onExportStoryboard"
+          >导出当前分镜</el-button>
+        </div>
         <el-checkbox v-model="autoH3" :disabled="busy || isSubjectsMode">
           自动转 H3 提示词（导入完成后逐镜转换）
         </el-checkbox>
@@ -333,8 +359,9 @@ function nextTickFrame() {
 .mrd-excel-drop-icon { font-size: 30px; color: #a78bfa; }
 .mrd-excel-drop-title { margin-top: 8px; font-size: 13px; color: #edeef5; font-weight: 600; word-break: break-all; }
 .mrd-excel-drop-sub { margin-top: 4px; font-size: 11.5px; color: #6b7488; }
-.mrd-excel-file-input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.mrd-excel-file-input { position: absolute; inset: 0; opacity: 0; width: 100%; pointer-events: none; }
 .mrd-excel-options { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mrd-excel-options-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mrd-excel-options :deep(.el-checkbox__label) { color: #a9b1c3; font-size: 12px; }
 .mrd-excel-progress { padding: 10px 12px; background: #151821; border: 1px solid #2a3042; border-radius: 8px; }
 .mrd-excel-progress-head { display: flex; justify-content: space-between; font-size: 12px; color: #c4b5fd; margin-bottom: 6px; }

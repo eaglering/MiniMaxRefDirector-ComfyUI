@@ -7,16 +7,16 @@ import {
   planTableVisible, getPlanTable, confirmPlan, closePlanTable,
 } from "../../utils/importController.js";
 
-const beats = ref([]);       // [{index, source_ref, event, suggested_duration, batch, origin_batch}]
+const beats = ref([]);       // [{index, source_ref, event, suggested_duration, source_text, batch, origin_batch}]
 const meta = ref(null);
-const sourceByBatch = ref({}); // {batch_index: source_text}，微调后回填原文
+const selectedRows = ref([]); // 多选行，用于手动合并规划
 
 watch(planTableVisible, (v) => {
   if (!v) return;
   const t = getPlanTable();
   if (!t) return;
   meta.value = t.planMeta;
-  sourceByBatch.value = t.sourceByBatch || {};
+  selectedRows.value = [];
   // 把 batch 归属反查到每个 beat，并记下原始批次用于回填原文
   const beatBatch = {};
   (t.planBatches || []).forEach((bt) => {
@@ -31,6 +31,51 @@ watch(planTableVisible, (v) => {
 
 function removeBeat(idx) {
   beats.value = beats.value.filter((b) => b.index !== idx);
+  selectedRows.value = selectedRows.value.filter((b) => b.index !== idx);
+}
+
+function onSelectionChange(rows) {
+  selectedRows.value = rows || [];
+}
+
+/** 手动合并：按表格顺序把所选镜的故事正文/事件并入第一镜，删除其余镜 */
+function mergeSelected() {
+  const picked = new Set(selectedRows.value.map((b) => Number(b.index)));
+  const ordered = beats.value.filter((b) => picked.has(Number(b.index)));
+  if (ordered.length < 2) return;
+  const first = ordered[0];
+  const pos = beats.value.findIndex((b) => b.index === first.index);
+  const source_text = ordered
+    .map((b) => String(b.source_text || "").trim())
+    .filter(Boolean)
+    .join("\n\n");
+  const event = ordered
+    .map((b) => String(b.event || "").trim())
+    .filter(Boolean)
+    .join("；")
+    .slice(0, 60);
+  const suggested_duration = Math.min(
+    15,
+    ordered.reduce((sum, b) => sum + (Number(b.suggested_duration) || 10), 0)
+  );
+  const starts = ordered.map((b) => (b.source_start == null ? NaN : Number(b.source_start))).filter((n) => Number.isInteger(n));
+  const ends = ordered.map((b) => (b.source_end == null ? NaN : Number(b.source_end))).filter((n) => Number.isInteger(n));
+  const merged = {
+    ...first,
+    event,
+    source_text,
+    source_mode: ordered.some((b) => b.source_mode === "char") ? "char" : "line",
+    source_start: starts.length ? Math.min(...starts) : null,
+    source_end: ends.length ? Math.max(...ends) : null,
+    suggested_duration,
+  };
+  beats.value = beats.value.filter((b) => !picked.has(Number(b.index)));
+  beats.value.splice(pos < 0 ? 0 : pos, 0, merged);
+  beats.value = beats.value.map((b, i) => ({ ...b, index: i + 1 }));
+  selectedRows.value = [];
+  if (meta.value) {
+    meta.value = { ...meta.value, total_beats: beats.value.length, total_batches: maxBatch() };
+  }
 }
 
 // 仅手柄可拖：pointer 事件自绘图标 ghost + 插入线，不触发浏览器原生行占位拖拽
@@ -108,6 +153,9 @@ function onConfirm() {
     beat_plan: beats.value.map((b, i) => ({
       index: i + 1,
       source_ref: b.source_ref,
+      source_mode: b.source_mode || "line",
+      source_start: b.source_start ?? null,
+      source_end: b.source_end ?? null,
       event: b.event,
       suggested_duration: b.suggested_duration,
       source_text: b.source_text || "", // P0：每镜独占原文片段，随行一起写回
@@ -121,16 +169,24 @@ function groupBatches() {
   const map = {};
   beats.value.forEach((b, i) => {
     const key = Number(b.batch) || 1;
-    if (!map[key]) map[key] = { indices: [], sources: [] };
+    if (!map[key]) map[key] = { indices: [], sources: [], starts: [], ends: [] };
     map[key].indices.push(i + 1);
-    const src = sourceByBatch.value[b.origin_batch] || "";
+    const src = String(b.source_text || "").trim();
     if (src && !map[key].sources.includes(src)) map[key].sources.push(src);
+    const start = b.source_start == null ? NaN : Number(b.source_start);
+    const end = b.source_end == null ? NaN : Number(b.source_end);
+    if (Number.isInteger(start)) map[key].starts.push(start);
+    if (Number.isInteger(end)) map[key].ends.push(end);
   });
   return Object.keys(map).sort((a, b) => Number(a) - Number(b)).map((k, i) => {
     const source_text = map[k].sources.join("\n\n");
+    const isChar = beats.value.some((b) => (Number(b.batch) || 1) === Number(k) && b.source_mode === "char");
     return {
       batch_index: i + 1,
       beat_indices: map[k].indices,
+      source_mode: isChar ? "char" : "line",
+      source_start: map[k].starts.length ? Math.min(...map[k].starts) : 0,
+      source_end: map[k].ends.length ? Math.max(...map[k].ends) : 0,
       source_text,
       context_chars: source_text.length,
     };
@@ -148,12 +204,19 @@ function groupBatches() {
   >
     <div class="mrd-plan-meta" v-if="meta">
       共 {{ meta.total_beats }} 镜 · {{ meta.total_batches }} 批 · {{ meta.sessions_used }} 会话 —
-      拖动首列手柄排序、改事件描述/时长、删除镜、调整批次归属；确认后执行分镜设计。
+      拖动首列手柄排序、改事件描述/时长、删除镜、调整批次归属；点「原文」气泡查看/修改该镜故事正文，
+      勾选多行可手动合并规划；确认后执行分镜设计。
+    </div>
+    <div class="mrd-plan-toolbar">
+      <el-button size="small" :disabled="selectedRows.length < 2" @click="mergeSelected">合并所选</el-button>
+      <span class="mrd-plan-toolbar-hint">已选 {{ selectedRows.length }} 镜</span>
     </div>
     <el-table
-      :data="beats" size="small" border height="440" class="mrd-plan-table"
+      :data="beats" size="small" border height="420" class="mrd-plan-table"
       :row-class-name="rowClassName"
+      @selection-change="onSelectionChange"
     >
+      <el-table-column type="selection" width="40" />
       <el-table-column label="排序" width="56">
         <template #default="{ row }">
           <span
@@ -164,9 +227,26 @@ function groupBatches() {
         </template>
       </el-table-column>
       <el-table-column label="镜" width="46" type="index" />
-      <el-table-column label="事件描述" min-width="260">
+      <el-table-column label="事件描述" min-width="230">
         <template #default="{ row }">
           <el-input v-model="row.event" size="small" />
+        </template>
+      </el-table-column>
+      <el-table-column label="故事正文" width="88">
+        <template #default="{ row }">
+          <el-popover placement="top-start" :width="460" trigger="click">
+            <template #reference>
+              <el-button size="small" text type="primary">原文</el-button>
+            </template>
+            <div class="mrd-plan-src-head">镜 {{ row.index }} 对应故事正文（字符 {{ row.source_start }}–{{ row.source_end }}，可手动修改/合并）</div>
+            <el-input
+              v-model="row.source_text"
+              type="textarea"
+              :rows="8"
+              placeholder="该镜对应的故事正文片段"
+            />
+            <div class="mrd-plan-src-foot">确认后随规划写入；合并多选时按表格顺序拼接。</div>
+          </el-popover>
         </template>
       </el-table-column>
       <el-table-column label="时长(秒)" width="90">
@@ -206,6 +286,10 @@ function groupBatches() {
 
 <style scoped>
 .mrd-plan-meta { font-size: 12px; color: #909399; margin-bottom: 8px; line-height: 1.5; }
+.mrd-plan-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.mrd-plan-toolbar-hint { font-size: 12px; color: #909399; }
+.mrd-plan-src-head { font-size: 12px; font-weight: 600; color: #cdd6f4; margin-bottom: 6px; }
+.mrd-plan-src-foot { font-size: 11px; color: #8b93a6; margin-top: 6px; line-height: 1.5; }
 .mrd-plan-table { width: 100%; }
 .mrd-plan-handle {
   display: inline-flex; align-items: center; justify-content: center;

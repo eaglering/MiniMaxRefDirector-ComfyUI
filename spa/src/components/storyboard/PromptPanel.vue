@@ -447,6 +447,7 @@ async function generateH3(lang) {
         <el-input
           v-model="addDialog.examples"
           type="textarea"
+          size="small"
           :rows="2"
           :placeholder="addDialogRules.needExamples
             ? (addDialogRules.exZh ? '必填：中文示例（分号分隔），如「长长地呼出一口气；轻叹一声」' : '必填：英文触发短语（分号分隔），如 slow push-in；dolly in')

@@ -31,6 +31,35 @@ export function storyParagraphs(value) {
     .filter(Boolean);
 }
 
+/** 非空行原文及其在 cleanText 片段内的字符范围（0 基，end 含） */
+export function storyParagraphSpans(value) {
+  const text = cleanText(value);
+  const spans = [];
+  let cursor = 0;
+  for (const line of text.split("\n")) {
+    const start = cursor;
+    const end = start + line.length - 1;
+    cursor += line.length + 1;
+    const content = line.trim();
+    if (!content) continue;
+    spans.push({ index: spans.length, start, end: Math.max(start, end), text: content });
+  }
+  return spans;
+}
+
+/** 规划回指取原文：char 模式按字符偏移截取；旧 line 模式按 source_ref 行回退 */
+export function sourceTextForRange(chunkText, ref) {
+  const text = cleanText(chunkText);
+  const start = intOrNull(ref?.source_start);
+  const end = intOrNull(ref?.source_end);
+  if (ref?.source_mode === "char" && start != null && end != null
+      && start >= 0 && end >= start && end < text.length) {
+    return text.slice(start, end + 1);
+  }
+  const span = storyParagraphSpans(text).find((s) => s.index === Number(ref?.source_ref));
+  return span?.text || "";
+}
+
 function clip(value, max) {
   const text = cleanText(value);
   if (!max || text.length <= max) return text;
@@ -39,6 +68,18 @@ function clip(value, max) {
 
 function unique(values) {
   return [...new Set(values.map((x) => String(x || "").trim()).filter(Boolean))];
+}
+
+function intOrNull(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isInteger(n) ? n : null;
+}
+
+/** 引导强度：生成链路缺省/0/非法值统一回填 22；用户手动设 0 不受此函数影响 */
+export function normalizeGuideStrength(value, fallback = 22) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
@@ -172,6 +213,7 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
     "若所选技能包含「分镜扩写」，每个 segment 的 prompt 字数必须达到 duration_seconds × 75（15 秒至少 1125 字），且必须写成有因果的动作链与节奏变化（欲望→障碍→动作→结果），而非静态描写；写不足或仍是静态罗列不得输出。",
     "地图卷轴 / 预言铭文 / 封印法阵 / 抽象符号浮现这类画面无实体角色的镜头同样要写满字数：必须把抽象符号活化成画面内的动态演示（如「地龙符号浮现」要写成龙从黑暗中抬头、锁链束缚、吐出龙息的完整过程），绝不允许停在「符号浮现 / 标记显现」一句话上。",
     "若所选技能包含「分镜扩写」，对白密度由你按每个镜头的戏自行判断（密度由戏定）：攻防/对峙场说满，危机/动作/救援场在关键节点留点睛短句或心声、其余交给画面，赶路/纯环境过渡保持克制不硬塞；15 秒只有一句略显单调时可自然加到 2–4 句并带停顿与反应。写对白时给出态度与潜台词、说话瞬间的表情变化（眼神→嘴角→呼吸）、语气与听者反应；台词风格须与本片题材匹配（玄幻短狠、言情克制、都市口语、悬疑双关等），且相邻镜头台词不得复读同一句式（如连续多镜都是同一气声呼叫）。心声融入画面描述，不得写成旁白或画外音，打斗不喊招式名。",
+    "每个 segment 的 guide_strength 固定填 22；不要输出 0，也不要省略该字段。",
     "输出采用紧凑 JSON，不写解释文字，不重复技能规则。",
     `【梗概】\n${clip(bible.synopsis, 600)}`,
     `【情节点】\n${beatDigest(bible, 20)}`,
@@ -208,8 +250,10 @@ export function buildStoryboardPackets(state, { windowSize = 1 } = {}) {
 export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
   const text = cleanText(planChunk?.text || planChunk || "");
   const index = Number(planChunk?.index) || 1;
-  const paras = storyParagraphs(text);
-  const numberedSource = paras.map((p, i) => `[${i}] ${p}`).join("\n");
+  const spans = storyParagraphSpans(text);
+  const numberedSource = spans
+    .map((s) => `[${s.index}] (${s.start}-${s.end}) ${s.text}`)
+    .join("\n");
   const maxChars = CONTEXT_LIMITS.maxContextChars;
   const sessionBudget = CONTEXT_LIMITS.sessionCharBudget;
   const used = Number(state?.planSessionChars) || 0;
@@ -220,7 +264,7 @@ export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
     .map((bt) => ({ index: Number(bt?.batch_index) || 0, summary: clip(bt?.summary, 80) }))
     .filter((x) => x.summary);
   return [
-    `【故事片段 ${index}（source_ref 仅可使用下列编号）】`,
+    `【故事片段 ${index}（[N] 为行号，括号内为字符起止位置，0 基且含两端）】`,
     numberedSource,
     "",
     ...(recent.length ? [
@@ -229,6 +273,7 @@ export function buildBeatPlanPacket(state, planChunk, cursor = 0) {
       "",
     ] : []),
     `【规划约束】`,
+    `source_mode: char（source_start / source_end 一律使用字符位置，0 基、含两端；不要用行号代替字符位置）`,
     `maxContextChars: ${maxChars}（每批 source_text 字符数硬上限，超出必须拆批）`,
     `sessionCharBudget: ${sessionBudget}（当前会话已累计 ${used} 字，本片段 ${text.length} 字${nearLimit ? "，已接近/超过预算，本片段处理后请输出 need_new_session:true" : ""}）`,
     `next_cursor 起点: ${cursor}（请从此位置继续编号，避免重复或遗漏）`,
@@ -311,6 +356,10 @@ export function buildStoryboardPacketFromPlan(state, batch, sourceOverride = "",
       ...recent.map((x) => `批${x.index}：${x.summary}`),
     ] : []),
     ...(summary ? [`【本批故事摘要（仅供确定本批起点，不得据此新增原文之外的剧情/角色/场景）】\n${summary}`] : []),
+    ...(String(state?.sceneStyleOverview || "").trim() ? [
+      "【场景与风格概述（仅作视觉基调约束，不是剧情事实/台词，禁止写入 segment.prompt 正文）】",
+      clip(state.sceneStyleOverview, 800),
+    ] : []),
     ...(opts.expandEnabled ? [
       "【扩写成稿继承铁律】本批输入已按「分镜扩写」技能预先扩写为普通故事正文：必须逐字继承其中的因果动作链、对白、微表情、环境反馈与细节；只按「分镜设计」补充景别/焦段/机位/运镜/环境音/首尾帧，不得压缩、概括、改写成短句或删除台词。",
       "【成稿保真】扩写稿中的台词/字幕/音效/环境音逐字保留；本阶段不再按对话强度增补或删改台词。字数与镜头写法由「分镜设计」文档决定。",
@@ -318,7 +367,8 @@ export function buildStoryboardPacketFromPlan(state, batch, sourceOverride = "",
     `本批需输出恰好 ${beatCount} 个镜头；下面是一整段扩写后的普通故事正文，请按故事发生顺序自行拆镜并一一对应，禁止漏镜、合并或复用上一镜的用户提示词。`,
     `下面正文即使某一句很短，也必须按「分镜设计」技能文档扩写成完整镜头（因果动作链、对白、台词逐字保留），不得一句带过或跳过；不得依据任何梗概/时间线摘要自行补剧情。`,
     `前情提要与本批摘要只用于理解承接关系与本批起点；不得读取其它批次的镜头或时间线摘要，本批原文之外的内容一律不得新增。`,
-    `每个 segment 的 source_refs 用本批编号，例如 [{"chunkIndex":${Number(batch?.batch_index) || 1}}]。只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。`,
+    `每个 segment 的 source_refs 用本批编号，例如 [{"chunkIndex":${Number(batch?.batch_index) || 1}}]。`,
+    "每个 segment 的 guide_strength 固定填 22；不要输出 0，也不要省略该字段。只输出一个完整闭合的 JSON 对象（字段与写法严格遵循「分镜设计」技能文档）。",
   ].join("\n");
   return {
     prompt: `${prefix}\n\n${source}`,
@@ -334,11 +384,15 @@ export function validateBeatPlan(json) {
   const beats = Array.isArray(json.beat_plan) ? json.beat_plan : [];
   const batches = Array.isArray(json.batches) ? json.batches : [];
   if (!beats.length || !batches.length) return null;
+  const sourceMode = json.source_mode === "char" ? "char" : "line";
   const cleanBeats = beats
     .filter((b) => b && Number.isFinite(Number(b.index)))
     .map((b, i) => ({
       index: Number(b.index) || i + 1,
       source_ref: Number(b.source_ref) || 0,
+      source_mode: sourceMode,
+      source_start: intOrNull(b.source_start),
+      source_end: intOrNull(b.source_end),
       event: String(b.event || "").slice(0, 60),
       suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
     }));
@@ -355,6 +409,7 @@ export function validateBeatPlan(json) {
         batch_index: Number(bt.batch_index) || i + 1,
         beat_indices: indices,
         summary: String(bt.summary || "").slice(0, 120),
+        source_mode: sourceMode,
         source_start,
         source_end,
         source_text: "",
@@ -364,6 +419,7 @@ export function validateBeatPlan(json) {
     .filter((bt) => bt && bt.beat_indices.length);
   if (!cleanBatches.length) return null;
   return {
+    source_mode: sourceMode,
     beat_plan: cleanBeats,
     batches: cleanBatches,
     need_new_session: !!json.need_new_session,
@@ -379,9 +435,12 @@ export function applyPlanEdits(state, edited) {
   const beatPlan = beats.map((b, i) => ({
     index: i + 1,
     source_ref: Number(b.source_ref) || 0,
+    source_mode: b.source_mode === "char" ? "char" : "line",
+    source_start: intOrNull(b.source_start),
+    source_end: intOrNull(b.source_end),
     event: String(b.event || "").slice(0, 60),
     suggested_duration: Math.min(15, Math.max(5, Number(b.suggested_duration) || 10)),
-    source_text: storyParagraphs(b.source_text).join("\n"),
+    source_text: String(b.source_text || "").trim(),
   }));
   const slices = beatPlan.map((b) => b.source_text);
   // 用户微调批次后尽量保留原摘要：按 beat_indices 集合匹配；分组变了才由事件兜底重算
@@ -401,9 +460,16 @@ export function applyPlanEdits(state, edited) {
     const refs = beat_indices
       .map((n) => Number(beatPlan[n - 1]?.source_ref))
       .filter((n) => Number.isInteger(n));
-    if (!refs.length) return null;
-    const source_start = Math.min(...refs);
-    const source_end = Math.max(...refs);
+    const isChar = beat_indices.some((n) => beatPlan[n - 1]?.source_mode === "char");
+    const charStarts = beat_indices
+      .map((n) => intOrNull(beatPlan[n - 1]?.source_start))
+      .filter((n) => n != null);
+    const charEnds = beat_indices
+      .map((n) => intOrNull(beatPlan[n - 1]?.source_end))
+      .filter((n) => n != null);
+    if (!refs.length && !(charStarts.length && charEnds.length)) return null;
+    const source_start = charStarts.length ? Math.min(...charStarts) : Math.min(...refs);
+    const source_end = charEnds.length ? Math.max(...charEnds) : Math.max(...refs);
     const key = beat_indices.map(Number).sort((a, b) => a - b).join(",");
     const summary = String(bt.summary || summaryByBeats.get(key) || "")
       .slice(0, 120)
@@ -412,6 +478,7 @@ export function applyPlanEdits(state, edited) {
       batch_index: i + 1,
       beat_indices,
       summary,
+      source_mode: isChar ? "char" : "line",
       source_start,
       source_end,
       source_text,
@@ -435,6 +502,8 @@ export function normalizeStoryboardShots(shots, fallbackRef = null) {
     const shot = { ...s };
     const seconds = Number(shot.duration_seconds);
     shot.duration_seconds = seconds > 0 ? seconds : 5;
+    // 生成结果中的 0/空/非法值一律按默认 22 处理，避免首镜或硬切误写 0
+    shot.guide_strength = normalizeGuideStrength(shot.guide_strength);
     if (!Array.isArray(shot.source_refs) || !shot.source_refs.length) {
       shot.source_refs = ref;
     }

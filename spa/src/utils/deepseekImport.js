@@ -32,7 +32,7 @@ import {
   STORY_CHUNK_SIZE,
   CONTEXT_LIMITS,
   applyPlanEdits,
-  storyParagraphs,
+  sourceTextForRange,
   attachBibleIds,
   buildAudioPacket,
   buildBeatPlanPacket,
@@ -197,6 +197,7 @@ export function createImportState(opts = {}) {
     llm: opts.llm || {},   // 非 proxy 模式的 LLM 配置快照（generateText 用）
     sessionId: String(opts.sessionId || ""),
     storyText: String(opts.storyText || "").trim(),
+    sceneStyleOverview: String(opts.sceneStyleOverview || "").trim(),
     compactImport: opts.compactImport !== false,
     chunkSize: Math.max(500, Number(Number(opts.chunkSize) || 0) || STORY_CHUNK_SIZE),
     maxShotsPerBatch: Math.max(1, Number(Number(opts.maxShotsPerBatch) || 0) || 3),
@@ -218,7 +219,7 @@ export function createImportState(opts = {}) {
     // 分镜设计前置扩写：仅勾选「分镜扩写」时启用；文档与设计文档分开注入，避免重复扩写
     expandSelected: false,
     expandDoc: "",
-    expandedDone: {},      // batch_index → 扩写后的批次原文（断点续跑缓存）
+    expandedDone: {},      // batch_index:对话强度 → 扩写后的批次原文（断点续跑缓存）
     dialogueIntensity: 70, // 分镜扩写对话强度 0-100（70 = 偏多，避免 web 模型输出零对白）
     // 策略3：智能分镜规划状态
     planChatId: "",        // 规划阶段当前会话
@@ -432,7 +433,13 @@ function enforcePlanBatches(sliced, plan, state) {
   const groups = [];
   const covered = new Set();
   const spanOf = (ids) => {
-    const refs = ids.map((id) => Number(beatById.get(id)?.source_ref)).filter((n) => Number.isInteger(n));
+    const items = ids.map((id) => beatById.get(id)).filter(Boolean);
+    if (items.some((b) => b?.source_mode === "char")) {
+      const starts = items.map((b) => (b?.source_start == null ? NaN : Number(b.source_start))).filter((n) => Number.isInteger(n));
+      const ends = items.map((b) => (b?.source_end == null ? NaN : Number(b.source_end))).filter((n) => Number.isInteger(n));
+      if (starts.length && ends.length) return Math.max(...ends) - Math.min(...starts) + 1;
+    }
+    const refs = items.map((b) => Number(b?.source_ref)).filter((n) => Number.isInteger(n));
     return refs.length ? Math.max(...refs) - Math.min(...refs) + 1 : 1;
   };
 
@@ -474,13 +481,18 @@ function enforcePlanBatches(sliced, plan, state) {
     const ids = g.ids.filter((id) => beatById.has(id));
     const summary = String(g.summary || "").slice(0, 120)
       || ids.map((id) => String(beatById.get(id)?.event || "").trim()).filter(Boolean).slice(0, 2).join("；").slice(0, 120);
-    const refs = ids.map((id) => Number(beatById.get(id)?.source_ref)).filter((n) => Number.isInteger(n));
-    const source_start = refs.length ? Math.min(...refs) : 0;
-    const source_end = refs.length ? Math.max(...refs) : 0;
+    const items = ids.map((id) => beatById.get(id)).filter(Boolean);
+    const refs = items.map((b) => Number(b?.source_ref)).filter((n) => Number.isInteger(n));
+    const isChar = items.some((b) => b?.source_mode === "char");
+    const starts = items.map((b) => (b?.source_start == null ? NaN : Number(b.source_start))).filter((n) => Number.isInteger(n));
+    const ends = items.map((b) => (b?.source_end == null ? NaN : Number(b.source_end))).filter((n) => Number.isInteger(n));
+    const source_start = starts.length ? Math.min(...starts) : (refs.length ? Math.min(...refs) : 0);
+    const source_end = ends.length ? Math.max(...ends) : (refs.length ? Math.max(...refs) : 0);
     return {
       batch_index: i + 1,
       beat_indices: ids,
       summary,
+      source_mode: isChar ? "char" : "line",
       source_start,
       source_end,
       source_text: "",
@@ -506,8 +518,8 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
   } catch { /* DB 未就绪，回退内联模板 */ }
   if (!tpl) {
     tpl = "# 分镜规划师\n把故事拆成事件镜并分批，只输出 JSON：\n{{input}}\n"
-        + "输出 {beat_plan:[{index,source_ref,event,suggested_duration}],"
-        + "batches:[{batch_index,beat_indices,summary,source_text,context_chars}],need_new_session,next_cursor}";
+        + "输出 {source_mode:'char',beat_plan:[{index,source_ref,source_start,source_end,event,suggested_duration}],"
+        + "batches:[{batch_index,beat_indices,summary,source_start,source_end,context_chars}],need_new_session,next_cursor}";
   }
 
   const planChunkSize = effectivePlanChunkSize(state);
@@ -543,8 +555,8 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       state.planSessionChars = 0;
     }
     const packet = buildBeatPlanPacket(state, chunk, state.planCursor);
-    // P1 文案同步：source_text 由本地按 source_ref 精确切分，不再让 LLM 摘录整段原文（那是重复源头）
-    const input = packet + "\n\n请为每个 beat 标注准确的 source_ref（本片段内的段落序号）；batches 只需给出 beat_indices 与简短 summary（前情+本批接续点），source_text 留空由系统按引用自动切分。";
+    // 原文按 source_start/source_end 字符偏移精确截取，不再按行重复整段
+    const input = packet + "\n\n请输出 source_mode:\"char\"；每个 beat 与 batch 都给出 source_start/source_end（0 基字符位置，含两端，取自输入行括号内的字符范围）；source_ref 仍填行号仅供定位；source_text 留空，由系统按字符范围自动切分。";
     const prompt = fillTemplate(tpl, { input, description: "", retention: "", type: "", duration: "" });
 
     let plan = null;
@@ -568,11 +580,10 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
       throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
     }
 
-    // 规划只输出摘要与起止位置；代码按位置从原文原样截取，不识别/剔除任何行
-    const paras = storyParagraphs(chunk.text);
+    // 规划只输出摘要与起止字符；代码按 source_start/end 从原文原样截取
     const sliced = plan.beat_plan.map((b) => ({
       ...b,
-      source_text: paras[Number(b.source_ref)] || "",
+      source_text: sourceTextForRange(chunk.text, b),
     }));
     // 本地强制分批：web-proxy 模型常把所有 beat 塞进一批，不能照单全收
     const modelBatchCount = Array.isArray(plan.batches) ? plan.batches.length : 0;
@@ -589,7 +600,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
     }
     for (const bt of forcedBatches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
-      const source_text = paras.slice(bt.source_start, bt.source_end + 1).join("\n");
+      const source_text = sourceTextForRange(chunk.text, bt);
       const summary = String(bt.summary || "").slice(0, 120)
         || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
           .filter(Boolean).join("；").slice(0, 120);
@@ -597,6 +608,7 @@ export async function runBeatPlanning(state, { token = null, onLog = () => {} } 
         batch_index: state.planBatches.length + 1,
         beat_indices,
         summary,
+        source_mode: bt.source_mode || "line",
         source_start: bt.source_start,
         source_end: bt.source_end,
         source_text,
@@ -641,6 +653,7 @@ export function confirmBeatPlan(state, edited) {
   state.storyboardDone = {};
   state.expandedDone = {};
   state.storyboardFailures = [];
+  state.globalPrompt = "";
   if (!state.planBatches?.length) throw new Error("规划表为空，请先执行分镜规划");
   state.planReady = true;
   return state.planMeta;
@@ -833,21 +846,22 @@ function finishOutline(state, outline, onLog) {
   return outline;
 }
 
-/** 外部对话强度 0-100：唯一控制新增对话量；0=只遵循原文对话内容 */
+/** 外部对话强度 0-100：0=只原文；1-100=目标声音覆盖率，不是“每批至少一句” */
 function dialogueIntensityInstruction(level) {
   const v = Math.min(100, Math.max(0, Math.round(Number(level) || 0)));
   const band = v === 0 ? "仅原文对话" : v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡" : v <= 80 ? "偏多" : "密集";
+  const density = v === 0 ? 0 : v <= 20 ? 10 : v <= 40 ? 25 : v <= 60 ? 50 : v <= 80 ? 70 : 90;
   const detail = v === 0
     ? "只遵循原文对话内容：不新增任何对白、心声、独白或旁白，也不新增 `<#...>` 声音标记；只扩写动作、过程与环境反馈。"
-    : v <= 20
-      ? "极简：仅在原文已有对戏且情绪/信息明显卡住时补 1 句极短点睛台词或心声；动作、赶路、环境段落不补。"
-      : v <= 40
-        ? "克制：只给关键人物 1 句短台词或极短心声，必须服务潜台词；不写来回抢话。"
-        : v <= 60
-          ? "均衡：按场景功能判断——对峙/嘴仗说满，危机/动作留点睛短句，转场克制。"
-          : v <= 80
-            ? "偏多：两人以上交流写 2–3 句短回合（施压→回应→反应）；单人段落可补 1–2 句极短心声；纯环境/赶路不硬凑。"
-            : "密集：对戏写回合制短句交锋；动作/危机段落也至少留 1–2 句点睛台词或心声；沉默只作有功能的短暂停顿。";
+    : `目标密度约 ${density}%。先内部识别本批可发声点（角色动作、对抗、危机、反应、转折、余波；纯环境/道具展示不算），原文声音点 100% 保留并计入覆盖，剩余可发声点按目标密度补写。一个对戏回合算一个可发声点，不按句数膨胀；目标数按可发声点数四舍五入，可发声点为 1 时视为 1 个应发声点。${
+      v >= 81
+        ? "几乎所有可发声点被覆盖；有画内角色/对抗时至少 1 条角色点睛短句或心声；对戏点写 2–3 句短回合交锋；沉默只作有功能的短暂停顿。"
+        : v >= 61
+          ? "大部分可发声点覆盖；只要本批有画内角色/对抗，就必须至少 1 条角色点睛短句或角色心声，不得整批只有旁白或纯动作；对戏点可写 2–3 句短回合，纯环境/赶路不硬凑。"
+          : v >= 41
+            ? "约一半可发声点覆盖；关键节点点睛，转场克制。"
+            : "只补最关键的可发声点，不硬凑。"
+    }新增声音中角色对白/角色心声至少占 70%，<#旁白:...> 不超过 20%；原文就是旁白叙事或本段无角色/对抗时可例外。无角色、无对抗、纯环境段落允许零新增声音；强度 ≥61 且段内有画内角色/对抗时，旁白不得作为唯一新增声音。`;
   return `【对话强度：${v}/100（${band}）】\n${detail}\n外部传值优先于技能文档中的任何默认建议；原文已有台词/字幕/音效/环境音逐字保留，新增声音标记不得改变剧情走向、不得新增角色/场景/道具。`;
 }
 
@@ -865,8 +879,12 @@ async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }
     "",
     `【本批摘要（仅供承接定位，不得替代故事正文）】\n${String(batch?.summary || "").slice(0, 120)}`,
     dialogueIntensityInstruction(state.dialogueIntensity),
+    ...(String(state.sceneStyleOverview || "").trim() ? [
+      "【场景与风格概述（仅作视觉基调约束，禁止写入扩写正文/台词/旁白）】",
+      String(state.sceneStyleOverview).trim(),
+    ] : []),
     "",
-    "请严格按上述技能文档把【本批故事原文】扩写成普通故事正文。只输出扩写后的故事正文，不输出 JSON、不输出编号标题、不输出解释。原文已有台词/字幕/音效/环境音逐字保留。",
+    "请严格按上述技能文档把【本批故事原文】扩写成普通故事正文。只输出扩写后的故事正文，不输出 JSON、不输出编号标题、不输出解释。原文已有台词/字幕/音效/环境音逐字保留。声音密度按可发声点近似执行，不输出统计；不得为凑百分比新增角色、场景或剧情。强度 ≥61 且本批有画内角色/对抗时，至少写 1 条角色点睛短句或角色心声，不得整批只有旁白或纯动作。",
   ].filter(Boolean).join("\n");
 
   let text = "";
@@ -931,19 +949,22 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
     checkCancelled(token);
     const packet = packets[i];
     const key = String(packet.chunkIndex);
+    const intensity = Math.min(100, Math.max(0, Math.round(Number(state.dialogueIntensity ?? 70))));
+    // 扩写缓存按「批次:对话强度」隔离：拖到 100 时必须按新覆盖率重新扩写
+    const expandKey = `${key}:${intensity}`;
     // 已成功的批次直接复用，不重复请求、不重复写入导演台
     if (!force.has(packet.chunkIndex) && Array.isArray(done[key])) {
       collected.push(...done[key]);
       continue;
     }
     if (i > 0) await humanGap(2, 5);
-    if (useExpand && expandTpl && !expanded[key]) {
-      expanded[key] = await expandBatchSource(state, state.planBatches[i], expandTpl, {
+    if (useExpand && expandTpl && !expanded[expandKey]) {
+      expanded[expandKey] = await expandBatchSource(state, state.planBatches[i], expandTpl, {
         onLog, token, what: `${packet.label} 前置扩写`,
       });
     }
-    if (expanded[key]) {
-      packet.prompt = buildStoryboardPacketFromPlan(state, state.planBatches[i], expanded[key], {
+    if (expanded[expandKey]) {
+      packet.prompt = buildStoryboardPacketFromPlan(state, state.planBatches[i], expanded[expandKey], {
         expandEnabled: true,
         dialogueIntensity: state.dialogueIntensity,
       }).prompt;
@@ -991,11 +1012,12 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
     state.shots = collected.slice();
     if (resp.chatId) state.storyboardChatId = resp.chatId;
     const gp = String(resp.json?.global_prompt || "").trim();
-    if (gp && !globalPrompt.includes(gp)) globalPrompt = globalPrompt ? `${globalPrompt}\n${gp}` : gp;
+    // 全局提示词是全片级约束：只取第一批有效值，后续批次不再累积
+    if (!globalPrompt && gp) globalPrompt = gp;
     state.globalPrompt = globalPrompt;
     state.storyboardFailures = failures.slice();
     // 逐批即时写入导演台：只追加本批新镜头
-    if (onBatchSync && normalized.length) onBatchSync(normalized, gp);
+    if (onBatchSync && normalized.length) onBatchSync(normalized, state.globalPrompt);
     onLog("success", `${packet.label} 分镜完成：${shots.length} 个镜头（累计 ${collected.length}）`);
   }
   state.shots = collected;
@@ -1005,7 +1027,7 @@ async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, r
   if (failures.length) {
     onLog("warn", `分镜部分完成：${collected.length} 个镜头，${failures.length} 批失败（可点「重试失败批次」继续）`);
   } else {
-    if (globalPrompt) onLog("success", `全局提示词已生成（${globalPrompt.length} 字，写入导演台时自动带入）`);
+    if (state.globalPrompt) onLog("success", `全局提示词已生成（${state.globalPrompt.length} 字，写入导演台时自动带入）`);
     onLog("success", `分镜设计完成：${collected.length} 个镜头（后续步骤按引用继续）`);
   }
   return collected;
@@ -1207,10 +1229,9 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
     state.planSourceText = planSourceKey(state, text);
     const chunk = { index: at + 1, text: chunks[at] };
 
-    const paras = storyParagraphs(chunk.text);
     const sliced = plan.beat_plan.map((b) => ({
       ...b,
-      source_text: paras[Number(b.source_ref)] || "",
+      source_text: sourceTextForRange(chunk.text, b),
     }));
     // 补救读取也要本地强制分批，保持与正常规划一致
     const forcedBatches = enforcePlanBatches(sliced, plan, state);
@@ -1226,7 +1247,7 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
     for (const bt of forcedBatches) {
       const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
       if (!beat_indices.length) continue;
-      const source_text = paras.slice(bt.source_start, bt.source_end + 1).join("\n");
+      const source_text = sourceTextForRange(chunk.text, bt);
       const summary = String(bt.summary || "").slice(0, 120)
         || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
           .filter(Boolean).join("；").slice(0, 120);
@@ -1234,6 +1255,7 @@ export function applyLastReply(state, stepKey, text, onLog = () => {}) {
         batch_index: state.planBatches.length + 1,
         beat_indices,
         summary,
+        source_mode: bt.source_mode || "line",
         source_start: bt.source_start,
         source_end: bt.source_end,
         source_text,

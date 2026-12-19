@@ -28,14 +28,17 @@
 - 未明确给出时，每镜 5-15 秒，按事件密度自行决定，
   不因标题、行首编号、时间码等表面标记推断时长。
 
-输入里的 `[N]` 是原文非空行原样编号，插件不识别、不剔除任何行；
-标题、编号、时间标记等文字是否属于剧情，由你根据上下文判断，
-回指一律使用实际列出的 `[N]` 编号。
+输入里的 `[N]` 是原文非空行原样编号，括号内 `(start-end)` 是该行在本片段内的字符位置
+（0 基、`start` 与 `end` 都包含该字符）。插件不识别、不剔除任何行；
+标题、编号、时间标记等文字是否属于剧情，由你根据上下文判断。
+`source_ref` 用 `[N]` 定位；`source_start` / `source_end` 必须用**字符位置**，不得用 `[N]` 行号代替。
 
 ### 2. 为每个事件镜输出
 
 - `index`：从 1 递增的镜号。
 - `source_ref`：该镜对应输入中 `[N]` 的编号；只能使用输入里列出的编号。
+- `source_start` / `source_end`：该镜对应故事的起止**字符位置**（0 基、含两端），
+  必须落在本片段字符范围内，且 `source_end >= source_start`。可按事件在同一行内细切。
 - `event`：一句话事件摘要（20 字内，如"艾琳首次守夜听见地底低语"）。
 - `suggested_duration`：建议时长（5-15 的整数秒）。
 
@@ -45,11 +48,12 @@
 - `beat_indices` = 该批包含的事件镜 `index` 列表。
 - `summary` = 每批一句简短故事摘要（≤80 字）：写清「之前发生了什么 / 本批从什么状态接续、
   本批讲什么」。摘要只用于定位，不得替代故事正文。
-- `source_start` / `source_end` = 本批覆盖的故事片段起止编号（对应输入 `[N]`），
-  `source_end >= source_start`。系统会在规划后按这两个位置从原文精确截取故事正文，
-  **不要输出 `source_text`，不要自己摘录或改写原文**。
+- `source_mode` 固定输出 `"char"`。
+- `source_start` / `source_end` = 本批覆盖的故事片段起止**字符位置**（0 基、含两端），
+  `source_end >= source_start`，覆盖本批全部事件镜的字符范围。系统按字符位置精确截取故事正文，
+  **不要输出 `source_text`，不要按行摘录或改写原文**。
 - `context_chars` 留 `0`：代码按截取结果回填。
-- 每批覆盖的编号跨度对应字符数应 ≤ 输入给出的 `maxContextChars`，超出就把该批拆成两批。
+- 每批覆盖的字符数应 ≤ 输入给出的 `maxContextChars`，超出就把该批拆成两批。
 - 优先让同一场景/同一集的事件落在同一批，便于保持连贯。
 
 ### 4. 判断是否需要新会话
@@ -66,11 +70,12 @@
 
 ```json
 {
+  "source_mode": "char",
   "beat_plan": [
-    {"index": 1, "source_ref": 0, "event": "艾琳首次守夜听见地底低语", "suggested_duration": 10}
+    {"index": 1, "source_ref": 0, "source_start": 0, "source_end": 35, "event": "艾琳首次守夜听见地底低语", "suggested_duration": 10}
   ],
   "batches": [
-    {"batch_index": 1, "beat_indices": [1, 2, 3], "summary": "前情：艾琳首次守夜；本批从地底低语再现接续，讲她追查声源", "source_start": 0, "source_end": 2, "context_chars": 0}
+    {"batch_index": 1, "beat_indices": [1, 2, 3], "summary": "前情：艾琳首次守夜；本批从地底低语再现接续，讲她追查声源", "source_start": 0, "source_end": 120, "context_chars": 0}
   ],
   "need_new_session": false,
   "next_cursor": 1234
@@ -79,9 +84,10 @@
 
 ## 自检（不输出）
 
-- 每个事件镜都有准确的 `source_ref`，且取自输入 `[N]` 编号。
+- `source_mode` 为 `"char"`；每个事件镜都有准确的 `source_ref`（行号）和 `source_start` / `source_end`（字符位置）。
+- `source_start` / `source_end` 取自输入行括号内的字符范围，不用 `[N]` 行号冒充字符位置。
 - 每个批次都有简短 `summary`，写清前情与本批接续点。
-- 每个批次都有 `source_start` / `source_end`，覆盖本批全部事件镜的 `source_ref`。
-- 不输出 `source_text`，不摘录、不改写原文；正文由代码按起止位置截取。
+- 每个批次的 `source_start` / `source_end` 覆盖本批全部事件镜的字符范围。
+- 不输出 `source_text`，不摘录、不改写原文；正文由代码按字符起止位置截取。
 - `beat_indices` 覆盖本片段所有事件镜，不重不漏。
-- 回指编号一律来自输入实际列出的 `[N]`，不自行假定哪些行被排除。
+- 行号回指一律来自输入实际列出的 `[N]`，不自行假定哪些行被排除。

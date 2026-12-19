@@ -76,6 +76,7 @@ function parseInitial(jsonStr) {
       seg.start = currentStart;
       currentStart += seg.length;
     }
+    if (seg.guideStrength === undefined) seg.guideStrength = 22;
     if (!seg.id) seg.id = genId();
   }
   for (const seg of parsed.audioSegments) {
@@ -184,11 +185,12 @@ export const useWorkspace = defineStore("workspace", () => {
     start_frame: 0,
     end_frame: 120,
     duration_frames: 120,
-    guide_strength: "",
+    guide_strength: 22,
     inpaint_audio: true,
     override_audio: false,
   });
   const globalPrompt = ref("");
+  const sceneStyleOverview = ref("");
   const subjects = reactive({ subjects: [] });
   const subjectNodeId = ref("");
   // Himo 对话精灵会话（随导演台状态持久化；回调函数不入持久化数据，
@@ -296,6 +298,7 @@ export const useWorkspace = defineStore("workspace", () => {
     Object.assign(timeline, tl);
     if (state.widgets) Object.assign(widgets, state.widgets);
     globalPrompt.value = state.global_prompt || "";
+    sceneStyleOverview.value = state.scene_style_overview || "";
     if (state.subjects && Array.isArray(state.subjects.subjects)) {
       const subs = state.subjects.subjects;
       // audioRef/voicePrompt 一次性迁移：audioRef 仅允许 Audio 主体名引用；
@@ -355,6 +358,7 @@ export const useWorkspace = defineStore("workspace", () => {
       timeline_data: JSON.stringify(serializeTimeline(timeline)),
       widgets: JSON.parse(JSON.stringify(widgets)),
       global_prompt: globalPrompt.value,
+      scene_style_overview: sceneStyleOverview.value,
       subjects: { subjects: subjects.subjects.map(normalizeSubject) },
       subject_node_id: subjectNodeId.value,
       llm: { ...toRaw(llm) },
@@ -442,7 +446,7 @@ export const useWorkspace = defineStore("workspace", () => {
 
   return {
     nodeId, nodeTitle, loaded, loadError, saveStatus, lastSavedAt, updatedAt,
-    timeline, widgets, globalPrompt, subjects, subjectNodeId, llm, himo,
+    timeline, widgets, globalPrompt, sceneStyleOverview, subjects, subjectNodeId, llm, himo,
     skillDict, skillGroups, loadSkillDict, segmentSelections,
     cleanupOverrideForRemoved,
     load, reload, markDirty, saveNow, buildState,

@@ -55,7 +55,8 @@ const manualId = computed(() => {
 });
 
 // 故事正文模式：粘贴 / 读取整本书并建立本地故事索引；填了正文时会话选择被忽略。
-const storyText = ref("");
+const storyText = ref("");;
+const sceneStyleOverview = ref("");
 const compactImport = ref(true);
 const chunkSize = ref(4000);
 // 过程推演扩写后单镜 prompt 约 1125 字（15s）+ 首尾帧 ≈ 2600 tokens/镜；
@@ -213,6 +214,10 @@ async function goRun(mode) {
       }
     }
   }
+  // 场景与风格概述固定到 workspace，并随导入配置传给扩写 / 分镜设计
+  ws.sceneStyleOverview = String(sceneStyleOverview.value || "").trim();
+  ws.markDirty();
+  await ws.saveNow().catch(() => {});
   // 配置导入控制器（站点 / LLM 快照 / 所选会话 / 故事正文）
   const effMode = selMode || ws.llm.mode;
   configureImport({
@@ -221,6 +226,7 @@ async function goRun(mode) {
     llm: { ...ws.llm, mode: effMode },
     sessionId: selectedId.value || manualId.value,
     prompt: storyText.value,
+    sceneStyleOverview: ws.sceneStyleOverview,
     cdpEndpoint: cdpEndpoint.value,
     taskList: buildTaskList(),
     useGlobalPrompt: false,
@@ -255,6 +261,7 @@ watch(
       keyword.value = "";
       manualInput.value = "";
       storyText.value = "";
+      sceneStyleOverview.value = ws.sceneStyleOverview || "";
       sessions.value = [];
       loadError.value = "";
       if (isBridgeSite.value) loadSessions();
@@ -349,6 +356,19 @@ function close() {
           />
           <!-- 故事正文模式：正文保存在本地并按步骤构建最小上下文包 -->
           <div class="mrd-dsi-story">
+            <div class="mrd-dsi-style-block">
+              <div class="mrd-dsi-story-head">
+                <span class="mrd-dsi-story-title">场景与风格概述（可选，固定全片视觉基调）</span>
+                <span class="mrd-dsi-story-hint">仅约束扩写与分镜设计的场景风格；不会写入故事正文、台词或旁白。</span>
+              </div>
+              <el-input
+                v-model="sceneStyleOverview"
+                type="textarea"
+                size="small"
+                :rows="3"
+                placeholder="影视级 3D 写实 CG，UE5 渲染，电影景深，柔和环境光影，细腻材质，画面内无任何文字、标识、标语；风格统一，冷紫法则之力、圣光金、暗影暗红、森林青绿配色体系；优先人物面部特写，大场面远景作为衬托，杜绝过度浮夸特效。"
+              />
+            </div>
             <div class="mrd-dsi-story-head">
               <span class="mrd-dsi-story-title">故事正文{{ isBridgeSite ? "（可选）" : "（必填）" }}</span>
               <span class="mrd-dsi-story-hint">
@@ -360,6 +380,7 @@ function close() {
             <el-input
               v-model="storyText"
               type="textarea"
+              size="small"
               :rows="16"
               :placeholder="`粘贴整本故事书全文，或点下方按钮读取 txt / md 文件…`"
             />
@@ -430,9 +451,10 @@ function close() {
   border-radius: 10px;
   background: #13161f;
 }
-.mrd-dsi-story-head { display: flex; flex-direction: column; gap: 2px; }
+.mrd-dsi-story-head { display: flex; flex-direction: column; gap: 2px; padding-top: 8px; border-top: 1px dashed #2c3242; }
 .mrd-dsi-story-title { font-size: 12px; font-weight: 600; color: #cbd5e1; }
 .mrd-dsi-story-hint { font-size: 11px; color: #8a93a6; line-height: 1.5; }
+.mrd-dsi-style-block { display: flex; flex-direction: column; gap: 6px; }
 .mrd-dsi-story-actions { display: flex; flex-direction: column; gap: 8px; }
 .mrd-dsi-story-control { width: 104px; }
 .mrd-dsi-story-bar { display: flex; align-items: center; gap: 8px; }

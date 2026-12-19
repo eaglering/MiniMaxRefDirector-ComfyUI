@@ -72,6 +72,7 @@ const config = reactive({
   sessionId: "", // 站点会话 id（导入步骤使用）
   himoSessionId: "", // Himo 任务会话 id（由 configureImport 创建/绑定）
   prompt: "", // 通用输入（故事正文 / 生成提示词描述）
+  sceneStyleOverview: "", // 固定场景与风格概述（视觉基调约束，不写入故事正文）
   cdp: "",
   taskList: [], // [{ key, label, hint, docs?, docCategory?, runner? }]
   useGlobalPrompt: false, // 是否展示 / 注入全局提示词
@@ -110,6 +111,7 @@ function plainConfig() {
   return jsonClone({
     site: config.site, mode: config.mode, llm: config.llm, sessionId: config.sessionId,
     himoSessionId: config.himoSessionId, prompt: config.prompt, cdp: config.cdp,
+    sceneStyleOverview: config.sceneStyleOverview,
     taskList: config.taskList, useGlobalPrompt: config.useGlobalPrompt, subject: config.subject,
     kind: config.kind, compactImport: config.compactImport, chunkSize: config.chunkSize,
     maxShotsPerBatch: config.maxShotsPerBatch, maxTokens: config.maxTokens,
@@ -118,7 +120,7 @@ function plainConfig() {
 }
 
 const STATE_PLAIN_KEYS = [
-  "cdp", "site", "llm", "sessionId", "storyText", "compactImport", "chunkSize",
+  "cdp", "site", "llm", "sessionId", "storyText", "sceneStyleOverview", "compactImport", "chunkSize",
   "maxShotsPerBatch", "maxTokens", "stepChatIds", "lastContextChars", "timelineDigest",
   "frameRate", "existingSubjects", "createdSessions", "storyboardChatId", "storyImported",
   "storyboardDone", "storyboardFailures", "expandSelected", "expandDoc", "expandedDone", "dialogueIntensity",
@@ -226,7 +228,8 @@ function hydrateState(plain) {
   const p = plain || {};
   const s = createImportState({
     cdpEndpoint: p.cdp, site: p.site, llm: p.llm, sessionId: p.sessionId,
-    storyText: p.storyText, compactImport: p.compactImport, chunkSize: p.chunkSize,
+    storyText: p.storyText, sceneStyleOverview: p.sceneStyleOverview,
+    compactImport: p.compactImport, chunkSize: p.chunkSize,
     maxShotsPerBatch: p.maxShotsPerBatch, maxTokens: p.maxTokens,
     timelineDigest: p.timelineDigest, frameRate: p.frameRate,
     existingSubjects: p.existingSubjects,
@@ -686,6 +689,7 @@ function ensureState() {
     frameRate: fps,
     existingSubjects: ws.subjects.subjects || [],
     storyText: config.prompt,
+    sceneStyleOverview: config.sceneStyleOverview,
     compactImport: config.compactImport,
     chunkSize: config.chunkSize,
     maxShotsPerBatch: config.maxShotsPerBatch,
@@ -770,7 +774,7 @@ async function autoImportPrompt() {
  */
 export function configureImport({
   site = "", mode = "", llm = null, sessionId = "", prompt = "", cdpEndpoint = "",
-  taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
+  sceneStyleOverview = "", taskList = [], useGlobalPrompt = false, subject = null, getPrompt = null,
   onBringBack = null, onShotH3 = null, writebackTarget = null,
   title = "", kind = "", modeLocked = true,
   compactImport = true, chunkSize = 4000, maxShotsPerBatch = 3, maxTokens = 32768,
@@ -792,6 +796,7 @@ export function configureImport({
   if (Number(maxTokens) > 0) config.llm.maxTokens = Number(maxTokens);
   config.sessionId = String(sessionId || "");
   config.prompt = String(prompt || "").trim();
+  config.sceneStyleOverview = String(sceneStyleOverview || "").trim();
   config.cdp = String(cdpEndpoint || "").trim();
   config.useGlobalPrompt = !!useGlobalPrompt;
   config.subject = subject || null;

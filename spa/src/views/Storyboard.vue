@@ -5,6 +5,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
+import { normalizeGuideStrength } from "../utils/storyContext.js";
 import { PROXY_SITES, SITE_LABELS } from "../utils/llm.js";
 import { useSplitterMemory } from "../utils/splitter.js";
 import { genId, framesToSeconds, secondsToFrames } from "../utils/media.js";
@@ -82,6 +83,7 @@ function defaultSegment() {
     prompt: "",
     type: "text",
     autoEndFrame: true,
+    guideStrength: 22,
     h3PromptJson: { summary: "", detailed_description: "", overall_soundscape: "", non_diegetic_music: "" },
     // 镜头技能选择：{ 类别名: [key] }（类别来自技能词典，可动态扩展）
     skills: {},
@@ -233,8 +235,8 @@ function applyShotToSegment(seg, shot) {
   // 首/尾帧提示词：自定义字段（parseInitial 保留未知字段，供后续首尾帧图生成使用）
   if (shot.first_frame_prompt) seg.firstFramePrompt = String(shot.first_frame_prompt);
   if (shot.last_frame_prompt) seg.lastFramePrompt = String(shot.last_frame_prompt);
-  // 跨镜头衔接引导强度（分镜参数 guideStrength，缺省 22）
-  if (typeof shot.guide_strength === "number") seg.guideStrength = shot.guide_strength;
+  // 跨镜头衔接引导强度：生成链路缺省/0/非法值统一回填 22
+  seg.guideStrength = normalizeGuideStrength(shot.guide_strength);
   if (shot.h3) {
     seg.h3PromptJson = {
       summary: String(shot.h3.summary || ""),

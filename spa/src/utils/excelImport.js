@@ -141,7 +141,7 @@ export function buildSegmentFromShot(raw, fps = 24, startFrames = 0) {
   if (raw.firstFramePrompt) seg.firstFramePrompt = String(raw.firstFramePrompt);
   if (raw.lastFramePrompt) seg.lastFramePrompt = String(raw.lastFramePrompt);
   const gs = toNumber(raw.guideStrength);
-  if (gs !== undefined) seg.guideStrength = gs;
+  seg.guideStrength = gs !== undefined && gs > 0 ? gs : 22;
   if (raw.firstFrameSource) seg.firstFrameSource = String(raw.firstFrameSource);
   if (raw.lastFrameSource) seg.lastFrameSource = String(raw.lastFrameSource);
 
@@ -293,4 +293,83 @@ export async function downloadTemplate() {
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(guide), "说明");
   XLSX.writeFile(wb, "Excel导入模板.xlsx");
+}
+
+function boolText(v, def = "否") {
+  return v === true || (typeof v === "string" && ["是", "true", "1", "yes"].includes(v.trim().toLowerCase())) ? "是" : def;
+}
+
+function segmentToShotRow(seg, fps = 24) {
+  const d = seg?.denoise || {};
+  const seconds = (Number(seg?.length) || 120) / (Number(fps) || 24);
+  return {
+    prompt: String(seg?.prompt || ""),
+    firstFramePrompt: String(seg?.firstFramePrompt || ""),
+    lastFramePrompt: String(seg?.lastFramePrompt || ""),
+    imageFile: String(seg?.imageFile || ""),
+    firstFrameVideo: String(seg?.firstFrameVideo || ""),
+    lastFrameFile: String(seg?.lastFrameFile || ""),
+    lastFrameVideo: String(seg?.lastFrameVideo || ""),
+    durationSeconds: Math.round(seconds * 100) / 100,
+    guideStrength: (Number(seg?.guideStrength) > 0 ? Number(seg.guideStrength) : 22),
+    firstFrameSource: String(seg?.firstFrameSource || ""),
+    lastFrameSource: String(seg?.lastFrameSource || ""),
+    autoEndFrame: seg?.autoEndFrame === false ? "否" : "是",
+    denoiseEnabled: boolText(d.enabled),
+    denoiseAlpha: d.alpha ?? "",
+    denoiseAlphaEnd: d.alpha_end ?? "",
+    denoiseRamp: d.ramp ?? "",
+    denoiseSeed: d.seed ?? "",
+    denoisePattern: d.pattern ?? "",
+    denoiseGridMode: d.grid_mode ?? "",
+    denoiseBlockSize: d.block_size ?? "",
+  };
+}
+
+function subjectToRow(s, all) {
+  const children = (Array.isArray(all) ? all : [])
+    .filter((x) => x && x.ownerUid && x.ownerUid === s.uid)
+    .map((x) => `${x.type || "Picture"}:${x.name || ""}`);
+  return {
+    type: String(s.type || "Subject"),
+    relationship: String(s.relationship || ""),
+    name: String(s.name || ""),
+    description: String(s.description || ""),
+    retention: String(s.retention || ""),
+    references: children.join("，"),
+  };
+}
+
+function exportStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+/** 把当前时间线的分镜（及顶层主体）导出为可再次导入的 Excel */
+export async function exportStoryboardExcel(segments = [], subjects = [], fps = 24) {
+  const XLSX = await import("xlsx");
+  const wb = XLSX.utils.book_new();
+  const shots = (Array.isArray(segments) ? segments : []).map((seg) => {
+    const row = segmentToShotRow(seg, fps);
+    return SHOT_COLUMNS.map((c) => row[c.key] ?? "");
+  });
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.aoa_to_sheet([SHOT_COLUMNS.map((c) => c.header), ...shots]),
+    "分镜"
+  );
+
+  const tops = (Array.isArray(subjects) ? subjects : []).filter((s) => s && !isChildSubject(s));
+  const rows = tops.map((s) => {
+    const row = subjectToRow(s, subjects);
+    return SUBJECT_COLUMNS.map((c) => row[c.key] ?? "");
+  });
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.aoa_to_sheet([SUBJECT_COLUMNS.map((c) => c.header), ...rows]),
+    "主体"
+  );
+  XLSX.writeFile(wb, `分镜导出_${exportStamp()}.xlsx`);
+  return shots.length;
 }
