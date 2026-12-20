@@ -3,6 +3,16 @@
 // SPA 经 HTTP /spa/webchat/* 调用，不再依赖浏览器扩展（extension/ 仅保留向后兼容）。
 import { generatePromptJson, getJSON, postJSON } from "../api/client.js";
 
+export const LLM_MODES = [
+  { value: "deepseek-proxy", label: "DeepSeek 代理" },
+  { value: "doubao-proxy", label: "豆包代理" },
+  { value: "qianwen-proxy", label: "千问代理" },
+  { value: "llama-server", label: "llama-server" },
+  { value: "strata", label: "Strata" },
+  { value: "api", label: "API" },
+  { value: "ollama", label: "Ollama" },
+];
+
 // vlm_mode → 桥接站点（qianwen-proxy 为对外名，qwen-proxy 兼容旧配置）
 export const PROXY_SITES = {
   "deepseek-proxy": "deepseek",
@@ -34,6 +44,7 @@ async function webchatComplete({
   chatId = "",
   cdpEndpoint = "",
   timeoutMs = 300_000,
+  keepSession = false,
 }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -46,6 +57,7 @@ async function webchatComplete({
       session_mode: sessionMode,
       chat_id: chatId,
       cdp_endpoint: cdpEndpoint || _cdpEndpoint,
+      keep_session: keepSession,
     });
     return {
       ok: !!data.ok,
@@ -53,6 +65,7 @@ async function webchatComplete({
       chat_id: String(data.chatId || ""),
       error: String(data.error || ""),
       risk: !!data.risk,
+      sentText: String(data.sentText || data.sent_text || ""),
     };
   } catch (e) {
     const aborted = e?.name === "AbortError";
@@ -76,6 +89,9 @@ function throwCompleteError(resp, site) {
   // 疑似站点风控标记（后端 _RISK_ERROR_WORDS 判定）：供批量流程弹窗给用户
   // 「拉取会话最后回复 / 重发 / 跳过」的补救选项
   err.risk = !!resp?.risk || /未检测到|发送未生效/.test(resp?.error || "");
+  // 失败响应也带回会话 id：站点可能已产出，只是本端未捕捉到回复流
+  err.chatId = String(resp?.chat_id || "");
+  err.sentText = String(resp?.sentText || resp?.sent_text || "");
   throw err;
 }
 
@@ -90,6 +106,21 @@ export async function webchatLastReply({ site = "deepseek", chatId = "", cdpEndp
     return { ok: !!data.ok, text: String(data.text || ""), error: String(data.error || "") };
   } catch (e) {
     return { ok: false, text: "", error: e.message || String(e) };
+  }
+}
+
+// 拉取指定会话完整对话内容（不发送任何消息；分镜导入"会话内容→故事正文"用）。
+// content 为后端滚动收集虚拟列表后拼接的「【用户】…／【助手】…」全文。
+export async function webchatSessionContent({ site = "deepseek", chatId = "", cdpEndpoint = "" } = {}) {
+  try {
+    const data = await postJSON("/spa/webchat/session_content", {
+      site,
+      chat_id: chatId,
+      cdp_endpoint: cdpEndpoint || _cdpEndpoint,
+    });
+    return { ok: !!data.ok, content: String(data.content || ""), error: String(data.error || "") };
+  } catch (e) {
+    return { ok: false, content: "", error: e.message || String(e) };
   }
 }
 
@@ -137,16 +168,21 @@ export async function generateH3Prompt(opts, payload) {
   if (site) {
     return webChatGenerateH3(opts, payload, site);
   }
-  // 服务端三种模式：显式透传 opts（llama-server 为新模式名，后端归一化旧值 llama-cpp）
+  // 服务端多模式：显式透传 opts（llama-server 为新模式名，后端归一化旧值 llama-cpp）
   const body = {
     ...payload,
-    vlm_mode: mode === "api" ? "api" : mode === "ollama" ? "ollama" : "llama-server",
+    vlm_mode:
+      mode === "api" ? "api"
+      : mode === "ollama" ? "ollama"
+      : mode === "strata" ? "strata"
+      : "llama-server",
     gguf_path: opts.gguf_path || "",
     mmproj_path: opts.mmproj_path || "",
     provider: opts.provider || "",
     api_key: opts.api_key || "",
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
+    strata_model: opts.strata_model || "",
   };
   const resp = await generatePromptJson(body);
   if (!resp?.success) return resp;
@@ -174,8 +210,8 @@ export async function generateH3Prompt(opts, payload) {
 }
 
 // H3 提示词生成（网页桥接通道）——与后端 generate_h3_prompt 的产出结构对齐。
-// 写作规则单一来源：h3-writing-guide（DB 技能文档，前端经 /spa/skill_doc 拉取），
-// 本常量只保留网页通道特有规则（JSON-only / 标签格式 / 语言跟随）。
+// 单一来源：h3-writing-guide（DB 技能文档，含输出规则 + 四字段写作指南）。
+// 本常量仅作为文档拉取失败时的兜底，不再参与正常拼接。
 // 不预设技能类别，也不申明触发词写法（触发词规则由用户在全局提示词中自行申明）。
 export const WEB_CHAT_H3_SYSTEM = `You are a video prompt engineer. Convert the user's native-language shot description into an H3 prompt JSON object with EXACTLY these keys:
 {"summary": string, "detailed_description": string, "overall_soundscape": string, "non_diegetic_music": string}
@@ -198,25 +234,23 @@ function _cleanGuideText(text) {
 export async function buildWebChatH3System() {
   const now = Date.now();
   if (_h3GuideCache.text && now - _h3GuideCache.at < H3_GUIDE_TTL_MS) {
-    return WEB_CHAT_H3_SYSTEM + "\n\n## Four-Field Writing Guide\n" + _h3GuideCache.text;
+    return _h3GuideCache.text;
   }
-  let guide = "";
+  let system = "";
   try {
-    // /spa/skill_doc 返回 {success, doc: {...}}，正文嵌在 doc 字段
+    // 单一技能文档：核心规则 + 四字段写作指南，前端不再自行拼接
     const resp = await getJSON(`/spa/skill_doc?key=${encodeURIComponent("h3-writing-guide")}`);
     const content = resp?.doc?.content ?? resp?.content ?? "";
-    if (content) guide = _cleanGuideText(content);
+    if (content) system = _cleanGuideText(content);
   } catch (e) {
-    // 指南拉取失败：只用核心规则，不断链（后端未重启 / 文档被删时会出现）
-    console.warn("[MRD] 写作指南拉取失败，网页通道 H3 仅使用核心规则：", e?.message || e);
+    // 文档拉取失败：用内置兜底规则，不断链（后端未重启 / 文档被删时会出现）
+    console.warn("[MRD] 网页 H3 技能文档拉取失败，仅使用内置兜底规则：", e?.message || e);
   }
-  _h3GuideCache = { at: now, text: guide };
-  if (guide) {
-    console.info(`[MRD] 网页通道 H3 system 已注入写作指南（${guide.length} 字符，60s 缓存）`);
+  _h3GuideCache = { at: now, text: system };
+  if (system) {
+    console.info(`[MRD] 网页通道 H3 system 已加载技能文档（${system.length} 字符，60s 缓存）`);
   }
-  return guide
-    ? WEB_CHAT_H3_SYSTEM + "\n\n## Four-Field Writing Guide\n" + guide
-    : WEB_CHAT_H3_SYSTEM;
+  return system || WEB_CHAT_H3_SYSTEM;
 }
 // 旧名保留，避免外部脚本引用失效
 const DEEPSEEK_H3_SYSTEM = WEB_CHAT_H3_SYSTEM;
@@ -463,13 +497,30 @@ export async function deepseekCompleteInSession(
 // 返回 { text, chatId }：chatId 从发送后的页面 URL 解析，供后续步骤复用该会话。
 export async function deepseekCompleteNewSession(
   _extensionId,
-  { system = "", prompt = "", expectJson = false, site = "deepseek", cdpEndpoint = "", timeoutMs = 300_000 } = {}
+  { system = "", prompt = "", expectJson = false, site = "deepseek", cdpEndpoint = "", timeoutMs = 300_000, keepSession = false } = {}
 ) {
   const resp = await webchatComplete({
-    site, system, prompt, expectJson, sessionMode: "new", cdpEndpoint, timeoutMs,
+    site, system, prompt, expectJson, sessionMode: "new", cdpEndpoint, timeoutMs, keepSession,
   });
   if (!resp.ok) throwCompleteError(resp, site);
   return { text: resp.text, chatId: resp.chat_id };
+}
+
+// 带 sentText 的会话内调用：sentText 是后端实际提交给站点的完整正文，
+// 供 Himo 气泡原样镜像，前端不自行拼装替代文本。
+export async function deepseekCompleteInSessionMeta(_extensionId, opts = {}) {
+  const site = String(opts.site || "deepseek");
+  const resp = await webchatComplete({ ...opts, site, sessionMode: "reuse" });
+  if (!resp.ok) throwCompleteError(resp, site);
+  return { text: resp.text, chatId: String(resp.chatId || ""), sentText: resp.sentText };
+}
+
+// 带 sentText 的新会话调用；字段含义同上。
+export async function deepseekCompleteNewSessionMeta(_extensionId, opts = {}) {
+  const site = String(opts.site || "deepseek");
+  const resp = await webchatComplete({ ...opts, site, sessionMode: "new" });
+  if (!resp.ok) throwCompleteError(resp, site);
+  return { text: resp.text, chatId: String(resp.chatId || ""), sentText: resp.sentText };
 }
 
 // 页面自检：CDP 连接状态 + 三站标签页与页面定位状态，便于快速排查
@@ -537,17 +588,26 @@ export async function deepseekBridgeStatus(_extensionId, cdpEndpoint = "") {
 export async function generateText(opts, { system = "", prompt = "", image_path = "" } = {}) {
   const mode = opts?.mode || "llama-server";
   const isProxy = mode.endsWith("-proxy");
-  const body = {
-    prompt,
-    system,
-    image_path,
-    vlm_mode: isProxy ? mode : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : "llama-server"),
+  const options = {
     gguf_path: opts.gguf_path || "",
     mmproj_path: opts.mmproj_path || "",
     provider: opts.provider || "",
     api_key: opts.api_key || "",
     ollama_model: opts.ollama_model || "",
     ollama_base_url: opts.ollama_base_url || "",
+    strata_model: opts.strata_model || "",
+    max_tokens: String(opts?.maxTokens || opts?.max_tokens || ""),
+  };
+  const body = {
+    prompt,
+    system,
+    image_path,
+    vlm_mode: isProxy
+      ? mode
+      : (mode === "api" ? "api" : mode === "ollama" ? "ollama" : mode === "strata" ? "strata" : "llama-server"),
+    // 扁平字段兼容 /llm/generate_prompt_json 风格；options 供 /llm/generate_text 读取
+    ...options,
+    options,
   };
   const res = await postJSON("/llm/generate_text", body);
   if (!res?.success) throw new Error(res?.error || "生成失败");
@@ -557,12 +617,13 @@ export async function generateText(opts, { system = "", prompt = "", image_path 
 // ---------------- llama-server 进程管理（设置面板手动启停） ----------------
 
 // 启动（先卸载 ComfyUI 显存模型再拉起进程，就绪轮询在服务端）→ { running, model, ... }
-export function llamaServerStart({ path = "", ggufPath = "", mmprojPath = "", port = 0 } = {}) {
+export function llamaServerStart({ path = "", ggufPath = "", mmprojPath = "", port = 0, config = {} } = {}) {
   return postJSON("/llm/llama_server/start", {
     path,
     gguf_path: ggufPath,
     mmproj_path: mmprojPath,
     port,
+    config,
   });
 }
 
@@ -579,6 +640,54 @@ export function llamaServerStatus() {
 // 启动日志尾部（失败排查）
 export function llamaServerLog(lines = 60) {
   return getJSON(`/llm/llama_server/log?lines=${encodeURIComponent(lines)}`);
+}
+
+// ---------------- strata 引擎进程管理（与 llama-server 同架构） ----------------
+
+// 启动（先卸载 ComfyUI 显存模型再拉起进程，就绪轮询在服务端）→ { running, model, ... }
+export function strataServerStart({ path = "", port = 0, args = "", config = {} } = {}) {
+  return postJSON("/llm/strata/start", { path, port, args, config });
+}
+
+// 停止并回收进程（仅回收插件托管的实例，外部 strata App 不受影响）
+export function strataServerStop() {
+  return postJSON("/llm/strata/stop", {});
+}
+
+// 当前状态 → { running, loading, pid, endpoint, model, port }
+export function strataServerStatus() {
+  return getJSON("/llm/strata/status");
+}
+
+// 启动日志尾部（失败排查）
+export function strataServerLog(lines = 60) {
+  return getJSON(`/llm/strata/log?lines=${encodeURIComponent(lines)}`);
+}
+
+// ---------------- ollama 进程管理（配置路径后按需拉起 / 手动启停） ----------------
+
+// 启动 ollama serve（无硬超时，就绪轮询在服务端）→ { running, pid, endpoint, ... }
+export function ollamaServerStart({ path = "", port = 0 } = {}) {
+  return postJSON("/llm/ollama/start", { path, port });
+}
+
+// 停止并回收进程树
+export function ollamaServerStop() {
+  return postJSON("/llm/ollama/stop", {});
+}
+
+// 当前状态 → { running, loading, pid, endpoint, port }
+export function ollamaServerStatus() {
+  return getJSON("/llm/ollama/status");
+}
+
+export function ollamaServerLog(lines = 60) {
+  return getJSON(`/llm/ollama/log?lines=${encodeURIComponent(lines)}`);
+}
+
+// 主动关闭全部已启动服务（llama-server / strata / ollama）
+export function stopAllServices() {
+  return postJSON("/llm/services/stop_all", {});
 }
 
 // 剥离 markdown 围栏并解析 JSON（流水线各步产出统一为 JSON 代码块）

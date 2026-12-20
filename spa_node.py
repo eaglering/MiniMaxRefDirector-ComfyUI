@@ -111,7 +111,7 @@ class MiniMaxRefDirectorSPA(io.ComfyNode):
             description=(
                 "SPA-based timeline director. Edits land on the selected target node's "
                 "widgets (default: this node). Outputs are identical to MiniMaxRefDirector: "
-                "guide_data / segment_count / frame_rate / master_audio. "
+                "guide_data / segment_count / frame_rate / master_audio / master_video. "
                 "Self-sufficient: timeline / subjects / LLM settings come from SPA saves "
                 "(widgets + disk state); the config input is optional legacy wiring."
             ),

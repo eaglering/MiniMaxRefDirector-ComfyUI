@@ -322,16 +322,17 @@ function onCardClick(_e, seg) {
     <div class="mrd-at-head">
       <template v-if="multiMode">
         <span class="mrd-at-title">已选择 {{ checked.length }}/{{ audioSegs.length }} 个音频</span>
-        <el-button size="small" type="info" circle icon="CloseBold" title="退出多选" @click="exitMulti" />
       </template>
       <template v-else>
         <span class="mrd-at-title">音轨（{{ audioSegs.length }}）</span>
-        <span class="mrd-at-head-ops">
-          <el-button size="small" type="primary" :icon="'Plus'" @click="pickFiles">
-            <small>上传音频</small>
-          </el-button>
-        </span>
       </template>
+      <span class="mrd-at-head-ops">
+        <el-switch v-model="ws.timeline.audioTrackEnabled" size="small" title="启用音轨" />
+        <el-button v-if="multiMode" size="small" type="info" circle icon="CloseBold" title="退出多选" @click="exitMulti" />
+        <el-button v-else size="small" type="primary" :icon="'Plus'" @click="pickFiles">
+          <small>上传音频</small>
+        </el-button>
+      </span>
     </div>
     <input
       ref="pickRef"
@@ -351,6 +352,7 @@ function onCardClick(_e, seg) {
           :class="{
             checked: multiMode && isChecked(seg.id),
             playing: playingId === seg.id,
+            disabled: !ws.timeline.audioTrackEnabled,
           }"
           :data-seg-id="seg.id"
           @click="onCardClick($event, seg)"
@@ -452,6 +454,7 @@ function onCardClick(_e, seg) {
   transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 .mrd-at-card:hover { border-color: #313a52; transform: translateY(-1px); }
+.mrd-at-card.disabled { opacity: 0.55; }
 .mrd-at-card.checked {
   border-color: #22c55e;
   box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.45);

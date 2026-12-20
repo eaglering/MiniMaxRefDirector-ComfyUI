@@ -1,7 +1,7 @@
 // ===== 工作台中央状态：加载 / 防抖保存 / 状态指示 =====
 import { defineStore } from "pinia";
 import { computed, reactive, ref, toRaw } from "vue";
-import { fetchState, saveState, fetchSkillDict } from "../api/client.js";
+import { fetchState, saveState, fetchSkillDict, fetchConfig } from "../api/client.js";
 import { genId } from "../utils/media.js";
 import { isChildSubject, refDefaultRelationship } from "../constants/subject.js";
 
@@ -21,8 +21,10 @@ function defaultTimeline() {
   return {
     segments: [],
     audioSegments: [],
+    videoSegments: [],
     mainTrackEnabled: true,
     audioTrackEnabled: true,
+    videoTrackEnabled: true,
     propHeight: 90,
     showFilenames: true,
     overrideAudio: false,
@@ -58,6 +60,12 @@ function parseInitial(jsonStr) {
           return rest;
         });
       }
+      if (Array.isArray(p.videoSegments)) {
+        parsed.videoSegments = p.videoSegments.map((s) => {
+          const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _videoEl, thumbnail, ...rest } = s || {};
+          return rest;
+        });
+      }
     }
   } catch (e) {
     console.warn("[SPA] parseInitial failed", e);
@@ -68,11 +76,17 @@ function parseInitial(jsonStr) {
       seg.start = currentStart;
       currentStart += seg.length;
     }
+    if (seg.guideStrength === undefined) seg.guideStrength = 22;
     if (!seg.id) seg.id = genId();
   }
   for (const seg of parsed.audioSegments) {
     if (!seg.id) seg.id = genId();
     if (seg.trimStart === undefined) seg.trimStart = 0;
+  }
+  for (const seg of parsed.videoSegments) {
+    if (!seg.id) seg.id = genId();
+    if (seg.trimStart === undefined) seg.trimStart = 0;
+    if (seg.videoDurationFrames === undefined) seg.videoDurationFrames = seg.length || 0;
   }
   return parsed;
 }
@@ -87,7 +101,7 @@ function serializeTimeline(t) {
   // 物化相邻分镜视频引用：
   //   firstFrameSource==="prevVideo" → imageFile = 上一分镜 videoFile
   //   lastFrameSource==="nextVideo"  → lastFrameFile = 下一分镜 videoFile
-  // （后端只消费 imageFile / lastFrameFile，物化保证旧工作流兼容）
+  // （firstFrameVideo 另由后端直接读取尾帧；物化 imageFile 保留旧工作流兼容）
   out.segments = out.segments.map((s, i) => {
     if (s.firstFrameSource === "prevVideo") {
       const prev = out.segments[i - 1];
@@ -104,6 +118,10 @@ function serializeTimeline(t) {
   });
   out.audioSegments = [...(out.audioSegments || [])].map((s) => {
     const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _audioBuffer, ...rest } = s;
+    return rest;
+  });
+  out.videoSegments = [...(out.videoSegments || [])].map((s) => {
+    const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _videoEl, thumbnail, ...rest } = s;
     return rest;
   });
   return out;
@@ -167,13 +185,17 @@ export const useWorkspace = defineStore("workspace", () => {
     start_frame: 0,
     end_frame: 120,
     duration_frames: 120,
-    guide_strength: "",
+    guide_strength: 22,
     inpaint_audio: true,
     override_audio: false,
   });
   const globalPrompt = ref("");
+  const sceneStyleOverview = ref("");
   const subjects = reactive({ subjects: [] });
   const subjectNodeId = ref("");
+  // Himo 对话精灵会话（随导演台状态持久化；回调函数不入持久化数据，
+  // 由调用方在会话打开期间注册到 stores/himo.js 的运行时回调表）
+  const himo = reactive({ sessions: [], activeId: "" });
   const llm = reactive({
     mode: "deepseek-proxy",
     gguf_path: "",
@@ -181,6 +203,10 @@ export const useWorkspace = defineStore("workspace", () => {
     // llama-server（外部 llama.cpp HTTP 服务端，替代进程内 llama-cpp-python）
     llama_server_path: "",
     llama_server_port: 8321,
+    llama_extra_args: "",
+    // strata（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；路径/端口在 API 管理器维护）
+    strata_model: "",
+    strata_extra_args: "",
     provider: "",
     api_key: "",
     ollama_model: "",
@@ -256,6 +282,7 @@ export const useWorkspace = defineStore("workspace", () => {
       loadSkillDict();
       if (!stateRes.success) throw new Error(stateRes.error || "加载失败");
       applyState(stateRes.state || {});
+      await applyGlobalLlmDefaults();
       loaded.value = true;
       loadError.value = "";
     } catch (e) {
@@ -271,8 +298,23 @@ export const useWorkspace = defineStore("workspace", () => {
     Object.assign(timeline, tl);
     if (state.widgets) Object.assign(widgets, state.widgets);
     globalPrompt.value = state.global_prompt || "";
+    sceneStyleOverview.value = state.scene_style_overview || "";
     if (state.subjects && Array.isArray(state.subjects.subjects)) {
-      subjects.subjects = state.subjects.subjects;
+      const subs = state.subjects.subjects;
+      // audioRef/voicePrompt 一次性迁移：audioRef 仅允许 Audio 主体名引用；
+      // 历史存档中同步写入的音色描述文本（非任何 Audio 主体名）迁入
+      // voicePrompt（参考音频提示词），并清空 audioRef
+      const audioNames = new Set(
+        subs.filter((s) => s.type === "Audio").map((s) => String(s.name || "").trim())
+      );
+      for (const s of subs) {
+        const ar = String(s.audioRef || "").trim();
+        if (ar && !audioNames.has(ar)) {
+          if (!String(s.voicePrompt || "").trim()) s.voicePrompt = s.audioRef;
+          s.audioRef = "";
+        }
+      }
+      subjects.subjects = subs;
     }
     if (state.llm) Object.assign(llm, state.llm);
     if (!llm.mode) llm.mode = "deepseek-proxy";
@@ -281,7 +323,39 @@ export const useWorkspace = defineStore("workspace", () => {
     // 旧存档无 cdp_endpoint（extension_id 时代）：补默认值
     if (!llm.cdp_endpoint) llm.cdp_endpoint = "http://127.0.0.1:9222";
     if (!llm.browser) llm.browser = "chrome";
+    if (state.himo && Array.isArray(state.himo.sessions)) {
+      himo.sessions = state.himo.sessions.map((s) => {
+        if (!s || typeof s !== "object") return s;
+        if (!String(s.title || "").trim()) s.title = "New Chat";
+        if (!Array.isArray(s.skills)) s.skills = [];
+        if (typeof s.mustUseSkills !== "boolean") s.mustUseSkills = false;
+        if (typeof s.mode !== "string") s.mode = "";
+        // 旧存档按是否已有用户消息回填：已发过的会话不再自动改名，且 LLM 视为已锁定
+        const hasUserMessage = (s.messages || []).some((m) => m?.role === "user");
+        if (typeof s.autoTitled !== "boolean") s.autoTitled = hasUserMessage;
+        if (typeof s.modeLocked !== "boolean") s.modeLocked = hasUserMessage;
+        return s;
+      });
+      himo.activeId = String(state.himo.activeId || "");
+      if (himo.activeId && !himo.sessions.some((s) => s.id === himo.activeId)) {
+        himo.activeId = himo.sessions[0]?.id || "";
+      }
+    }
     updatedAt.value = state.updated_at || 0;
+  }
+
+  // LLM 全局配置（api_config.json 的 spa_llm 段）跨工作流生效：
+  // 节点存档里的 llm 字段若为空（如存档在 doubao 模式下没有 gguf_path），
+  // 用全局配置补齐，避免「全局配过 llama-server，切换模式后模型丢失」。
+  async function applyGlobalLlmDefaults() {
+    try {
+      const res = await fetchConfig();
+      const spa = res?.config?.spa_llm || {};
+      for (const [k, v] of Object.entries(spa)) {
+        if (v && !llm[k]) llm[k] = v;
+      }
+      if (llm.mode === "llama-cpp") llm.mode = "llama-server";
+    } catch { /* 全局配置不可用时仍使用节点内配置 */ }
   }
 
   // ---- 防抖保存 ----
@@ -295,9 +369,11 @@ export const useWorkspace = defineStore("workspace", () => {
       timeline_data: JSON.stringify(serializeTimeline(timeline)),
       widgets: JSON.parse(JSON.stringify(widgets)),
       global_prompt: globalPrompt.value,
+      scene_style_overview: sceneStyleOverview.value,
       subjects: { subjects: subjects.subjects.map(normalizeSubject) },
       subject_node_id: subjectNodeId.value,
       llm: { ...toRaw(llm) },
+      himo: JSON.parse(JSON.stringify(toRaw(himo))),
       updated_at: Date.now(),
     };
   }
@@ -357,10 +433,33 @@ export const useWorkspace = defineStore("workspace", () => {
     await load();
   }
 
+  // 主体/子主体删除后的分镜联动清理：遍历各分镜 subjectsOverride——
+  // 1) 移除 uid 命中（被删主体本体）或 ownerUid 命中（其子主体）的副本；
+  // 2) 其余顶层副本的 audioRef 指向被删 Audio 子主体名 → 置空（否则运行时
+  //    按名查找失败进 unmatched）
+  function cleanupOverrideForRemoved(uids, audioNames = []) {
+    const uidSet = new Set(uids.filter(Boolean));
+    const nameSet = new Set(audioNames.filter(Boolean));
+    if (!uidSet.size && !nameSet.size) return;
+    for (const seg of timeline.segments) {
+      const ov = seg.subjectsOverride;
+      if (!Array.isArray(ov) || !ov.length) continue;
+      const next = ov.filter(
+        (o) => !uidSet.has(o.uid) && !(o.ownerUid && uidSet.has(o.ownerUid))
+      );
+      for (const o of next) {
+        if (nameSet.has(String(o.audioRef || "").trim())) o.audioRef = "";
+      }
+      if (next.length) seg.subjectsOverride = next;
+      else delete seg.subjectsOverride;
+    }
+  }
+
   return {
     nodeId, nodeTitle, loaded, loadError, saveStatus, lastSavedAt, updatedAt,
-    timeline, widgets, globalPrompt, subjects, subjectNodeId, llm,
+    timeline, widgets, globalPrompt, sceneStyleOverview, subjects, subjectNodeId, llm, himo,
     skillDict, skillGroups, loadSkillDict, segmentSelections,
+    cleanupOverrideForRemoved,
     load, reload, markDirty, saveNow, buildState,
   };
 });

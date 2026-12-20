@@ -1,6 +1,6 @@
 <script setup>
 // 左侧分镜列表：新增 / 时长编辑 / 右键菜单（复制·多选·删除）/
-// 多选模式（卡片左下 checkbox，底部 全选·全不选·删除）/
+// 多选模式（卡片左下 checkbox，底部 全选·操作菜单：转H3提示词/删除）/
 // 长按 300ms 拖拽排序（连续时间轴，顺序即时间顺序，无空隙）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useWorkspace } from "../../stores/workspace.js";
@@ -15,7 +15,7 @@ const props = defineProps({
 });
 const emit = defineEmits([
   "select", "change", "add", "duplicate", "remove", "deepseek-import",
-  "apply-span", "apply-segment", "remove-many",
+  "excel-import", "apply-span", "apply-segment", "remove-many", "convert-h3",
 ]);
 
 const inSeconds = computed(() => props.displayMode === "seconds");
@@ -111,9 +111,10 @@ const allChecked = computed(
 function toggleAll() {
   checked.value = allChecked.value ? [] : props.segments.map((s) => s.id);
 }
-function removeChecked() {
+function onBulkCommand(cmd) {
   if (!checked.value.length) return;
-  emit("remove-many", [...checked.value]);
+  if (cmd === "h3") emit("convert-h3", [...checked.value]);
+  else if (cmd === "delete") emit("remove-many", [...checked.value]);
 }
 
 // ---- Ctrl 临时多选（独立于勾选式多选）----
@@ -451,6 +452,14 @@ function setDuration(seg, val) {
         :icon="'ChatDotRound'"
         @click="emit('deepseek-import')"
       >{{ importSiteLabel }} 分镜导入</el-button>
+      <el-button
+        v-if="!multiMode"
+        class="mrd-shotlist-dsibtn mrd-shotlist-excelbtn"
+        size="small"
+        plain
+        :icon="'Document'"
+        @click="emit('excel-import')"
+      >Excel 导入</el-button>
     </div>
     <el-scrollbar class="mrd-shotlist-scroll">
       <TransitionGroup name="mrd-shot" tag="div" class="mrd-shotlist-items">
@@ -516,29 +525,40 @@ function setDuration(seg, val) {
       </TransitionGroup>
     </el-scrollbar>
 
-    <!-- 多选底部工具条（全选/全不选合并为切换按钮；不联动全局参数） -->
-    <div v-if="multiMode" class="mrd-shotlist-bulk">
-      <el-button size="small" :type="allChecked ? 'primary' : 'default'" plain @click="toggleAll">
-        {{ allChecked ? "全不选" : "全选" }}
-      </el-button>
-      <el-button size="small" type="danger" plain :disabled="!checked.length" @click="removeChecked">删除</el-button>
-    </div>
+    <div class="mrd-shotlist-bulk-container">
+      <!-- 多选底部工具条（全选 + 操作菜单：转H3提示词/删除；不联动全局参数） -->
+      <div v-if="multiMode" class="mrd-shotlist-bulk">
+        <el-button size="small" :type="allChecked ? 'primary' : 'default'" plain @click="toggleAll">
+          {{ allChecked ? "全不选" : "全选" }}
+        </el-button>
+        <el-dropdown placement="top-start" size="small" trigger="click" :disabled="!checked.length" @command="onBulkCommand">
+          <el-button size="small" plain>操作</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="h3">转H3提示词</el-dropdown-item>
+              <el-dropdown-item command="delete" divided><el-text size="small" type="danger" link>删除</el-text></el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <span class="mrd-shotlist-bulk-hint">已选 {{ checked.length }} 镜</span>
+      </div>
 
-    <!-- Ctrl 多选底部操作条：选择即更新全局范围，仅提供退出 -->
-    <div v-if="!multiMode && ctxSel.length" class="mrd-shotlist-bulk">
-      <el-button size="small" @click="exitCtxMulti()">退出多选</el-button>
-    </div>
+      <!-- Ctrl 多选底部操作条：选择即更新全局范围，仅提供退出 -->
+      <div v-if="!multiMode && ctxSel.length" class="mrd-shotlist-bulk">
+        <el-button size="small" @click="exitCtxMulti()">退出多选</el-button>
+      </div>
 
-    <!-- 操作提示 -->
-    <el-alert
-      class="mrd-shotlist-tip"
-      type="info"
-      :closable="false"
-    >
-      <template #title>
-        多选分镜：按住 Ctrl 左键点击或拖动框选分镜，选中即按选中范围更新全局开始/结束/时长，点击「退出多选」恢复全部分镜范围；右键菜单「多选」用于勾选分镜后批量删除。
-      </template>
-    </el-alert>
+      <!-- 操作提示 -->
+      <el-alert
+        class="mrd-shotlist-tip"
+        type="info"
+        :closable="false"
+      >
+        <template #title>
+          多选分镜：按住 Ctrl 左键点击或拖动框选分镜，选中即按选中范围更新全局开始/结束/时长，点击「退出多选」恢复全部分镜范围；右键菜单「多选」勾选后，底部「操作」可批量转 H3 提示词或删除。
+        </template>
+      </el-alert>
+    </div>
 
     <!-- 右键菜单 -->
     <Teleport to="body">
@@ -580,15 +600,18 @@ function setDuration(seg, val) {
   min-height: 0;
 }
 .mrd-shotlist-head { display: flex; align-items: center; justify-content: space-between; flex: none; min-height: 24px; padding: 0 8px; }
-.mrd-shotlist-dsi { padding: 0 8px; }
+.mrd-shotlist-dsi { padding: 0 8px; display: flex; gap: 6px; }
 .mrd-shotlist-dsibtn {
-  flex: none;
+  flex: 1;
   width: 100%;
   border-style: dashed;
   color: #a78bfa;
   border-color: rgba(167, 139, 250, 0.45);
+  margin-left: 0;
 }
 .mrd-shotlist-dsibtn:hover { color: #c4b5fd; border-color: #a78bfa; background: rgba(108, 92, 231, 0.08); }
+.mrd-shotlist-excelbtn { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.45); }
+.mrd-shotlist-excelbtn:hover { color: #bae6fd; border-color: #7dd3fc; background: rgba(77, 107, 254, 0.08); }
 .mrd-shotlist-title { font-size: 13px; font-weight: 600; color: #a9b1c3; }
 .mrd-shotlist-head-ops { display: inline-flex; align-items: center; gap: 6px; }
 .mrd-shotlist-scroll { flex: 1; min-height: 0; }
@@ -671,15 +694,19 @@ function setDuration(seg, val) {
   min-height: 20px;
 }
 .mrd-shot-checkrow :deep(.el-checkbox__label) { font-size: 11px; color: #a9b1c3; }
+.mrd-shotlist-bulk-container { padding: 8px 8px 0; border-top: 1px solid #222736; }
 /* 多选底部工具条 */
 .mrd-shotlist-bulk {
   flex: none;
   display: flex;
+  align-items: center;
   gap: 8px;
-  padding: 6px 0 2px;
-  border-top: 1px solid #222736;
+  padding: 0 0 6px;
 }
-.mrd-shotlist-bulk .el-button { flex: 1; margin-left: 0; }
+.mrd-shotlist-bulk > .el-button, .mrd-shotlist-bulk > .el-dropdown { flex: 1; min-width: 0; }
+.mrd-shotlist-bulk .el-button { margin-left: 0; }
+.mrd-shotlist-bulk .el-dropdown .el-button { width: 100%; }
+.mrd-shotlist-bulk-hint { flex: none; font-size: 11px; color: #8b93a6; white-space: nowrap; }
 /* 操作提示（紧凑小号） */
 .mrd-shotlist-tip {
   flex: none;

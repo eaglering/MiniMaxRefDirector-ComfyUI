@@ -11,6 +11,12 @@
 - GET  /spa/skill_enhance/content 单个增强技能 md 全文
 - GET  /spa/skill_enhance/sample  增强结果展示样本图片预览（受限端点）
 - POST /spa/prompt_enhance        提示词增强（md/context 注入 + script 链式后处理）
+- GET  /spa/market                技能市场清单（market.json + installed 状态 + 自定义条目）
+- POST /spa/market/install        技能包 zip 上传安装（解压 + seed.json 注入）
+- POST /spa/market/uninstall      卸载技能包（删目录 + seed.json 移除）
+- POST /spa/market/update         更新插件：下载远端最新 market.json 覆盖本地（前端先确认）
+- POST /spa/proxy/v1/chat/completions  OpenAI 兼容中间代理（四后端调度 + 多轮 + 传图）
+- GET  /spa/proxy/v1/models       代理伪模型列表
 - POST /spa/skill_notes   技能选择 → skill_notes 渲染（服务端与桥接共用）
 - GET  /spa/llm_files     models/llm 下 GGUF / mmproj 文件列表
 - GET  /spa/records       视频生成记录列表
@@ -23,10 +29,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import functools
 import json
 import logging
 import os
+import re
+import shutil
 import sys
 import traceback
 
@@ -40,7 +49,10 @@ from .lib import skill_notes
 from .lib import spa_store
 from .lib import skill_db
 from .lib import webchat_cdp
-from .lib.llm import list_llm_gguf_files
+from .lib import enhance_exec
+from .lib import skill_market  # 技能市场（market.json + zip 安装）
+from .lib import proxy_api     # OpenAI 兼容中间代理（/spa/proxy/v1/*）
+from .lib.llm import list_llm_gguf_files, list_strata_files
 
 log = logging.getLogger(__name__)
 
@@ -375,61 +387,26 @@ async def spa_skill_doc_delete(request: web.Request) -> web.Response:
 # 技能由 seed.json 登记（id/name/description/tags/doc/script），文件式管理：
 # 增删技能改清单 + 放文件即可，无需重启。md 技能注入 system 指令；script 技能
 # 在 LLM 生成后按选择顺序链式执行 run(text, ctx) -> str（全部 vlm_mode 生效）。
+# 清单读取 / 路径校验 / 脚本执行实现已下沉 lib/enhance_exec.py（与技能市场
+# 安装、中间代理共用）。
 
-_SKILL_ENHANCES_DIR = os.path.join(_PROJECT_ROOT, "resources", "skill_enhances")
-_ENHANCE_DOC_MAX = 200_000          # md 全文上限（字符）
-_ENHANCE_SCRIPT_TIMEOUT = 30.0      # 单个脚本执行超时（秒）
+_SKILL_ENHANCES_DIR = enhance_exec.skill_enhances_dir()
+_ENHANCE_SCRIPT_TIMEOUT = enhance_exec.ENHANCE_SCRIPT_TIMEOUT
 
 
 def _enhance_rel_path(rel: str) -> str | None:
     """校验 seed.json 里的相对路径（仅允许本目录内、非绝对、无 .. 穿越）。"""
-    rel = str(rel or "").strip().replace("\\", "/")
-    if not rel or os.path.isabs(rel) or ".." in rel.split("/"):
-        return None
-    full = os.path.join(_SKILL_ENHANCES_DIR, *rel.split("/"))
-    if not os.path.realpath(full).startswith(os.path.realpath(_SKILL_ENHANCES_DIR)):
-        return None
-    return full
+    return enhance_exec.enhance_rel_path(rel)
 
 
 def _skill_enhances_manifest() -> list[dict]:
     """读取 seed.json 技能清单（校验 doc/script 文件存在，路径穿越条目剔除）。"""
-    path = os.path.join(_SKILL_ENHANCES_DIR, "seed.json")
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except Exception:
-        log.warning("[SPA] skill_enhances seed.json 读取失败", exc_info=True)
-        return []
-    items = data if isinstance(data, list) else (data.get("skills") or [])
-    out: list[dict] = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        sid = str(it.get("id") or "").strip()
-        if not sid:
-            continue
-        doc_full = _enhance_rel_path(str(it.get("doc") or "")) if it.get("doc") else None
-        script_full = _enhance_rel_path(str(it.get("script") or "")) if it.get("script") else None
-        context_full = _enhance_rel_path(str(it.get("context_script") or "")) if it.get("context_script") else None
-        out.append({
-            "id": sid,
-            "name": str(it.get("name") or sid),
-            "description": str(it.get("description") or ""),
-            "tags": [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()],
-            "hasDoc": bool(doc_full) and os.path.isfile(doc_full),
-            "hasScript": bool(script_full) and os.path.isfile(script_full),
-            "hasContext": bool(context_full) and os.path.isfile(context_full),
-            "_doc": doc_full or "",      # 内部字段：doc 全路径（列表路由剥离）
-            "_script": script_full or "",  # 内部字段：script 全路径（列表路由剥离）
-            "_context": context_full or "",  # 内部字段：context_script 全路径（列表路由剥离）
-        })
-    return out
+    return enhance_exec.manifest()
 
 
 def _enhance_public(item: dict) -> dict:
     """剥掉内部路径字段后的技能条目（返回前端）。"""
-    return {k: v for k, v in item.items() if not k.startswith("_")}
+    return enhance_exec.public(item)
 
 
 @_routes.get(f"{API_PREFIX}/spa/skill_enhances")
@@ -441,7 +418,7 @@ async def spa_skill_enhances(request: web.Request) -> web.Response:
 
 @_routes.get(f"{API_PREFIX}/spa/skill_enhance/content")
 async def spa_skill_enhance_content(request: web.Request) -> web.Response:
-    """单个增强技能的 md 全文：?id=（超出上限截断并标记 truncated）。"""
+    """单个增强技能的 md 全文。"""
     sid = (request.query.get("id") or "").strip()
     item = next((s for s in _skill_enhances_manifest() if s["id"] == sid), None)
     if item is None:
@@ -449,14 +426,13 @@ async def spa_skill_enhance_content(request: web.Request) -> web.Response:
     if not item["hasDoc"]:
         return web.json_response({"success": False, "error": "该技能没有 md 文档"}, status=400)
     try:
-        with open(item["_doc"], encoding="utf-8-sig") as f:
-            content = f.read(_ENHANCE_DOC_MAX)
+        content, truncated = enhance_exec.doc_for_context(item, item["_doc"])
     except Exception:
         log.warning("[SPA] skill_enhance 文档读取失败：%s", item["_doc"], exc_info=True)
         return web.json_response({"success": False, "error": "文档读取失败"}, status=500)
     return web.json_response({
         "success": True, "skill": _enhance_public(item), "content": content,
-        "truncated": len(content) >= _ENHANCE_DOC_MAX,
+        "truncated": truncated,
     })
 
 
@@ -503,78 +479,18 @@ async def spa_skill_enhance_sample(request: web.Request) -> web.StreamResponse:
         {"success": False, "error": f"样本不可用：{raw}"}, status=404)
 
 
-def _load_enhance_script_fn(full_path: str):
-    """importlib 加载脚本技能，返回 run(text, ctx) 函数（每次请求重新加载，支持热改）。"""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        f"mrd_skill_enhance_{abs(hash(full_path))}", full_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"脚本加载失败：{full_path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    fn = getattr(mod, "run", None)
-    if not callable(fn):
-        raise ValueError("脚本缺少 run(text, ctx) 函数")
-    return fn
-
-
-def _enhance_checked_full(item: dict, key: str, label: str) -> str:
-    """取清单条目的内部全路径字段，并复核确实位于 skill_enhances 目录内。"""
-    full = str(item.get(key) or "")
-    if not full or not os.path.isfile(full) \
-            or not os.path.realpath(full).startswith(os.path.realpath(_SKILL_ENHANCES_DIR)):
-        raise RuntimeError(f"技能「{item['name']}」{label} 路径非法")
-    return full
-
-
 def _run_enhance_context(item: dict, description: str, ctx: dict) -> str:
     """执行技能的 context_script（build_context(description, ctx) -> str），超时/异常即抛错。
 
     检索型技能（如 fight-video-create-skill）在 LLM 调用前运行，返回值拼接进
     system 指令，让单轮增强也能使用需要预检索的技能资料。
     """
-    import concurrent.futures
-    import importlib.util
-
-    full = _enhance_checked_full(item, "_context", "context_script")
-    spec = importlib.util.spec_from_file_location(
-        f"mrd_skill_enhance_ctx_{abs(hash(full))}", full)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"context_script 加载失败：{full}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    fn = getattr(mod, "build_context", None)
-    if not callable(fn):
-        raise ValueError("context_script 缺少 build_context(description, ctx) 函数")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn, description, ctx)
-        try:
-            return str(future.result(timeout=_ENHANCE_SCRIPT_TIMEOUT * 2))
-        except concurrent.futures.TimeoutError as exc:
-            raise RuntimeError(
-                f"技能「{item['name']}」检索超时（>{_ENHANCE_SCRIPT_TIMEOUT * 2:.0f}s）") from exc
+    return enhance_exec.run_context(item, description, ctx)
 
 
 def _run_enhance_scripts(scripts: list[dict], text: str, ctx: dict) -> tuple[str, list[str]]:
     """按选择顺序链式执行脚本技能；单个超时/异常即中断并抛错（消息透传前端）。"""
-    import concurrent.futures
-
-    applied: list[str] = []
-    for item in scripts:
-        full = _enhance_checked_full(item, "_script", "script")
-        fn = _load_enhance_script_fn(full)
-        call_ctx = {**ctx, "skill_id": item["id"], "skill_name": item["name"]}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(fn, text, call_ctx)
-            try:
-                out = future.result(timeout=_ENHANCE_SCRIPT_TIMEOUT)
-            except concurrent.futures.TimeoutError as exc:
-                raise RuntimeError(
-                    f"脚本技能「{item['name']}」执行超时（>{_ENHANCE_SCRIPT_TIMEOUT:.0f}s）") from exc
-        text = str(out)
-        applied.append(item["id"])
-    return text, applied
+    return enhance_exec.run_scripts(scripts, text, ctx)
 
 
 @_routes.post(f"{API_PREFIX}/spa/prompt_enhance")
@@ -582,11 +498,16 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
     """提示词增强（主体卡片「提示词增强」弹窗）。
 
     body: {description, skills: [id...], global_prompt?, subject_type?, subject_name?,
-           seed?, llm: {mode, provider?, api_key?, ollama_model?, ollama_base_url?,
-                         gguf_path?, mmproj_path?}}
+           seed?, chat_id?, llm: {mode, provider?, api_key?, ollama_model?,
+           ollama_base_url?, gguf_path?, mmproj_path?}}
     流程：所选 md 技能拼接 system 指令 → lib.prompt.generate_text（api / ollama /
     llama-server / deepseek / doubao / qianwen 网页桥接全模式）→ 所选 script 技能
-    按顺序链式执行 run(text, ctx)。返回 {success, text, applied_scripts}。
+    按顺序链式执行 run(text, ctx)。返回 {success, text, applied_scripts, chat_id}。
+
+    网页桥接模式会话复用：前端在弹窗存续期间多次执行生成时透传 chat_id
+    （session_mode=reuse，keep_session 保持会话），同一会话内连续追问；
+    首次执行（无 chat_id）自动新开会话并在返回中带出 chat_id。弹窗关闭时前端
+    调 /spa/prompt_enhance/close 结束（删除）该会话。
     """
     try:
         data = await request.json()
@@ -606,8 +527,9 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                 return web.json_response(
                     {"success": False, "error": f"未知增强技能 id：{sid}"}, status=400)
             if item["hasDoc"]:
-                with open(item["_doc"], encoding="utf-8-sig") as f:
-                    content = f.read(_ENHANCE_DOC_MAX)
+                content, _ = enhance_exec.doc_for_context(item, item["_doc"])
+                # 桥接技能（Agent 形态指令式 doc）注入前转写：剥离命令代码块并附环境说明
+                content = enhance_exec.doc_for_llm(item, content)
                 doc_parts.append(f"### 技能：{item['name']}\n{content}")
             if item["hasScript"]:
                 scripts.append(item)
@@ -627,7 +549,8 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
         llm = data.get("llm") if isinstance(data.get("llm"), dict) else {}
         mode = str(llm.get("mode") or "llama-server").strip()
         vlm_mode = mode if mode.endswith("-proxy") else (
-            "api" if mode == "api" else "ollama" if mode == "ollama" else "llama-cpp")
+            "api" if mode == "api" else "ollama" if mode == "ollama"
+            else "strata" if mode == "strata" else "llama-cpp")
         options = {
             "provider": str(llm.get("provider") or "GLM"),
             "api_key": str(llm.get("api_key") or ""),
@@ -635,11 +558,14 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
             "ollama_base_url": str(llm.get("ollama_base_url") or ""),
             "gguf_path": str(llm.get("gguf_path") or ""),
             "mmproj_path": str(llm.get("mmproj_path") or ""),
+            "strata_model": str(llm.get("strata_model") or ""),
         }
         seed = int(data.get("seed") or 42)
+        # 网页桥接会话复用：弹窗存续期间多次执行共用同一网页会话（见 docstring）
+        chat_id = str(data.get("chat_id") or "").strip()
 
-        def _work() -> tuple[str, list[str]]:
-            from .lib.prompt import generate_text
+        def _work() -> tuple[str, list[str], str]:
+            from .lib.prompt import _proxy_site, generate_text
 
             base_ctx = {
                 "description": description,
@@ -654,10 +580,31 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                 head = f"### 检索资料：{item['name']}\n{extra}"
                 system_full = f"{system_full}\n\n---\n\n{head}" if system_full else head
 
-            text = generate_text(
-                prompt=user_prompt, system=system_full, seed=seed,
-                vlm_mode=vlm_mode, options=options,
-            )
+            site = _proxy_site(vlm_mode)
+            if site:
+                # 网页桥接：不经过 generate_text（其每次都会新开会话），直接驱动
+                # webchat_cdp 保持会话：reuse 传 chat_id 追问；首次 new 开会话。
+                # keep_session=True 让会话在弹窗存续期间保留，供下一次执行追问；
+                # 关闭弹窗时由前端调 /spa/prompt_enhance/close 删除会话。
+                result = webchat_cdp.complete(
+                    system=system_full if not chat_id else "",
+                    prompt=user_prompt,
+                    expect_json=False,
+                    site=site,
+                    session_mode="reuse" if chat_id else "new",
+                    chat_id=chat_id,
+                    keep_session=True,
+                )
+                if not result.get("ok"):
+                    raise RuntimeError(str(result.get("error") or "网页会话生成失败"))
+                text = str(result.get("text") or "")
+                out_chat_id = str(result.get("chat_id") or "")
+            else:
+                text = generate_text(
+                    prompt=user_prompt, system=system_full, seed=seed,
+                    vlm_mode=vlm_mode, options=options,
+                )
+                out_chat_id = ""
             if scripts:
                 ctx = {
                     "description": description,
@@ -665,14 +612,141 @@ async def spa_prompt_enhance(request: web.Request) -> web.Response:
                     "subject_name": str(data.get("subject_name") or ""),
                     "mode": mode,
                 }
-                return _run_enhance_scripts(scripts, text, ctx)
-            return text, []
+                text, applied = _run_enhance_scripts(scripts, text, ctx)
+                return text, applied, out_chat_id
+            return text, [], out_chat_id
 
-        text, applied = await asyncio.to_thread(_work)
+        text, applied, out_chat_id = await asyncio.to_thread(_work)
         return web.json_response({
             "success": True, "text": str(text or "").strip(), "applied_scripts": applied,
+            "chat_id": out_chat_id,
         })
     except RuntimeError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/prompt_enhance/close")
+async def spa_prompt_enhance_close(request: web.Request) -> web.Response:
+    """结束提示词增强弹窗的网页会话（前端在弹窗关闭时调用）。
+
+    body: {chat_id, mode}
+    网页桥接模式下删除该次增强用完的会话（与 complete(keep_session=False) 的
+    自动清理语义一致）；best-effort：浏览器未连接 / 会话已不存在时不视为错误。
+    本地模式（api / ollama / llama-server）无会话概念，直接成功返回。
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    chat_id = str(data.get("chat_id") or "").strip()
+    mode = str(data.get("mode") or "").strip()
+    if not chat_id:
+        return web.json_response({"success": True, "removed": False})
+    try:
+        from .lib.prompt import _proxy_site
+
+        site = _proxy_site(mode if mode.endswith("-proxy") else f"{mode}-proxy")
+        if not site:
+            return web.json_response({"success": True, "removed": False})
+        result = await asyncio.to_thread(webchat_cdp.delete_session, site, chat_id)
+        return web.json_response({
+            "success": bool(result.get("ok", True)),
+            "removed": bool(result.get("ok", True)),
+            "error": str(result.get("error") or ""),
+        })
+    except Exception as e:
+        # best-effort 清理：失败不阻塞前端关闭流程
+        log.warning("[SPA] 增强会话清理失败（chat_id=%s）：%s", chat_id, e)
+        return web.json_response({"success": True, "removed": False, "error": str(e)})
+
+
+# ---------------- 技能市场（market.json + zip 手动安装/卸载） ----------------
+# download 为网盘地址，用户自行下载 zip 后经 SPA 上传安装；实现见 lib/skill_market.py。
+
+
+@_routes.get(f"{API_PREFIX}/spa/market")
+async def spa_market(request: web.Request) -> web.Response:
+    """市场清单：market.json 条目（含 installed 状态）+ seed.json 自定义条目追加。"""
+    try:
+        return web.json_response({"success": True, **skill_market.read_market()})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/install")
+async def spa_market_install(request: web.Request) -> web.Response:
+    """安装技能包 zip（multipart 表单）。
+
+    字段：file = 用户从网盘下载的 zip；id = 技能 id；
+    自定义导入模式：custom=true + name（必填）+ description + tags（逗号分隔）。
+    """
+    try:
+        reader = await request.multipart()
+        if reader is None:
+            return web.json_response({"success": False, "error": "需要 multipart/form-data 表单"}, status=400)
+        file_bytes = b""
+        fields: dict[str, str] = {}
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                chunks = []
+                while True:
+                    chunk = await part.read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                file_bytes = b"".join(chunks)
+            else:
+                fields[part.name] = (await part.text()).strip()
+        entry = await asyncio.to_thread(
+            skill_market.install_zip,
+            file_bytes,
+            fields.get("id", ""),
+            custom=str(fields.get("custom") or "").lower() in ("1", "true", "yes"),
+            name=fields.get("name", ""),
+            description=fields.get("description", ""),
+            tags=fields.get("tags", ""),
+        )
+        return web.json_response({"success": True, "skill": entry})
+    except skill_market.MarketError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/uninstall")
+async def spa_market_uninstall(request: web.Request) -> web.Response:
+    """卸载技能包：删技能包目录 + seed.json 移除条目。body: {id}。"""
+    try:
+        data = await _read_json_body(request)
+        removed = await asyncio.to_thread(skill_market.uninstall, str(data.get("id") or ""))
+        return web.json_response({"success": True, "removed": removed})
+    except skill_market.MarketError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/market/update")
+async def spa_market_update(request: web.Request) -> web.Response:
+    """「更新插件」：从官方仓库下载最新 market.json 覆盖本地（旧文件备份 .bak）。
+
+    覆盖确认由前端在调用前完成（ElMessageBox）；服务端只做下载校验与原子替换。
+    """
+    try:
+        result = await asyncio.to_thread(skill_market.update_market)
+        return web.json_response({"success": True, **result})
+    except skill_market.MarketError as e:
         return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         traceback.print_exc()
@@ -724,6 +798,9 @@ async def spa_webchat_complete(request: web.Request) -> web.Response:
         expect_json = bool(data.get("expect_json") or data.get("expectJson"))
         session_mode = str(data.get("session_mode") or data.get("sessionMode") or "new")
         chat_id = str(data.get("chat_id") or data.get("chatId") or "")
+        # keepSession：调用方要求保留本次新建的会话（导入流程需要长上下文，
+        # 后续步骤都在该会话内继续），此时 complete() 跳过"用完即删"清理。
+        keep_session = bool(data.get("keep_session") or data.get("keepSession"))
         timeout_s = float(data.get("timeout_ms") or data.get("timeoutMs") or 300_000) / 1000.0
         # complete() 是同步阻塞实现（内部等待分钟级网页生成，含风控冷却重试）。
         # 必须放进线程执行器：直接在 async 处理器里调用会把 ComfyUI 事件循环
@@ -737,12 +814,14 @@ async def spa_webchat_complete(request: web.Request) -> web.Response:
                 timeout_s=min(max(timeout_s, 30.0), 600.0), site=site,
                 session_mode="reuse" if session_mode == "reuse" else "new",
                 chat_id=chat_id, cdp_endpoint=_cdp_endpoint_from(data),
+                keep_session=keep_session,
             ),
         )
         return web.json_response({
             "success": True, "ok": bool(result.get("ok")),
             "text": str(result.get("text") or ""),
             "chatId": str(result.get("chat_id") or ""),
+            "sentText": str(result.get("sent_text") or ""),
             "error": str(result.get("error") or ""),
         })
     except ValueError as e:
@@ -774,6 +853,37 @@ async def spa_webchat_last_reply(request: web.Request) -> web.Response:
         return web.json_response({
             "success": True, "ok": bool(result.get("ok")),
             "text": str(result.get("text") or ""),
+            "error": str(result.get("error") or ""),
+        })
+    except ValueError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/spa/webchat/session_content")
+async def spa_webchat_session_content(request: web.Request) -> web.Response:
+    """拉取指定会话完整对话内容（不发送任何消息；分镜导入"会话内容→故事正文"用）。
+
+    body: {site, chatId?, cdpEndpoint?}
+    返回 {success, ok, content, error}：content 为「【用户】…／【助手】…」全文。
+    """
+    try:
+        data = await _read_json_body(request)
+        result = await asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(
+                webchat_cdp.fetch_session_content,
+                site=str(data.get("site") or data.get("proxy_site") or "deepseek"),
+                chat_id=str(data.get("chat_id") or data.get("chatId") or ""),
+                cdp_endpoint=_cdp_endpoint_from(data),
+                timeout_s=180.0,
+            ),
+        )
+        return web.json_response({
+            "success": True, "ok": bool(result.get("ok")),
+            "content": str(result.get("content") or ""),
             "error": str(result.get("error") or ""),
         })
     except ValueError as e:
@@ -943,12 +1053,17 @@ async def spa_skill_batch_add(request: web.Request) -> web.Response:
 
 @_routes.get(f"{API_PREFIX}/spa/llm_files")
 async def spa_llm_files(request: web.Request) -> web.Response:
-    """models/llm 下 GGUF 文件列表，拆分为普通模型与 mmproj（视觉投影器）。"""
+    """models/llm 下 GGUF / mmproj / Strata 模型文件列表。"""
     try:
         ggufs = list_llm_gguf_files()
         mmprojs = [f for f in ggufs if "mmproj" in f.lower()]
         models = [f for f in ggufs if f not in mmprojs]
-        return web.json_response({"success": True, "gguf": models, "mmproj": mmprojs})
+        return web.json_response({
+            "success": True,
+            "gguf": models,
+            "mmproj": mmprojs,
+            "strata": list_strata_files(),
+        })
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
@@ -978,6 +1093,161 @@ async def spa_records_delete(request: web.Request) -> web.Response:
 
 
 _VIDEO_UPLOAD_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+
+
+@_routes.post(f"{API_PREFIX}/spa/upload/video")
+async def spa_upload_video(request: web.Request) -> web.Response:
+    try:
+        reader = await request.multipart()
+        if reader is None:
+            return web.json_response({"success": False, "error": "需要 multipart/form-data 表单"}, status=400)
+        subfolder = "minimaxrefdirector"
+        filename = ""
+        data = bytearray()
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                filename = part.filename or ""
+                while True:
+                    chunk = await part.read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > 2 * 1024 * 1024 * 1024:
+                        return web.json_response({"success": False, "error": "文件超过 2GB 上限"}, status=413)
+            elif part.name == "subfolder":
+                raw = await part.text()
+                clean = os.path.basename((raw or "").strip().replace("\\", "/"))
+                if clean and clean not in (".", ".."):
+                    subfolder = clean
+        if not filename:
+            return web.json_response({"success": False, "error": "缺少 file 字段"}, status=400)
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in _VIDEO_UPLOAD_EXTS:
+            return web.json_response(
+                {"success": False, "error": f"不支持的视频类型「{ext or '(无后缀)'}」"}, status=400)
+        if not data:
+            return web.json_response({"success": False, "error": "空文件"}, status=400)
+
+        out_dir = os.path.join(folder_paths.get_input_directory(), subfolder)
+        os.makedirs(out_dir, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(filename))[0])[:80] or "video"
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        name = f"{stem}_{ts}{ext}"
+        dst = os.path.join(out_dir, name)
+        with open(dst, "wb") as f:
+            f.write(bytes(data))
+        return web.json_response({
+            "success": True,
+            "name": name,
+            "subfolder": subfolder,
+            "type": "input",
+            "size": len(data),
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+_MEDIA_IMPORT_EXTS = {
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"},
+    "video": _VIDEO_UPLOAD_EXTS,
+    "audio": {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"},
+}
+_MEDIA_IMPORT_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _media_import_allowed_roots():
+    """按路径导入媒体的源头白名单根目录（realpath），为空表示不限制到项目内。"""
+    roots = []
+    try:
+        roots.append(folder_paths.get_input_directory())
+    except Exception:
+        pass
+    # 允许项目自身与 ComfyUI 根目录（模板里的路径常写项目内相对路径）
+    roots.append(_PROJECT_ROOT)
+    try:
+        comfy_root = os.path.dirname(os.path.dirname(_PROJECT_ROOT))  # .../ComfyUI
+        roots.append(comfy_root)
+    except Exception:
+        pass
+    return [os.path.realpath(r) for r in roots if r]
+
+
+@_routes.post(f"{API_PREFIX}/spa/import_media_by_path")
+async def spa_import_media_by_path(request: web.Request) -> web.Response:
+    """按服务器本地路径登记媒体（Excel 首尾帧资源导入）。
+
+    JSON: {path: <文件或input内相对路径>, subfolder?, kind: image|video|audio}
+    - 源头校验：禁止 .. 越界；绝对或相对路径均须落在白名单根目录内；
+      扩展名按 kind 白名单，大小 <= 2GB。
+    - 落盘：复制到 input/<subfolder>/，文件名清洗 + 时间戳去重。
+    返回 {success, name, subfolder, type:"input", size, fileKey:"<subfolder>/<name>"}。
+    """
+    try:
+        data = await request.json()
+        raw = str(data.get("path") or "").strip().strip('"').strip("'")
+        if not raw:
+            return web.json_response({"success": False, "error": "路径为空"}, status=400)
+        kind = str(data.get("kind") or "image").strip().lower()
+        if kind not in _MEDIA_IMPORT_EXTS:
+            return web.json_response({"success": False, "error": f"未知媒体类型「{kind}」"}, status=400)
+        subfolder = os.path.basename(
+            str(data.get("subfolder") or "minimaxrefdirector").strip().replace("\\", "/")
+        )
+        if not subfolder or subfolder in (".", ".."):
+            subfolder = "minimaxrefdirector"
+
+        # 禁止显式 .. 段
+        parts = raw.replace("\\", "/").split("/")
+        if ".." in parts:
+            return web.json_response({"success": False, "error": "路径不合法（含 ..）"}, status=400)
+
+        normalized = os.path.normpath(os.path.expanduser(raw))
+        if not os.path.isabs(normalized):
+            # 相对路径：相对 input 目录解析（input 内已有文件可直接写 "subfolder/name"）
+            normalized = os.path.join(folder_paths.get_input_directory(), normalized)
+        src = os.path.realpath(normalized)
+
+        roots = _media_import_allowed_roots()
+        if not any(src == root or src.startswith(root + os.sep) for root in roots):
+            return web.json_response(
+                {"success": False, "error": "路径不在允许范围内（需在 input / 项目 / ComfyUI 目录内）"},
+                status=403,
+            )
+        if not os.path.isfile(src):
+            return web.json_response({"success": False, "error": "文件不存在或非文件"}, status=404)
+
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in _MEDIA_IMPORT_EXTS[kind]:
+            return web.json_response(
+                {"success": False, "error": f"类型「{kind}」不支持扩展名「{ext or '(无)'}」"}, status=400)
+        size = os.path.getsize(src)
+        if size <= 0:
+            return web.json_response({"success": False, "error": "空文件"}, status=400)
+        if size > _MEDIA_IMPORT_MAX_BYTES:
+            return web.json_response({"success": False, "error": "文件超过 2GB 上限"}, status=413)
+
+        out_dir = os.path.join(folder_paths.get_input_directory(), subfolder)
+        os.makedirs(out_dir, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(os.path.basename(src))[0])[:80] or kind
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        name = f"{stem}_{ts}{ext}"
+        dst = os.path.realpath(os.path.join(out_dir, name))
+        shutil.copy2(src, dst)
+        return web.json_response({
+            "success": True,
+            "name": name,
+            "subfolder": subfolder,
+            "type": "input",
+            "size": size,
+            "fileKey": f"{subfolder}/{name}",
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
 @_routes.post(f"{API_PREFIX}/spa/records/upload_video")
@@ -1064,6 +1334,18 @@ async def spa_records_upload_video(request: web.Request) -> web.Response:
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/spa/template/download")
+async def spa_template_download(request: web.Request) -> web.StreamResponse:
+    """下载 Excel 导入模板（分镜/主体/说明三 sheet）。"""
+    path = os.path.join(_PROJECT_ROOT, "spa", "templates", "excel_import_template.xlsx")
+    if not os.path.isfile(path):
+        return web.json_response({"success": False, "error": "模板文件不存在"}, status=404)
+    return web.FileResponse(
+        path,
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''Excel%E5%AF%BC%E5%85%A5%E6%A8%A1%E6%9D%BF.xlsx"},
+    )
 
 
 @_routes.get(f"{API_PREFIX}/spa/page")

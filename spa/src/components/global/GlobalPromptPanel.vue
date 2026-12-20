@@ -16,6 +16,7 @@ const dirty = () => ws.markDirty();
       type="textarea"
       :rows="10"
       maxlength="8000"
+      size="small"
       show-word-limit
       resize="vertical"
       placeholder="作用于整个视频的条件提示词：锚定贯穿角色、物件与场景基调（写回 Subject 节点 global_prompt）"

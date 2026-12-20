@@ -75,11 +75,40 @@ DEFAULT_CONFIG = {
         "path": "",   # llama-server 可执行文件完整路径
         "port": 8321,  # 监听端口
     },
+    # strata 进程配置（Niko1221/Strata 本地推理引擎，OpenAI 兼容 API；默认端口 8080）
+    # 这里只保存启动入口与端口；模型/上下文等启动参数统一由 SPA LLM 设置结构化配置。
+    "strata": {
+        "path": "",   # strata 可执行文件 / 启动脚本完整路径（如 strata.cmd）
+        "port": 8080,  # 引擎监听端口（OpenAI 兼容 API 在 http://127.0.0.1:<port>/v1）
+        "args": "",   # 旧配置兼容字段；新版本不再从 UI 展示，也不再作为主启动参数
+    },
+    # ollama 进程配置（ollama.exe，ollama serve + OLLAMA_HOST 端口；默认 11434）
+    # 路径/端口在 API 管理器「ollama」页配置；模型标签仍在 spa_llm.ollama_model。
+    "ollama": {
+        "path": "",     # ollama.exe 完整路径（外部手动运行的 Ollama App 可留空）
+        "port": 11434,  # 监听端口（GET /api/tags 探测就绪）
+    },
     # SPA LLM 设置的全局默认（跨工作流持久化；节点内设置优先，空缺字段回落此处）
     "spa_llm": {
         "mode": "",
         "gguf_path": "",
         "mmproj_path": "",
+        # llama-server 结构化启动参数（ComfyUI 设置只提供 path/port）
+        "llama_ctx": "8k",
+        "llama_ngl": "999",
+        "llama_threads": "0",
+        "llama_extra_args": "",
+        # Strata 结构化启动参数（launch 命令由后端自动生成）
+        "strata_model_path": "",
+        "strata_context": "256k",
+        "strata_kv": "int8",
+        "strata_ple": "q4",
+        "strata_parallel": "1",
+        "strata_vision": "off",
+        "strata_mtp": "on",
+        "strata_tune": "skip",
+        "strata_model": "",
+        "strata_extra_args": "",
         "provider": "",
         "api_key": "",
         "ollama_model": "",
@@ -206,8 +235,8 @@ class APIConfigManager:
         }
 
         merged = {"services": merged_services, "current": merged_current}
-        # 非服务段（llama-server / spa_llm）：缺省字段补默认值
-        for key in ("llama_server", "spa_llm"):
+        # 非服务段（llama-server / strata / spa_llm）：缺省字段补默认值
+        for key in ("llama_server", "strata", "spa_llm"):
             default_section = dict(DEFAULT_CONFIG.get(key, {}))
             user_section = dict(config.get(key) or {})
             merged[key] = {**default_section, **user_section}

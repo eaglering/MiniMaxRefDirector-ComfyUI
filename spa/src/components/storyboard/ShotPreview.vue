@@ -34,15 +34,15 @@ const effectiveSubjects = computed(() =>
 // 引用标签（容忍标签内首尾空格与全角分隔冒号，与 PromptEditor TOKEN_RE 同款）
 const NAME_TAGS_RE = /<@\s*([^>\n]+?)\s*>|<#\s*([^:：>\n]+?)\s*(?::[^>]*)?>/g;
 
-// 本分镜引用的主体名集合：
-// 1) 分镜提示词 + H3 四段中的 <@名字> / <#名字:对白>；
-// 2) 递归展开被引用主体 description 内的引用（与后端 build_h3_subject_bindings
-//    的「递归处理描述中的提及」语义一致，带深度与已见集合防环）；
+// 本分镜引用的主体名集合（与后端 build_h3_subject_bindings 严格一致）：
+// 1) 仅 H3 四段（summary/detailed_description/overall_soundscape/non_diegetic_music）
+//    中的 <@名字> / <#名字:对白>——运行时只解析 prompt_json，不含 seg.prompt 原文；
+// 2) 递归展开被引用主体 description 内的引用（与后端「递归处理描述中的提及」
+//    语义一致，带深度与已见集合防环）；
 // 3) additionSubject 中的额外主体。
 const mentionedNames = computed(() => {
   const seg = props.segment;
   const roots = [
-    seg.prompt || "",
     seg.h3PromptJson?.summary || "",
     seg.h3PromptJson?.detailed_description || "",
     seg.h3PromptJson?.overall_soundscape || "",
@@ -85,8 +85,62 @@ const mentionedNames = computed(() => {
 // 只展示"被引用"的主体：提示词 / H3 / 主体描述（递归）中以 <@名字> / <#名字>
 // 出现，或已在 additionSubject 里；已开启本分镜自定义的副本始终显示（便于编辑）。
 // 子主体（Picture/Video/Audio 等）被引用时同样展示，可单独开启自定义。
-const visibleSubjects = computed(() =>
-  effectiveSubjects.value.filter((s) => isReferenced(s) || isCustom(s))
+// 对白说话者集合（与 lib/prompt.py 一致）：audioRef 仅在主体作为对白说话者
+// （<#名字:对白>）出现时才绑定 audios，纯 <@名字> 引用不绑音频。
+const dialogueSpeakers = computed(() => {
+  const pj = props.segment.h3PromptJson || {};
+  const roots = [
+    pj.summary || "",
+    pj.detailed_description || "",
+    pj.overall_soundscape || "",
+    pj.non_diegetic_music || "",
+  ];
+  const names = new Set();
+  const re = /<#\s*([^>:：>\n]+?)\s*:/g;
+  for (const text of roots) {
+    for (const m of text.matchAll(re)) names.add(m[1].trim());
+  }
+  return names;
+});
+
+// suppress_audio 近似（与 lib/audio.py fill_audio_gaps + prompt.py suppress_audio
+// 语义一致）：音轨启用且本段帧范围内存在至少一个音频片段时，audioRef 不绑
+// audios（音频经 master_audio / clip_audio 直传），参考音频卡随之隐藏。
+function segHasAudioTrack() {
+  if (!ws.timeline.audioTrackEnabled) return false;
+  const s0 = props.segment.startFrames || 0;
+  const s1 = s0 + (props.segment.durationFrames || 0);
+  return (ws.timeline.audioSegments || []).some((a) => {
+    const st = a.start;
+    if (st === undefined || st === null) return false;
+    return st < s1 && st + (a.length || 0) > s0;
+  });
+}
+
+// 展示集合：被引用 / 已自定义的主体；追加参考音频卡（Audio 子主体）——仅限
+// 「对白说话者」名下、audioFile 非空且未被 suppress_audio 屏蔽的 Audio 子主体
+// （audioRef 有值 ≠ 被绑定，需有对白），样式与引用卡一致；override 副本优先。
+const visibleSubjects = computed(() => {
+  const tops = effectiveSubjects.value.filter((s) => isReferenced(s) || isCustom(s));
+  const speakerUids = new Set(
+    tops
+      .filter((s) => s.type === "Subject" && dialogueSpeakers.value.has((s.name || "").trim()))
+      .map((s) => s.uid)
+  );
+  const suppress = segHasAudioTrack();
+  return effectiveSubjects.value.filter(
+    (s) =>
+      tops.includes(s) ||
+      (s.type === "Audio" &&
+        s.ownerUid &&
+        speakerUids.has(s.ownerUid) &&
+        s.audioFile &&
+        !suppress)
+  );
+});
+// 参考音频卡片 uid 集合：与引用卡片同样式高亮（隐式引用）
+const audioChildUids = computed(
+  () => new Set(visibleSubjects.value.filter((s) => s.type === "Audio" && s.ownerUid).map((s) => s.uid))
 );
 
 function dirty() {
@@ -152,6 +206,27 @@ function thumb(s) {
 function isReferenced(s) {
   return mentionedNames.value.has((s.name || "").trim());
 }
+
+// 媒体预览弹窗：Picture / Video / Audio 卡片点击缩略图弹出对应播放器
+const previewDialog = reactive({ visible: false, subject: null });
+function openMediaPreview(s) {
+  if (!(s.imageFile || s.videoFile || s.audioFile)) return;
+  previewDialog.subject = s;
+  previewDialog.visible = true;
+}
+
+// 弹窗内删除子主体（参考音频等）：editingSubject 为本分镜副本 → 从
+// seg.subjectsOverride 移除子主体副本（SubjectCard 已清副本 audioRef）。
+// 未自定义的全局主体不会走到这里（openEditor 先自动副本化）
+function onChildRemoved(child) {
+  const ov = props.segment.subjectsOverride;
+  if (Array.isArray(ov)) {
+    const next = ov.filter((o) => o.uid !== child.uid);
+    if (next.length) props.segment.subjectsOverride = next;
+    else delete props.segment.subjectsOverride;
+  }
+  dirty();
+}
 </script>
 
 <template>
@@ -159,6 +234,8 @@ function isReferenced(s) {
     <div class="mrd-preview-hint mrd-card">
       默认继承全局主体；对某个引用开启「自定义」后，该主体仅在本分镜使用独立副本（含其引用资源），适合「小孩子成长过程」等同一主体跨分镜变化——每个阶段分镜单独开启并编辑即可。
     </div>
+
+    <!-- 参考音频（引用主体的 Audio 子主体）以引用样式卡展示于下方卡片中 -->
 
     <!-- 主体卡片 -->
     <el-scrollbar class="mrd-preview-scroll">
@@ -169,10 +246,15 @@ function isReferenced(s) {
           class="mrd-preview-card"
           :class="{ referenced: isReferenced(s), custom: isCustom(s) }"
         >
-          <div class="mrd-preview-thumb">
-            <img v-if="thumb(s)" :src="thumb(s)" alt="" />
+          <div
+            class="mrd-preview-thumb"
+            :title="s.imageFile || s.videoFile || s.audioFile ? '点击预览' : ''"
+            @click.stop="openMediaPreview(s)"
+          >
+            <video v-if="s.type === 'Video' && s.videoFile" :src="viewUrl(s.videoFile)" muted preload="metadata" />
+            <img v-else-if="thumb(s)" :src="thumb(s)" alt="" />
             <span v-else class="mrd-preview-glyph" :data-type="s.type">{{ SUBJECT_TYPE_LABELS[s.type]?.[0] || "?" }}</span>
-            <span v-if="isReferenced(s)" class="mrd-preview-ref">引用</span>
+            <span v-if="isReferenced(s) || audioChildUids.has(s.uid)" class="mrd-preview-ref">引用</span>
             <span v-if="isCustom(s)" class="mrd-preview-custom">自定义</span>
           </div>
           <div class="mrd-preview-name">{{ s.name || "(未命名)" }}</div>
@@ -212,9 +294,40 @@ function isReferenced(s) {
         compact
         lock-no-relationship
         @change="dirty"
+        @child-removed="onChildRemoved"
       />
       <template #footer>
         <el-button type="primary" @click="dialog.visible = false">完成</el-button>
+      </template>
+    </el-dialog>
+    <!-- 媒体预览弹窗：点击卡片缩略图弹出（图片 / 视频 / 音频播放器） -->
+    <el-dialog
+      v-model="previewDialog.visible"
+      :title="previewDialog.subject ? `${previewDialog.subject.name || '(未命名)'} 预览` : '预览'"
+      width="640px"
+      append-to-body
+      destroy-on-close
+    >
+      <template v-if="previewDialog.subject">
+        <img
+          v-if="previewDialog.subject.type === 'Picture' && previewDialog.subject.imageFile"
+          :src="viewUrl(previewDialog.subject.imageFile)"
+          class="mrd-media-preview"
+          alt=""
+        />
+        <video
+          v-else-if="previewDialog.subject.type === 'Video' && previewDialog.subject.videoFile"
+          :src="viewUrl(previewDialog.subject.videoFile)"
+          class="mrd-media-preview"
+          controls
+        />
+        <audio
+          v-else-if="previewDialog.subject.type === 'Audio' && previewDialog.subject.audioFile"
+          :src="viewUrl(previewDialog.subject.audioFile)"
+          controls
+          class="mrd-media-audio"
+        />
+        <span v-else class="mrd-media-empty">该主体没有可预览的媒体文件</span>
       </template>
     </el-dialog>
   </div>
@@ -222,6 +335,13 @@ function isReferenced(s) {
 
 <style scoped>
 .mrd-preview { display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
+/* 缩略图点击预览 */
+.mrd-preview-thumb { cursor: zoom-in; }
+.mrd-preview-thumb video { width: 100%; height: 100%; object-fit: cover; }
+/* 媒体预览弹窗 */
+.mrd-media-preview { width: 100%; max-height: 70vh; object-fit: contain; display: block; border-radius: 8px; }
+.mrd-media-audio { width: 100%; }
+.mrd-media-empty { color: #6b7488; font-size: 12px; }
 .mrd-preview-hint {
   padding: 10px 12px; flex: none;
   font-size: 11.5px; color: #6b7488; line-height: 1.6;

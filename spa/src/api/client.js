@@ -148,11 +148,45 @@ export function enhanceSampleUrl(path) {
 export function enhancePrompt(payload) {
   return postJSON("/spa/prompt_enhance", payload);
 }
+// 结束提示词增强弹窗的网页会话（弹窗关闭时调用；best-effort 删除网页会话）
+export function closeEnhanceSession(payload) {
+  return postJSON("/spa/prompt_enhance/close", payload);
+}
 export function updateSkillDoc(payload) {
   return postJSON("/spa/skill_docs/update", payload);
 }
 export function deleteSkillDoc(id) {
   return postJSON("/spa/skill_docs/delete", { id });
+}
+
+// ===== 技能市场（market.json + zip 手动安装/卸载） =====
+export function fetchMarket() {
+  return getJSON("/spa/market");
+}
+// 安装技能包 zip（用户从网盘下载后上传）。payload: {file, id, custom?, name?, description?, tags?}
+export async function installMarketSkill({ file, id, custom = false, name = "", description = "", tags = "" }) {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("id", id || "");
+  if (custom) {
+    body.append("custom", "true");
+    body.append("name", name || "");
+    body.append("description", description || "");
+    body.append("tags", tags || "");
+  }
+  const resp = await fetch(url("/spa/market/install"), { method: "POST", body });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.success) {
+    throw new Error(data.error || `安装失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+export function uninstallMarketSkill(id) {
+  return postJSON("/spa/market/uninstall", { id });
+}
+// 更新插件：从官方仓库下载最新 market.json 覆盖本地（覆盖确认在页面层完成）
+export function updateMarket() {
+  return postJSON("/spa/market/update", {});
 }
 
 // ===== LLM（复用现有端点，显式传 opts） =====
@@ -212,10 +246,25 @@ export async function uploadAudio(file) {
   return resp.json();
 }
 
-// 视频也走 /upload/image（ComfyUI 对 input 上传通用，subject.js 的视频主体同款做法）
-export function uploadVideo(file, subfolder = "minimaxrefdirector") {
-  return uploadImage(file, subfolder);
+export async function uploadVideo(file, subfolder = "minimaxrefdirector") {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("subfolder", subfolder);
+  const resp = await fetch(url("/spa/upload/video"), { method: "POST", body });
+  if (!resp.ok) throw new Error(`视频上传失败 (HTTP ${resp.status})`);
+  const data = await resp.json();
+  if (!data.success) throw new Error(data.error || "视频上传失败");
+  return data;
 }
+
+// 按服务器本地路径登记媒体（Excel 导入首尾帧资源用）：把服务端文件复制到 input 子目录。
+// kind: image | video | audio；返回 { success, name, subfolder, type, fileKey }
+export function importMediaByPath(path, subfolder = "minimaxrefdirector", kind = "image") {
+  return postJSON("/spa/import_media_by_path", { path, subfolder, kind });
+}
+
+// Excel 模板直接下载链接（后端静态文件）；单文件部署时亦可退回前端 SheetJS 生成。
+export const excelTemplateUrl = `${apiBase}${PREFIX}/spa/template/download`;
 
 // ===== 视图 URL（与 shared.js viewUrl 同规则） =====
 export function viewUrl(fileKey, subfolder = "", type = "input") {

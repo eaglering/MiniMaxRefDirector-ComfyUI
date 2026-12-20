@@ -5,25 +5,31 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
-import { PROXY_SITES, SITE_LABELS } from "../utils/llm.js";
+import { normalizeGuideStrength } from "../utils/storyContext.js";
+import { convertH3 } from "../utils/excelImport.js";
+import { PROXY_SITES, SITE_LABELS, LLM_MODES } from "../utils/llm.js";
 import { useSplitterMemory } from "../utils/splitter.js";
 import { genId, framesToSeconds, secondsToFrames } from "../utils/media.js";
 import { makeSubject } from "../constants/subject.js";
 import ShotList from "../components/storyboard/ShotList.vue";
 import AudioTrack from "../components/storyboard/AudioTrack.vue";
+import VideoTrackEditor from "../components/storyboard/VideoTrackEditor.vue";
 import PromptPanel from "../components/storyboard/PromptPanel.vue";
 import ExtraSubjects from "../components/storyboard/ExtraSubjects.vue";
 import ShotParams from "../components/storyboard/ShotParams.vue";
 import ShotPreview from "../components/storyboard/ShotPreview.vue";
 import DeepseekImportDialog from "../components/storyboard/DeepseekImportDialog.vue";
+import ExcelImportDialog from "../components/storyboard/ExcelImportDialog.vue";
+import { setImportSyncHandler } from "../utils/importController.js";
 
 const ws = useWorkspace();
 const selectedId = ref("");
 const rightTab = ref("params");
-// 左栏垂直 Tab：分镜 / 音轨
+// 左栏垂直 Tab：分镜 / 音轨 / 视频
 const leftTab = ref("shots");
 const rightDrawer = ref(false);
 const showDeepseekImport = ref(false);
+const showExcelImport = ref(false);
 
 // 窄屏（<1100px）隐藏右侧分栏，改用抽屉
 const isNarrow = ref(window.matchMedia("(max-width: 1100px)").matches);
@@ -42,9 +48,14 @@ onBeforeUnmount(() => {
 const mainSplit = useSplitterMemory("mrd-sb-split-main", [15, 70, 15]);
 const rightSplit = useSplitterMemory("mrd-sb-split-right", [55, 45]);
 
-// 分镜导入入口：三种网页桥接模式（DeepSeek / 豆包 / 千问代理）均可用
+// 分镜导入入口：网页桥接模式（DeepSeek / 豆包 / 千问代理）+ 本地引擎模式均可用。
+// 本地引擎（llama-server / Strata）没有站点会话，入口打开后走「故事正文」流程。
 const importSite = computed(() => PROXY_SITES[ws.llm.mode] || "");
-const isDeepseek = computed(() => !!importSite.value);
+const isLocalEngine = computed(() => ["llama-server", "strata"].includes(ws.llm.mode));
+const canImport = computed(() => !!importSite.value || isLocalEngine.value);
+const importLabel = computed(() =>
+  SITE_LABELS[importSite.value] || (isLocalEngine.value ? "LLM" : "DeepSeek")
+);
 
 const segments = computed(() => ws.timeline.segments);
 
@@ -73,6 +84,7 @@ function defaultSegment() {
     prompt: "",
     type: "text",
     autoEndFrame: true,
+    guideStrength: 22,
     h3PromptJson: { summary: "", detailed_description: "", overall_soundscape: "", non_diegetic_music: "" },
     // 镜头技能选择：{ 类别名: [key] }（类别来自技能词典，可动态扩展）
     skills: {},
@@ -200,6 +212,99 @@ async function removeMany(ids) {
   ElMessage.success(`已删除 ${set.size} 个分镜`);
 }
 
+// ---- 多选批量转 H3 提示词 ----
+const h3Batch = ref({
+  visible: false, busy: false, started: false, done: 0, total: 0, label: "", mode: "",
+  succeeded: 0, failed: 0, logs: [],
+});
+const h3PendingIds = ref([]);
+const h3Cancelled = ref(false);
+const h3Percent = computed(() =>
+  h3Batch.value.total ? Math.round((h3Batch.value.done / h3Batch.value.total) * 100) : 0
+);
+
+function nextH3Frame() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+function closeH3Dialog(done) {
+  if (h3Batch.value.busy) {
+    h3Cancelled.value = true;
+    return;
+  }
+  h3PendingIds.value = [];
+  done();
+}
+
+// 多选操作菜单只负责打开确认弹窗，不立即执行转换
+function convertManyH3(ids) {
+  if (h3Batch.value.busy) {
+    ElMessage.warning("正在进行批量转 H3，请等待完成");
+    return;
+  }
+  const set = new Set(ids || []);
+  const targets = segments.value.filter((s) => set.has(s.id));
+  if (!targets.length) {
+    ElMessage.warning("请先勾选需要转换的分镜");
+    return;
+  }
+  h3Cancelled.value = false;
+  h3PendingIds.value = targets.map((s) => s.id);
+  h3Batch.value = {
+    visible: true, busy: false, started: false, done: 0, total: targets.length,
+    label: "请选择 LLM 设置后点击确认", mode: "", succeeded: 0, failed: 0, logs: [],
+  };
+}
+
+async function startConvertManyH3() {
+  if (h3Batch.value.busy || h3Batch.value.started || !h3PendingIds.value.length) return;
+  const set = new Set(h3PendingIds.value);
+  const targets = segments.value.filter((s) => set.has(s.id));
+  const mode = String(h3Batch.value.mode || ws.llm.mode || "deepseek-proxy");
+  const llm = { ...JSON.parse(JSON.stringify(ws.llm)), mode };
+  h3Cancelled.value = false;
+  h3Batch.value.busy = true;
+  h3Batch.value.started = true;
+  h3Batch.value.done = 0;
+  h3Batch.value.succeeded = 0;
+  h3Batch.value.failed = 0;
+  h3Batch.value.logs = [];
+  h3Batch.value.label = "准备转换";
+  let chatId = "";
+  for (let i = 0; i < targets.length; i++) {
+    if (h3Cancelled.value) break;
+    const seg = targets[i];
+    h3Batch.value.label = `分镜 ${i + 1}/${targets.length}：${String(seg.prompt || "").slice(0, 24) || "空提示词"}`;
+    try {
+      const data = await convertH3(seg, llm, {
+        chatId,
+        onChatId: (id) => { chatId = id; },
+      });
+      seg.h3PromptJson = data;
+      h3Batch.value.succeeded += 1;
+    } catch (err) {
+      h3Batch.value.failed += 1;
+      h3Batch.value.logs.push(`分镜 ${i + 1} 转换失败：${err?.message || err}`);
+    }
+    h3Batch.value.done += 1;
+    ws.markDirty();
+    await nextH3Frame();
+  }
+  h3Batch.value.busy = false;
+  h3PendingIds.value = [];
+  if (h3Batch.value.done) ws.saveNow();
+  if (h3Cancelled.value) {
+    h3Batch.value.label = `已取消：完成 ${h3Batch.value.done}/${h3Batch.value.total}`;
+    ElMessage.info("已取消批量转 H3");
+  } else {
+    h3Batch.value.label = `完成：成功 ${h3Batch.value.succeeded}，失败 ${h3Batch.value.failed}`;
+    if (h3Batch.value.failed) {
+      ElMessage.warning(`批量转 H3 完成：成功 ${h3Batch.value.succeeded}，失败 ${h3Batch.value.failed}`);
+    } else {
+      ElMessage.success(`已为 ${h3Batch.value.succeeded} 个分镜生成 H3 提示词`);
+    }
+  }
+}
+
 const totalSeconds = computed(() =>
   framesToSeconds(
     segments.value.reduce((a, s) => a + (s.length || 0), 0),
@@ -215,6 +320,7 @@ function emptyH3() {
 // 单个分镜 shot → segment 的公共字段映射（storyboard 同步与首次新增共用）
 // 技能选择只认 seg.skills（{类别名: [技能 key]}，类别名与技能 key 均来自技能词典）
 function applyShotToSegment(seg, shot) {
+  seg.sourceShotId = String(shot.id || "");
   seg.prompt = String(shot.prompt || "");
   const skills = (shot.skills && typeof shot.skills === "object" && !Array.isArray(shot.skills))
     ? { ...shot.skills }
@@ -223,8 +329,8 @@ function applyShotToSegment(seg, shot) {
   // 首/尾帧提示词：自定义字段（parseInitial 保留未知字段，供后续首尾帧图生成使用）
   if (shot.first_frame_prompt) seg.firstFramePrompt = String(shot.first_frame_prompt);
   if (shot.last_frame_prompt) seg.lastFramePrompt = String(shot.last_frame_prompt);
-  // 跨镜头衔接引导强度（分镜参数 guideStrength，缺省 22）
-  if (typeof shot.guide_strength === "number") seg.guideStrength = shot.guide_strength;
+  // 跨镜头衔接引导强度：生成链路缺省/0/非法值统一回填 22
+  seg.guideStrength = normalizeGuideStrength(shot.guide_strength);
   if (shot.h3) {
     seg.h3PromptJson = {
       summary: String(shot.h3.summary || ""),
@@ -253,7 +359,19 @@ function upsertSubject(entry, type) {
   if (entry.description) target.description = String(entry.description);
   if (entry.retention) target.retention = String(entry.retention);
   if (entry.relationship) target.relationship = String(entry.relationship);
-  if (entry.audioRef) target.audioRef = String(entry.audioRef);
+  // audioRef 仅接受 Audio 主体名引用（运行时按名绑定音频文件进 audios）；
+  // 音色描述文本（character-design / audio-design 模板的演绎说明）归入新字段
+  // voicePrompt（参考音频提示词，进入提示词作音色说明，不绑定音频文件）。
+  if (entry.voicePrompt) {
+    target.voicePrompt = String(entry.voicePrompt);
+  } else if (entry.audioRef) {
+    const v = String(entry.audioRef).trim();
+    const isAudioName = list.some(
+      (s) => s.type === "Audio" && String(s.name || "").trim() === v
+    );
+    if (isAudioName) target.audioRef = v;
+    else if (!target.voicePrompt) target.voicePrompt = v;
+  }
   return true;
 }
 
@@ -264,6 +382,9 @@ function afterSyncWrites(firstNewId) {
   shotListRef.value?.refreshGlobalRange();
   ws.saveNow();
 }
+
+// 步骤执行成功 → 经 importController 全局回调写入导演台（HimoTaskList 任务列表触发）
+setImportSyncHandler(onDeepseekSync);
 
 // DeepseekImportDialog 的分类型同步载荷：
 //   { type: "storyboard", segments }   追加新分镜
@@ -326,7 +447,10 @@ function onDeepseekSync(payload) {
   } else if (type === "h3") {
     let updated = 0;
     for (const it of payload.items || []) {
-      const seg = segments.value[(it.index || 0) - 1];
+      const byId = it.shotId
+        ? segments.value.find((s) => String(s.sourceShotId || "") === String(it.shotId))
+        : null;
+      const seg = byId || segments.value[(it.index || 0) - 1];
       if (!seg || !it.h3 || typeof it.h3 !== "object") continue;
       seg.h3PromptJson = {
         summary: String(it.h3.summary || ""),
@@ -338,15 +462,22 @@ function onDeepseekSync(payload) {
     }
     ws.markDirty();
     ws.saveNow();
-    if (updated) ElMessage.success(`已写入 ${updated} 个镜头的 H3 提示词`);
-    else ElMessage.info("没有可写入的分镜（请先同步分镜）");
+    if (!payload.silent) {
+      if (updated) ElMessage.success(`已写入 ${updated} 个镜头的 H3 提示词`);
+      else ElMessage.info("没有可写入的分镜（请先同步分镜）");
+    }
   }
+}
+
+// Excel 导入完成回写：弹窗已直接写入 ws，这里统一做布局/选中/刷新/保存。
+function onExcelImported({ firstNewId } = {}) {
+  afterSyncWrites(firstNewId || "");
 }
 </script>
 
 <template>
   <el-splitter class="mrd-storyboard" @resize-end="mainSplit.onResizeEnd">
-    <!-- 左栏：垂直 Tab（分镜 / 音轨），分镜 Tab 内容不变 -->
+    <!-- 左栏：垂直 Tab（分镜 / 音轨 / 视频），分镜 Tab 内容不变 -->
     <el-splitter-panel v-model:size="mainSplit.sizes[0]" :min="240" collapsible>
       <el-tabs v-model="leftTab" tab-position="left" class="mrd-left-tabs">
         <el-tab-pane label="分镜" name="shots">
@@ -356,8 +487,8 @@ function onDeepseekSync(payload) {
             :selected-id="selected ? selected.id : ''"
             :display-mode="ws.widgets.display_mode"
             :frame-rate="ws.widgets.frame_rate"
-            :show-deepseek-import="isDeepseek"
-            :import-site-label="SITE_LABELS[importSite] || 'DeepSeek'"
+            :show-deepseek-import="canImport"
+            :import-site-label="importLabel"
             @select="id => (selectedId = id)"
             @change="ws.markDirty()"
             @add="addShot"
@@ -366,11 +497,16 @@ function onDeepseekSync(payload) {
             @apply-span="applySpanRange"
             @apply-segment="applySegmentRange"
             @remove-many="removeMany"
+            @convert-h3="convertManyH3"
             @deepseek-import="showDeepseekImport = true"
+            @excel-import="showExcelImport = true"
           />
         </el-tab-pane>
         <el-tab-pane label="音轨" name="audio" lazy>
           <AudioTrack />
+        </el-tab-pane>
+        <el-tab-pane label="视频" name="video" lazy>
+          <VideoTrackEditor />
         </el-tab-pane>
       </el-tabs>
     </el-splitter-panel>
@@ -419,8 +555,55 @@ function onDeepseekSync(payload) {
     </el-tabs>
   </el-drawer>
 
-  <!-- 网页分镜导入（DeepSeek / 豆包 / 千问代理模式可见入口） -->
-  <DeepseekImportDialog v-model="showDeepseekImport" @sync="onDeepseekSync" />
+  <!-- 分镜导入入口（阶段一选 LLM / 会话 / 正文；逐步导入在 Himo 聊天任务列表执行） -->
+  <DeepseekImportDialog v-model="showDeepseekImport" />
+
+  <!-- Excel 分镜导入（分镜 sheet + 可选主体 sheet；自动转 H3） -->
+  <ExcelImportDialog
+    v-model="showExcelImport"
+    mode="storyboard"
+    @imported="onExcelImported"
+  />
+
+  <!-- 多选批量转 H3 进度 -->
+  <el-dialog
+    v-model="h3Batch.visible"
+    title="批量转 H3 提示词"
+    width="520px"
+    :close-on-click-modal="false"
+    :before-close="closeH3Dialog"
+    append-to-body
+  >
+    <div class="mrd-h3-batch">
+      <div class="mrd-h3-batch-set">
+        <span class="mrd-h3-batch-label">LLM 设置</span>
+        <el-select v-model="h3Batch.mode" size="small" :disabled="h3Batch.started" style="width: 190px;">
+          <el-option label="跟随全局 LLM 设置" value="" />
+          <el-option v-for="m in LLM_MODES" :key="m.value" :label="m.label" :value="m.value" />
+        </el-select>
+        <span class="mrd-h3-batch-count">共 {{ h3Batch.total }} 镜</span>
+      </div>
+      <template v-if="h3Batch.started">
+        <div class="mrd-h3-batch-head">
+          <span>第 {{ h3Batch.done }}/{{ h3Batch.total }} 镜 · {{ h3Percent }}%</span>
+          <span>成功 {{ h3Batch.succeeded }} · 失败 {{ h3Batch.failed }}</span>
+        </div>
+        <el-progress :percentage="h3Percent" :stroke-width="8" :show-text="false" />
+        <div class="mrd-h3-batch-cur">{{ h3Batch.label }}</div>
+        <div v-if="h3Batch.logs.length" class="mrd-h3-batch-logs">
+          <div v-for="(line, i) in h3Batch.logs" :key="i" class="mrd-h3-batch-log">{{ line }}</div>
+        </div>
+      </template>
+      <div v-else class="mrd-h3-batch-tip">选择 LLM 设置后点击「确认」开始逐镜转换。</div>
+    </div>
+    <template #footer>
+      <el-button v-if="!h3Batch.started" @click="h3Batch.visible = false">取消</el-button>
+      <el-button v-if="!h3Batch.started" type="primary" @click="startConvertManyH3">确认</el-button>
+      <el-button v-if="h3Batch.started && h3Batch.busy" @click="h3Cancelled = true">取消</el-button>
+      <el-button v-if="h3Batch.started && !h3Batch.busy" type="primary" @click="h3Batch.visible = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
 </template>
 
 <style scoped>
@@ -528,6 +711,17 @@ function onDeepseekSync(payload) {
   min-height: 0;
   overflow: auto;
 }
+.mrd-h3-batch { display: flex; flex-direction: column; gap: 10px; }
+.mrd-h3-batch-set { display: flex; align-items: center; gap: 8px; }
+.mrd-h3-batch-label { font-size: 12px; color: #a9b1c3; white-space: nowrap; }
+.mrd-h3-batch-count { margin-left: auto; font-size: 11px; color: #6b7488; }
+.mrd-h3-batch-tip { padding: 10px 12px; background: #151821; border: 1px solid #2a3042; border-radius: 6px; font-size: 11.5px; color: #8b93a6; }
+.mrd-h3-batch-head { display: flex; justify-content: space-between; font-size: 12px; color: #c4b5fd; }
+.mrd-h3-batch-cur { font-size: 11.5px; color: #8b93a6; word-break: break-all; }
+.mrd-h3-batch-logs { max-height: 120px; overflow: auto; background: #10131b; border: 1px solid #222736; border-radius: 6px; padding: 6px 8px; }
+.mrd-h3-batch-log { font-size: 11px; color: #f59e0b; line-height: 1.6; word-break: break-all; }
+.mrd-h3-batch :deep(.el-progress-bar__outer) { background-color: #262c3d; }
+.mrd-h3-batch :deep(.el-progress-bar__inner) { background: linear-gradient(90deg, #6c5ce7, #4d6bfe); }
 
 @media (max-width: 1100px) {
   .mrd-open-right { display: inline-flex; margin-left: auto; }

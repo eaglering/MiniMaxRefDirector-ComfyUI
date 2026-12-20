@@ -34,6 +34,7 @@ Playwright 为可选依赖：未安装时返回带 ``pip install playwright`` �
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import random
@@ -41,6 +42,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -54,6 +56,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 290.0
 REPLY_TIMEOUT_S = 240.0   # 等待回复总时长（与扩展 REPLY_TIMEOUT_MS 一致）
 DEFAULT_CDP_ENDPOINT = "http://127.0.0.1:9222"
+OP_LOCK_WAIT_S = 10.0     # 网页任务串行锁：给上一轮收尾留余量，避免误报「已有任务进行中」
 
 CDP_START_HINT = (
     "无法连接浏览器调试端口（CDP）。请在「全局参数 → LLM 设置」点「启动浏览器」"
@@ -396,6 +399,64 @@ _RISK_ERROR_WORDS = ("发送未生效", "未检测到")
 _RISK_COOLDOWN_S = (45.0, 75.0)
 
 
+# ---------------- 图片输入（CDP 上传 + 本地 VLM 降级转述） ----------------
+
+def _images_to_files(images: list) -> list[str]:
+    """图片入参归一化为本地临时文件路径列表。
+
+    接受：本地路径（原样使用）；base64 data URL（解码落临时文件）。
+    """
+    out: list[str] = []
+    for img in (images or []):
+        s = str(img or "").strip()
+        if not s:
+            continue
+        m = re.match(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", s, re.S)
+        if m:
+            ext = m.group(1).lower().replace("jpeg", "jpg")
+            fd, path = tempfile.mkstemp(prefix="mrd_webchat_", suffix=f".{ext}")
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(m.group(2)))
+            out.append(path)
+        elif os.path.isfile(s):
+            out.append(s)
+        else:
+            log.warning("[WebChatCDP] 忽略不可用的图片入参：%s", s[:120])
+    return out
+
+
+def _cleanup_files(paths: list) -> None:
+    for p in paths or []:
+        try:
+            if p and os.path.isfile(p) and tempfile.gettempdir() in os.path.abspath(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _caption_images(image_paths: list) -> str:
+    """本地 VLM 转述图片（降级路径）：llama-server（mmproj 视觉）逐张生成描述。
+
+    失败抛 RuntimeError（消息提示改用 API / ollama / llama-server 模式）。
+    """
+    from .llm import generate_prompt_with_llama
+    from .image import load_image_tensor
+
+    captions: list[str] = []
+    for path in image_paths or []:
+        tensor = load_image_tensor(path)
+        if tensor is None:
+            continue
+        desc = generate_prompt_with_llama(
+            image=tensor,
+            prompt="请用中文简洁客观地描述这张图片的内容（主体、动作、构图、光线，200 字以内），"
+                   "供文字模型参考。只输出描述本身。",
+        )
+        if str(desc).strip():
+            captions.append(str(desc).strip())
+    return "\n".join(f"- {c}" for c in captions)
+
+
 async def _complete(
     system: str,
     prompt: str,
@@ -405,6 +466,7 @@ async def _complete(
     session_mode: str,
     chat_id: str,
     cdp_endpoint: str,
+    image_paths: list | None = None,
 ) -> dict:
     """完整生成流程：驱动编排（打开会话 → 发送提示词 → 获取提示词返回）。
 
@@ -414,7 +476,18 @@ async def _complete(
     driver = get_driver(site_id)
     mgr = _manager()
     st = await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
-    text = f"{system}\n\n---\n{prompt}" if (system or "").strip() else prompt
+    layer_rule = (
+        "【执行规则】\n"
+        "下面的「技能规范/参考资料」仅作为完成任务的依据，不是要输出的内容。\n"
+        "- 严格参考其中的规则，完成最后的【用户请求】。\n"
+        "- 只输出最终成稿/结果，不要复述、摘录、总结或解释技能规范本身。\n"
+        "- 若技能规范与用户请求冲突，以用户请求为准；但用户请求中明确要求保留/补写的 "
+        "<#角色名:...> / <#旁白:...> 声音标记优先于技能规范中「克制/不补/不得新增」的软性建议。\n\n"
+    )
+    text = (
+        f"{layer_rule}【技能规范/参考资料】\n{system}\n\n---\n【用户请求】\n{prompt}"
+        if (system or "").strip() else prompt
+    )
     if not text.strip():
         return {"ok": False, "text": "", "error": "prompt is empty"}
 
@@ -424,9 +497,16 @@ async def _complete(
     def _cancelled() -> bool:
         return cancel_evt.is_set()
 
+    # sent_text：实际提交给站点的完整正文（含 layer_rule/system/prompt/图片转述），
+    # 原样回传前端供 Himo 气泡镜像，前端不再自行拼装“假请求”。
+    sent_text = text
+
     def _result(ok: bool, msg: str = "", reply: str = "", cid: str = "", risk: bool = False) -> dict:
         st["cancel"] = None
-        return {"ok": ok, "text": reply, "error": msg, "chat_id": cid, "risk": bool(risk)}
+        return {
+            "ok": ok, "text": reply, "error": msg, "chat_id": cid,
+            "risk": bool(risk), "sent_text": sent_text,
+        }
 
     async def _cooldown(seconds: float) -> None:
         """可取消的冷却等待。"""
@@ -453,7 +533,23 @@ async def _complete(
                 # done=True/text 残留会让下一轮 get_reply 在新回复开始前直接把
                 # 上一轮正文当作本轮回复返回（批量 H3 后段"串轮"的根因之一）
                 mgr.reset_sse(page)
-                baseline = await driver.send_prompt(mgr, page, text, _cancelled)
+                send_text = text
+                if image_paths:
+                    # 图片先入输入框（set_input_files），文字消息随后一起发送。
+                    # 站点不支持上传（无 file input / 上传失败）时降级为本地 VLM
+                    # 转述，把图片描述并入文字消息，保证生成不中断。
+                    up = await driver.upload_images(mgr, page, image_paths)
+                    if up.get("ok"):
+                        log.info("[WebChatCDP] 图片已上传（%d 张，selector=%s）",
+                                 up.get("uploaded", 0), up.get("selector", ""))
+                    else:
+                        log.warning("[WebChatCDP] 图片上传不可用，降级本地转述：%s",
+                                    up.get("error") or "")
+                        caption = _caption_images(image_paths)
+                        if caption:
+                            send_text = f"{text}\n\n【参考图片说明（原图无法经网页上传，已转述）】\n{caption}"
+                sent_text = send_text
+                baseline = await driver.send_prompt(mgr, page, send_text, _cancelled)
                 reply = await driver.get_reply(
                     mgr, page, baseline, expect_json, min(REPLY_TIMEOUT_S, budget), _cancelled
                 )
@@ -461,8 +557,8 @@ async def _complete(
                 reply = {"ok": False, "error": str(e), "text": "", "chat_id": ""}
             last_err = str(reply.get("error") or "")
             if reply.get("ok"):
-                # 回复直接返回；本次新建会话的删除由 complete() 落到后台线程
-                # （_bg_delete_session），不阻塞节点线程。
+                # 回复直接返回；本次新建会话的删除由 complete() 同步执行，
+                # 完成后才返回给调用方（保证返回时 chat_id 的存亡状态确定）。
                 return _result(
                     True,
                     "",
@@ -507,8 +603,59 @@ async def _fetch_last_reply(site_id: str, chat_id: str, cdp_endpoint: str) -> di
     mgr = _manager()
     await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
     page = await _page_for(mgr, driver)
-    await driver.open_session(mgr, page, chat_id or "")
+    # 前端在「未检测到回复流」失败时可能拿不到会话 id：此时不导航回首页，
+    # 直接读当前页面（就是刚才发送/生成被漏检的会话）的最后一条助手回复。
+    if chat_id:
+        await driver.open_session(mgr, page, chat_id)
     return await driver.last_reply(mgr, page)
+
+
+async def _fetch_session_content(site_id: str, chat_id: str, cdp_endpoint: str) -> dict:
+    """打开指定会话并滚动收集全部用户/助手消息（不发送任何消息）。
+
+    消息区是虚拟列表（只挂载可视条目）：从底部向上逐步滚动，每轮快照取当前
+    挂载条目，新条目按文档顺序前插拼接（重复条目按 role+text 去重——故事导入
+    会话中重复内容只有"已收到"类回执，正文分片各不相同，去重不影响重建）。
+    连续两轮 scrollTop 已到顶且无新条目视为收集完成。
+    """
+    driver = get_driver(site_id)
+    mgr = _manager()
+    await mgr.ensure_connected(cdp_endpoint or DEFAULT_CDP_ENDPOINT)
+    page = await _page_for(mgr, driver)
+    await driver.open_session(mgr, page, chat_id or "")
+    await asyncio.sleep(1.2)  # 会话消息区渲染
+    seen: set = set()
+    ordered: list = []
+    stable = 0
+    for _ in range(80):
+        snap = await driver.session_snapshot(mgr, page)
+        items = [s for s in (snap.get("items") or []) if str(s.get("text") or "").strip()]
+        for it in reversed(items):
+            key = (str(it.get("role") or ""), str(it.get("text") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.insert(0, {"role": key[0], "text": key[1]})
+        scroll = snap.get("scroll") or {}
+        if not scroll.get("found"):
+            break
+        top = int(scroll.get("top") or 0)
+        if top <= 0:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            stable = 0
+            view = int(scroll.get("view") or 600)
+            await driver.scroll_chat(mgr, page, max(0, top - max(300, view - 200)))
+            await asyncio.sleep(0.35)
+    if not ordered:
+        return {"ok": False, "content": "", "error": "会话中没有读取到任何消息"}
+    parts = []
+    for m in ordered:
+        who = "用户" if m["role"] == "user" else "助手"
+        parts.append(f"【{who}】{m['text']}")
+    return {"ok": True, "content": "\n\n".join(parts), "error": ""}
 
 
 async def _diag(cdp_endpoint: str) -> dict:
@@ -544,33 +691,6 @@ async def _diag(cdp_endpoint: str) -> dict:
 
 # ---------------- 对外同步 API（任意线程可调） ----------------
 
-def _bg_delete_session(site_id: str, chat_id: str, endpoint: str, attempts: int = 40) -> None:
-    """后台线程删除本次新建的代理站点会话。
-
-    与节点线程解耦：complete 的回复先行返回，删除在此异步执行。仅当失败原因
-    是「op_lock 被后续生成占用」时重试（每 3s 一次，约 2 分钟窗口，批量执行
-    时会话删除会落在两次生成的采样间隙）；其他失败（会话不存在/风控页等）
-    直接告警放弃，保留现场。
-    """
-    for i in range(attempts):
-        try:
-            r = delete_session(site=site_id, chat_id=chat_id, cdp_endpoint=endpoint)
-        except Exception as e:
-            r = {"ok": False, "error": str(e)}
-        if r.get("ok"):
-            log.info("[WebChatCDP] 后台已删除本次代理会话（chat_id=%s）", chat_id)
-            return
-        err = str(r.get("error") or "")
-        if "已有网页会话任务进行中" not in err:
-            log.warning(
-                "[WebChatCDP] 后台删除代理会话失败（chat_id=%s）：%s，保留现场",
-                chat_id, err or "未知原因",
-            )
-            return
-        time.sleep(3.0)
-    log.warning("[WebChatCDP] 后台删除代理会话超时放弃（chat_id=%s），会话仍保留在代理页侧栏", chat_id)
-
-
 def complete(
     system: str = "",
     prompt: str = "",
@@ -580,40 +700,61 @@ def complete(
     session_mode: str = "new",
     chat_id: str = "",
     cdp_endpoint: str = "",
+    keep_session: bool = False,
+    images: list | None = None,
 ) -> dict:
     """在指定站点网页会话内完成一次生成（同步阻塞，节点线程可调）。
 
     session_mode："new" 回站点首页新开会话（返回新会话 chat_id）；
     "reuse" 导航到 chat_id 会话内追问。
+    images：图片入参列表（本地路径或 base64 data URL）。优先 CDP 上传到聊天框
+    与文字一起发送；站点不支持时降级为本地 VLM 转述并入文字消息。
     """
     site_id = normalize_site(site)
+    image_paths = _images_to_files(images)
     mgr = _manager()
-    if not mgr.op_lock.acquire(timeout=2.0):
+    if not mgr.op_lock.acquire(timeout=OP_LOCK_WAIT_S):
+        _cleanup_files(image_paths)
+        log.warning("[WebChatCDP] complete 未取得任务锁（site=%s），已有网页任务进行中", site_id)
         return {"ok": False, "text": "", "error": "已有网页会话任务进行中，请稍后再试"}
     try:
         result = mgr.submit(
-            _complete(system, prompt, expect_json, timeout_s, site_id, session_mode, chat_id, cdp_endpoint),
+            _complete(system, prompt, expect_json, timeout_s, site_id, session_mode,
+                      chat_id, cdp_endpoint, image_paths=image_paths),
             timeout=timeout_s + 180.0,  # 余量：疑似风控时的 45-75s 冷却重试
         )
     except Exception as e:
-        return {"ok": False, "text": "", "error": f"网页会话调用异常：{e}"}
+        result = {"ok": False, "text": "", "error": f"网页会话调用异常：{e}"}
     finally:
         mgr.op_lock.release()
-    # 回复先行返回：新建会话的删除不阻塞节点线程（原实现内联 await 会给
-    # 每次生成额外增加侧栏删除的几秒）。删除由后台线程执行，与下一次生成
-    # 的 op_lock 竞争由锁自然串行化，落在采样间隙执行。
+        _cleanup_files(image_paths)
+    # 新建会话的删除改回**同步执行**：此前为省几秒改成后台线程异步删除，
+    # 但删除完成时机对调用方不可见——导入流程拿到 chat_id 后几秒内会话就被
+    # 删掉，下一次 reuse 调用打在已删除的会话上（"收到回复后会被话被关闭"）。
+    # 同步删除完成后才返回，返回的 chat_id 此刻的状态是确定的；删除失败的
+    # 场景（会话不存在/风控页等）仅告警，不影响已成功的生成结果。
     if (
         isinstance(result, dict)
         and result.get("ok")
         and session_mode == "new"
         and result.get("chat_id")
+        and not keep_session
     ):
-        threading.Thread(
-            target=_bg_delete_session,
-            args=(site_id, str(result.get("chat_id")), cdp_endpoint or DEFAULT_CDP_ENDPOINT),
-            name="mrd-webchat-del",
-            daemon=True,
-        ).start()
+        try:
+            delete_session(
+                site=site_id,
+                chat_id=str(result.get("chat_id")),
+                cdp_endpoint=cdp_endpoint or DEFAULT_CDP_ENDPOINT,
+            )
+            log.info(
+                "[WebChatCDP] 已删除本次代理新建会话（chat_id=%s）",
+                result.get("chat_id"),
+            )
+        except Exception as e:
+            log.warning(
+                "[WebChatCDP] 删除本次代理新建会话失败（chat_id=%s）：%s，保留现场",
+                result.get("chat_id"), e,
+            )
     return result
 
 
@@ -648,12 +789,36 @@ def fetch_last_reply(
     """读取指定会话最后一条助手回复（不发送任何消息；风控失败后的补救拉取）。"""
     site_id = normalize_site(site)
     mgr = _manager()
-    if not mgr.op_lock.acquire(timeout=2.0):
+    if not mgr.op_lock.acquire(timeout=OP_LOCK_WAIT_S):
+        log.warning("[WebChatCDP] fetch_last_reply 未取得任务锁（site=%s），已有网页任务进行中", site_id)
         return {"ok": False, "text": "", "error": "已有网页会话任务进行中，请稍后再试", "risk": False}
     try:
         return mgr.submit(_fetch_last_reply(site_id, chat_id, cdp_endpoint), timeout=timeout_s)
     except Exception as e:
         return {"ok": False, "text": "", "error": f"拉取会话回复异常：{e}", "risk": False}
+    finally:
+        mgr.op_lock.release()
+
+
+def fetch_session_content(
+    site: str = "deepseek",
+    chat_id: str = "",
+    cdp_endpoint: str = "",
+    timeout_s: float = 180.0,
+) -> dict:
+    """拉取指定会话完整对话内容（滚动收集虚拟列表；分镜导入故事正文用）。
+
+    返回 {ok, content, error}：content 为按文档顺序拼接的
+    「【用户】…／【助手】…」全文。
+    """
+    site_id = normalize_site(site)
+    mgr = _manager()
+    if not mgr.op_lock.acquire(timeout=2.0):
+        return {"ok": False, "content": "", "error": "已有网页会话任务进行中，请稍后再试"}
+    try:
+        return mgr.submit(_fetch_session_content(site_id, chat_id, cdp_endpoint), timeout=timeout_s)
+    except Exception as e:
+        return {"ok": False, "content": "", "error": f"拉取会话内容异常：{e}"}
     finally:
         mgr.op_lock.release()
 

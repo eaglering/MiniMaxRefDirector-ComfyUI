@@ -1,3 +1,5 @@
+import atexit
+
 from . import server  # registers /minimax_ref/api routes
 from . import spa_server  # registers /minimax_ref/api/spa/* routes
 
@@ -83,5 +85,22 @@ try:
     _deepseek_bridge.register_routes()
 except Exception:
     pass
+
+@atexit.register
+def _stop_all_local_llm_services():
+    """ComfyUI 退出/重启时主动关闭本插件启动过的全部本地 LLM 服务。
+
+    仅关闭登记在 service_pids.json 中的实例（llama-server / strata / ollama），
+    外部手动运行的服务不受影响。
+    """
+    try:
+        # 直接按注册表 PID 回收，不取 _LLM_INFER_LOCK——退出时若有推理在跑，
+        # 等锁可能永远阻塞，导致进程无法正常结束。taskkill /T 会回收派生子进程。
+        from .lib.service_registry import stop_all
+
+        stop_all()
+    except Exception:
+        pass
+
 
 __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS', 'WEB_DIRECTORY']

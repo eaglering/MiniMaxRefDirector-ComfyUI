@@ -5,11 +5,12 @@ import logging
 import re
 import threading
 import time
-from comfy_api.latest import io
+from comfy_api.latest import io, InputImpl
 
 from .lib.audio import fill_audio_gaps
 from .lib.image import calc_resolution
 from .lib.prompt import build_h3_prompt, _translate_text_to_en
+from .lib.video import video_clips_for_range, concat_video_clips
 from .lib.skill_notes import glossary_for_text
 
 GuideData = io.Custom("GUIDE_DATA")
@@ -114,9 +115,10 @@ def _resolve_vlm_opts(opts: dict) -> dict:
     if not spa_mode:
         return merged
     mode = str(merged.get("vlm_mode") or "").strip()
-    node_usable = mode in ("llama-cpp", "llama-server", "llama-cpp-server") and bool(
-        merged.get("gguf_path")
-    )
+    node_usable = (
+        mode in ("llama-cpp", "llama-server", "llama-cpp-server")
+        and bool(merged.get("gguf_path"))
+    ) or mode == "strata"  # strata：模型由 strata 引擎管理，无需 gguf_path
     if not node_usable:
         # 节点未配置可用模式（空 / 残留网页桥接旧默认且无任何模型配置）：
         # 全局 spa_llm 优先，节点非空字段作补充（如 seed）
@@ -175,6 +177,7 @@ def _translate_cache_key(prompt: str, opts: dict) -> str:
         str(opts.get("vlm_mode") or ""),
         str(opts.get("provider") or ""),
         str(opts.get("ollama_model") or ""),
+        str(opts.get("strata_model") or ""),
         str(opts.get("gguf_path") or ""),
     ])
     return hashlib.md5(identity.encode("utf-8")).hexdigest()
@@ -326,6 +329,10 @@ def director_outputs():
             tooltip="完整音频：由补齐后的 audioSegments 合成为覆盖 [start,end) "
                     "的整轨波形（含空白段静音）。无音轨/全部静音时为 None。",
         ),
+        io.Video.Output(
+            display_name="master_video",
+            tooltip="完整视频：按分镜顺序拼接有效视频轨片段；无视频块的分镜跳过。",
+        ),
     ]
 
 
@@ -383,6 +390,11 @@ class MiniMaxRefDirector(io.ComfyNode):
 
         audio_segments = tdata.get("audioSegments", None) if tdata.get("audioTrackEnabled", False) else None
         audio_segments = fill_audio_gaps(audio_segments, range_start, range_end)
+        video_segments = tdata.get("videoSegments", None) if tdata.get("videoTrackEnabled", False) else None
+        if not isinstance(video_segments, list):
+            video_segments = []
+        out_w, out_h = calc_resolution(outpu_resolution, million_pixels)
+        all_video_clips: list[dict] = []
 
         # --- Build timeline_data array for guide_data ---
         guide_timeline = []
@@ -413,6 +425,10 @@ class MiniMaxRefDirector(io.ComfyNode):
             if dur <= 0:
                 continue
             seg_audio = fill_audio_gaps(audio_segments, seg_start_frames, seg_end_frames)
+            seg_video_clips = video_clips_for_range(
+                video_segments, seg_start_frames, seg_end_frames, out_w, out_h, frame_rate)
+            seg_videos = [clip["path"] for clip in seg_video_clips]
+            all_video_clips.extend(seg_video_clips)
             h3_prompt_json = seg.get("h3PromptJson", "")
             prev_seg = timeline_segments[i - 1] if i - 1 >= 0 else None
             next_seg = timeline_segments[i + 1] if i + 1 < timeline_data_len else None
@@ -450,7 +466,7 @@ class MiniMaxRefDirector(io.ComfyNode):
             prompt_res = build_h3_prompt(global_prompt=global_prompt, subject_data=seg_subject_data, 
                                          prompt_json=h3_prompt_json, previous_timeline_segment=prev_seg,
                                          timeline_segment=seg, next_timeline_segment=next_seg, seg_audio=seg_audio,
-                                         frame_rate=frame_rate)
+                                         frame_rate=frame_rate, seg_videos=seg_videos)
             # 非英文（含中文，且非仅出现在对白/主体标签中）的段提示词翻译为英文。
             if _needs_translate(prompt_res["prompt"]):
                 log.info(
@@ -470,6 +486,7 @@ class MiniMaxRefDirector(io.ComfyNode):
                 "videos": prompt_res["videos"],
                 "prevImageFile": prompt_res["prevImageFile"],
                 "prevType": prompt_res["prevType"],
+                "prevSource": prompt_res.get("prevSource", ""),
                 "durationFrames": dur,
                 "startFrames": seg_start_frames,
                 "type": seg.get("type", "text"),
@@ -486,9 +503,6 @@ class MiniMaxRefDirector(io.ComfyNode):
 
         if segment_count == 0:
             raise ValueError("[MiniMaxRefDirector] No valid segments found in timeline_data.")
-
-        # --- Resolve output resolution ---
-        out_w, out_h = calc_resolution(outpu_resolution, million_pixels)
 
         # --- Assemble guide_data ---
         # 附带 Director 自身节点 id：Guide 节点执行时可借此把进度/素材通知关联回
@@ -511,6 +525,7 @@ class MiniMaxRefDirector(io.ComfyNode):
             "subject_data": subject,
             "timeline_data": guide_timeline,
             "audio_segments": audio_segments,
+            "video_segments": video_segments,
             "_director_node_id": director_node_id,
         }
 
@@ -554,17 +569,32 @@ class MiniMaxRefDirector(io.ComfyNode):
                         "[MiniMaxRefDirector] failed to record master_audio",
                         exc_info=True)
 
+        master_video = None
+        if all_video_clips:
+            try:
+                master_video_path = concat_video_clips(all_video_clips, out_w, out_h, frame_rate)
+                if master_video_path:
+                    master_video = InputImpl.VideoFromFile(master_video_path)
+            except Exception:
+                log.warning(
+                    "[MiniMaxRefDirector] failed to concat master_video, "
+                    "outputting none", exc_info=True)
+                master_video = None
+
         log.info(
             f"[MiniMaxRefDirector] {segment_count} segments | timeline: {timeline_data} | "
             f"start_second: {start_second} | end_second: {end_second} | duration_seconds: {duration_seconds} | "
             f"start_frane: {start_frame} | end_frame: {end_frame} | duration_frames: {duration_frames} | "
             f"{out_w}×{out_h} ({outpu_resolution}, {million_pixels}MP) | "
             f"{len(subject)} subjects | {global_prompt} | audio_segments: {len(audio_segments)} | "
+            f"video_segments: {len(video_segments)} | video_clips: {len(all_video_clips)} | "
             f"master_audio: "
-            f"{'ok' if master_audio is not None else 'none'}"
+            f"{'ok' if master_audio is not None else 'none'} | "
+            f"master_video: "
+            f"{'ok' if master_video is not None else 'none'}"
         )
 
-        result = io.NodeOutput(guide_data, segment_count + 1, frame_rate, master_audio)
+        result = io.NodeOutput(guide_data, segment_count + 1, frame_rate, master_audio, master_video)
         return result
 
 

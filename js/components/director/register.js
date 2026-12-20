@@ -221,7 +221,7 @@ export function registerNode(TimelineEditor) {
               resize_method: "maintain aspect ratio",
               divisible_by: 32,
               img_compression: 18,
-              guide_strength: "",
+              guide_strength: 22,
               local_prompts: "",
               segment_lengths: "",
               timeline_data: "{}",

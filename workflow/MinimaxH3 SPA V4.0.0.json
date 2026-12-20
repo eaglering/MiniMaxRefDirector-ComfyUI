@@ -46,6 +46,11 @@
           "name": "master_audio",
           "type": "AUDIO",
           "links": null
+        },
+        {
+          "name": "master_video",
+          "type": "VIDEO",
+          "links": null
         }
       ],
       "properties": {
@@ -162,6 +167,11 @@
         {
           "name": "master_audio",
           "type": "AUDIO",
+          "links": null
+        },
+        {
+          "name": "master_video",
+          "type": "VIDEO",
           "links": null
         }
       ],

@@ -161,10 +161,94 @@ export class APIConfigManager {
         renderPanel();
       };
       tabs.appendChild(lsTab);
+      // strata 进程配置页（SPA 的 strata 模式从这里取路径/端口/附加参数）
+      const stTab = document.createElement("button");
+      stTab.textContent = "strata";
+      stTab.type = "button";
+      stTab.style.padding = "6px 12px";
+      stTab.style.cursor = "pointer";
+      stTab.style.border = "1px solid #555";
+      stTab.style.borderRadius = "4px";
+      const stIdx = this.config.services.length + 1;
+      stTab.style.background = this.activeIdx === stIdx ? "#3a86ff" : "#2a2a2a";
+      stTab.style.color = this.activeIdx === stIdx ? "#fff" : "#ddd";
+      stTab.onclick = () => {
+        this.activeIdx = stIdx;
+        refreshTabs();
+        renderPanel();
+      };
+      tabs.appendChild(stTab);
+      // ollama 进程配置页（可执行文件路径 + 端口，按需拉起 ollama serve）
+      const omTab = document.createElement("button");
+      omTab.textContent = "ollama";
+      omTab.type = "button";
+      omTab.style.padding = "6px 12px";
+      omTab.style.cursor = "pointer";
+      omTab.style.border = "1px solid #555";
+      omTab.style.borderRadius = "4px";
+      const omIdx = this.config.services.length + 2;
+      omTab.style.background = this.activeIdx === omIdx ? "#3a86ff" : "#2a2a2a";
+      omTab.style.color = this.activeIdx === omIdx ? "#fff" : "#ddd";
+      omTab.onclick = () => {
+        this.activeIdx = omIdx;
+        refreshTabs();
+        renderPanel();
+      };
+      tabs.appendChild(omTab);
     };
 
     const renderPanel = () => {
       panel.innerHTML = "";
+      // ollama 配置页：可执行文件路径 + 端口（按需拉起 ollama serve）
+      if (this.activeIdx === this.config.services.length + 2) {
+        const om = this.config.ollama || (this.config.ollama = { path: "", port: 11434 });
+        panel.appendChild(
+          this._row(
+            "ollama.exe 路径",
+            this._input(om.path, (v) => (om.path = v.trim()), false, "text",
+              "如 D:\\Program Files\\Ollama\\ollama.exe（外部运行 Ollama App 可留空）")
+          )
+        );
+        panel.appendChild(
+          this._row("端口", this._input(om.port, (v) => (om.port = parseInt(v, 10) || 11434)))
+        );
+        const help = document.createElement("div");
+        help.style.marginTop = "12px";
+        help.style.fontSize = "12px";
+        help.style.color = "#aaa";
+        help.textContent =
+          "Ollama 本地服务：himo / 生成任务使用 ollama 模式但未运行时，会按此路径与端口" +
+          "自动拉起 ollama serve（定时轮询 /api/tags 直到就绪，无硬超时），启动后记录 PID，" +
+          "工作流采样前与 ComfyUI 退出时自动关闭。外部已运行的 Ollama App 无需配置路径，插件直接复用。";
+        panel.appendChild(help);
+        return;
+      }
+      // strata 配置页：只维护启动入口与端口，启动参数统一在 SPA LLM 设置里选择
+      if (this.activeIdx === this.config.services.length + 1) {
+        const st = this.config.strata || (this.config.strata = { path: "", port: 8080 });
+        panel.appendChild(
+          this._row(
+            "可执行文件 / 启动脚本路径",
+            this._input(st.path, (v) => (st.path = v.trim()), false, "text",
+              "如 D:\\Program Files\\strata\\bin\\strata.cmd（外部运行 Strata App 时可留空）")
+          )
+        );
+        panel.appendChild(
+          this._row("端口", this._input(st.port, (v) => (st.port = parseInt(v, 10) || 8080)))
+        );
+        const help = document.createElement("div");
+        help.style.marginTop = "12px";
+        help.style.fontSize = "12px";
+        help.style.color = "#aaa";
+        help.textContent =
+          "Strata 本地推理引擎（Niko1221/Strata，OpenAI 兼容 API，默认端口 8080），下载地址：" +
+          "https://github.com/Niko1221/Strata。" +
+          "这里只填写启动脚本路径与端口；模型文件、上下文、KV、并发等参数全部在 " +
+          "SPA「全局参数 → LLM 设置 → Strata」中用下拉框选择，运行时由代码自动生成 launch 命令。" +
+          "Strata 已在外部运行时无需配置路径，插件直接复用该服务。";
+        panel.appendChild(help);
+        return;
+      }
       // llama-server 配置页：可执行文件路径 + 端口（SPA llama-server 模式共用）
       if (this.activeIdx >= this.config.services.length) {
         const ls = this.config.llama_server || (this.config.llama_server = { path: "", port: 8321 });
@@ -185,8 +269,9 @@ export class APIConfigManager {
         help.textContent =
           "llama.cpp 官方发布的 llama-server 二进制（CUDA 版自动走 GPU），下载地址：" +
           "https://github.com/ggml-org/llama.cpp/releases。" +
-          "SPA「全局参数 → LLM 设置」选择 llama-server 模式时自动使用这里的路径与端口，" +
-          "GGUF / mmproj 模型文件仍在 SPA 内选择。修改端口后需重启 llama-server 生效。";
+          "SPA「全局参数 → LLM 设置」选择 llama-server 模式时自动使用这里的路径与端口；" +
+          "GGUF / mmproj、上下文、GPU 层数、线程数全部在 SPA 内用下拉框选择。" +
+          "修改端口后需重启 llama-server 生效。";
         panel.appendChild(help);
         return;
       }

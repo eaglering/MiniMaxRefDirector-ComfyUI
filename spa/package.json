@@ -11,11 +11,13 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.15",
     "@element-plus/icons-vue": "^2.3.1",
+    "@tanstack/vue-virtual": "^3.14.1",
     "element-plus": "^2.9.3",
     "marked": "^15.0.12",
     "pinia": "^2.3.1",
     "vue": "^3.5.13",
-    "vue-router": "^4.5.0"
+    "vue-router": "^4.5.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.3",

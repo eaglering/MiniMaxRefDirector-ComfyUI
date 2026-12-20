@@ -14,6 +14,8 @@ from .llm import (
     generate_prompt_with_deepseek_proxy,
     generate_prompt_with_llama,
     generate_prompt_with_ollama,
+    generate_prompt_with_strata,
+    normalize_max_tokens,
 )
 from .path import resolve_input_path
 from .skill_notes import render_skill_notes
@@ -96,9 +98,8 @@ def image_analysis(gguf_path: str, mmproj_path: str, prompt: str,
 
 # ── H3 skills 模板 ──────────────────────────────────────────────
 # 模板统一放在 resources/skill_flows/h3-prompt-builder/（历史位于 prompt/，已整合）：
-#   prompt.md                       主模板（骨架 + 规则 + 占位符）
-#   h3-writing-guide.md             四字段写作指南（注入 {{skills_guide}}，中英通用；
-#                                   输出语言由 lang_note 控制，不再分中英两份）
+#   prompt.md                       历史旧导演台主模板（depreciate；已内置四字段写作指南）
+#   h3-writing-guide.md             原独立写作指南（正文已并入 prompt.md，保留文件兼容旧调用）
 #   prompt_translate_to_en.md       中→英翻译 skill（_translate_h3_prompt_to_en 加载）
 #   minimaxh3_official_ref2v_prompt_writing.txt  官方原版六段式指南（存档，运行时不读取）
 _H3_SKILLS_DIR = os.path.join(
@@ -120,10 +121,9 @@ _AUDIO_RELATION_TEXT = {
 # 技能定义在 SQLite（类别 render_mode 决定注入方式）；指令块渲染只有一份实现，
 # 服务端三种模式与三种网页桥接共用，本文件不再内置任何类别专用规则。
 def _load_h3_skills_template(lang: str = "en") -> str:
-    """加载四字段写作指南（注入主模板 {{skills_guide}} 占位符）。
+    """加载四字段写作指南（兼容旧调用；历史主模板已内置该指南）。
 
-    中英共用一份（h3-writing-guide）：输出语言由主模板 lang_note 强制，
-    保留 lang 参数仅为兼容旧调用签名；DB 优先（技能文档面板可编辑）。
+    网页通道统一使用 h3-writing-guide 技能文档；本函数仅为旧服务端路径保留。
     """
     return _load_skill_doc("h3-writing-guide", _H3_SKILLS_TEMPLATE_PATH)
 
@@ -131,7 +131,7 @@ def _load_h3_skills_template(lang: str = "en") -> str:
 def _build_h3_prompt(skills: str, prompt: str, has_image: bool, duration_seconds: float = 0, lang: str = "en", skill_notes: str = "") -> str:
     """用通用模板（resources/skill_flows/h3-prompt-builder/prompt.md）组装 H3 生成提示词。
 
-    - skills：四字段写作指南（resources/skill_flows/h3-prompt-builder/h3-writing-guide.md）
+    - skills：兼容参数；历史主模板已内置写作指南，传值仅作兜底
     - skill_notes：分镜技能注入块（lib/skill_notes.py 按 DB 类别 render_mode 渲染；
       服务端与桥接共用同一份）
     - 模板与注入块均不申明触发词写法：camera motion 等触发词由用户写在全局提示词中
@@ -261,6 +261,8 @@ _H3_DEFAULT_OPTIONS: dict = {
     "api_key": "",            # vlm_mode="api" 时的 key 覆盖
     "ollama_model": "",       # vlm_mode="ollama" 时的模型名（空则回落 API 管理器 / "llava"）
     "ollama_base_url": "",    # vlm_mode="ollama" 时的端点（空则默认 http://localhost:11434/api/chat）
+    "strata_model": "",       # vlm_mode="strata" 时的模型名（空则用 /v1/models 探测值 / "default"）
+    "max_tokens": 4096,       # 单次输出上限
 }
 
 
@@ -377,6 +379,12 @@ def _translate_text_to_en(text: str, vlm_mode: str, options: dict, seed: int, gl
                 api_key=options.get("api_key", "ollama"),
                 seed=seed,
             )
+        elif vlm_mode == "strata":
+            generated = generate_prompt_with_strata(
+                image=None, prompt=full_prompt,
+                model=options.get("strata_model", ""),
+                seed=seed,
+            )
         elif _proxy_site(vlm_mode):
             generated = generate_prompt_with_deepseek_proxy(
                 prompt=full_prompt, seed=seed, site=_proxy_site(vlm_mode),
@@ -446,6 +454,12 @@ def _translate_h3_prompt_to_en(json_data: dict, vlm_mode: str, options: dict, se
                 model=options.get("ollama_model", ""),
                 base_url=options.get("ollama_base_url", ""),
                 api_key=options.get("api_key", "ollama"),
+                seed=seed,
+            )
+        elif vlm_mode == "strata":
+            generate_text = generate_prompt_with_strata(
+                image=None, prompt=full_prompt,
+                model=options.get("strata_model", ""),
                 seed=seed,
             )
         elif _proxy_site(vlm_mode):
@@ -568,6 +582,13 @@ def generate_h3_prompt(prompt: str="", image_path: str="", seed: int=42, vlm_mod
             seed=seed,
         )
         json_data = parse_generated_json(generate_text)
+    elif vlm_mode == "strata":
+        generate_text = generate_prompt_with_strata(
+            image=image, prompt=full_prompt,
+            model=opts.get("strata_model", ""),
+            seed=seed,
+        )
+        json_data = parse_generated_json(generate_text)
     elif _proxy_site(vlm_mode):
         if image is not None:
             raise ValueError(
@@ -587,27 +608,42 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
                   vlm_mode: str = "llama-cpp", options: dict | None = None) -> str:
     """纯文本生成（技能文档「生成提示词」等场景；与 H3 四字段 JSON 约束解耦）。
 
-    - system：技能文档内容（md 全文，作为指令前置）；prompt：渲染后的用户描述。
-      两者以分隔线拼接后作为完整提示词送入模型。
+    - system：技能文档/参考资料，只作为执行依据，不直接输出；prompt：用户请求。
+      两段显式分区并加执行规则，避免模型把技能文档当成结果复述。
     - vlm_mode：api / ollama / llama-cpp（外部 llama-server）/ *-proxy 网页会话，
       复用 generate_prompt_with_* 的超时与错误语义；返回原始文本，解析交给调用方。
     """
     opts = {**_H3_DEFAULT_OPTIONS, **(options or {})}
+    max_tokens = normalize_max_tokens(opts.get("max_tokens"))
     image = load_image_tensor(image_path) if image_path else None
     system = str(system or "").strip()
     body = str(prompt or "").strip()
     if not body:
         raise ValueError("prompt is empty")
-    full_prompt = f"{system}\n\n---\n\n{body}" if system else body
+    if system:
+        full_prompt = (
+            "【执行规则】\n"
+            "下面的「参考资料/技能规范」仅作为完成任务的依据，不是要输出的内容。\n"
+            "- 严格参考其中的规则，完成最后的【用户请求】。\n"
+            "- 只输出最终成稿/结果，不要复述、摘录、总结或解释参考资料本身。\n"
+            "- 若参考资料与用户当前要求冲突，以用户当前要求为准。\n"
+            "Use the reference only as instructions/context. Output the final answer only; "
+            "do NOT quote, summarize or explain the reference itself.\n\n"
+            f"【参考资料/技能规范】\n{system}\n\n"
+            "---\n\n"
+            f"【用户请求】\n{body}"
+        )
+    else:
+        full_prompt = body
     if vlm_mode == "api":
         return generate_prompt_with_api(
             image=image, prompt=full_prompt, provider=opts.get("provider", "GLM"),
-            api_key=opts.get("api_key", ""), seed=seed,
+            api_key=opts.get("api_key", ""), seed=seed, max_tokens=max_tokens,
         )
     if vlm_mode == "llama-cpp":
         return generate_prompt_with_llama(
             image=image, prompt=full_prompt, gguf_path=opts["gguf_path"],
-            mmproj_path=opts["mmproj_path"], seed=seed,
+            mmproj_path=opts["mmproj_path"], seed=seed, max_tokens=max_tokens,
         )
     if vlm_mode == "ollama":
         return generate_prompt_with_ollama(
@@ -615,7 +651,13 @@ def generate_text(prompt: str = "", system: str = "", image_path: str = "", seed
             model=opts.get("ollama_model", ""),
             base_url=opts.get("ollama_base_url", ""),
             api_key=opts.get("api_key", "ollama"),
-            seed=seed,
+            seed=seed, max_tokens=max_tokens,
+        )
+    if vlm_mode == "strata":
+        return generate_prompt_with_strata(
+            image=image, prompt=full_prompt,
+            model=opts.get("strata_model", ""),
+            seed=seed, max_tokens=max_tokens,
         )
     if _proxy_site(vlm_mode):
         if image is not None:
@@ -1076,9 +1118,15 @@ def build_h3_prompt(
     next_timeline_segment: dict|None = None,
     seg_audio: list[dict] = [],
     frame_rate: float = 24,
+    seg_videos: list[str] = [],
 ) -> dict:
     prompt_res = build_h3_subject_bindings(subject_data=subject_data, prompt_json=prompt_json, 
                                            timeline_segment=timeline_segment, seg_audio=seg_audio)
+    prompt_videos = list(prompt_res.get("videos") or [])
+    for video_path in (seg_videos or []):
+        value = str(video_path or "").strip()
+        if value and value not in prompt_videos:
+            prompt_videos.append(value)
 
     summary = prompt_res.get("summary", "")
     subject_definitions = prompt_res.get("subject_definitions", "")
@@ -1092,6 +1140,7 @@ def build_h3_prompt(
     last_frame_pic = ""
     prev_image_file = ""
     prev_type = "image"
+    prev_source = ""
 
     if timeline_segment.get("type", "text") == "video":
         video_path = timeline_segment.get("imageFile", "")
@@ -1111,23 +1160,31 @@ def build_h3_prompt(
     else:
         if timeline_segment.get("type", "text") == "image":
             prev_image_file = timeline_segment.get("imageFile")
-        elif int(timeline_segment.get("guideStrength", 22)) > 0 and previous_timeline_segment is not None:
-            if previous_timeline_segment.get("type") == "video" and previous_timeline_segment.get("imageFile"):
-                prev_image_file = previous_timeline_segment.get("imageFile", "")
+        elif int(timeline_segment.get("guideStrength", 22)) > 0:
+            # 当前分镜显式上传的「首帧引导视频」优先：由 Guide 解码其尾帧作为
+            # 本分镜首帧 motion context，不再依赖上一分镜生成结果（含第一镜）。
+            first_frame_video = timeline_segment.get("firstFrameVideo")
+            if isinstance(first_frame_video, str) and first_frame_video.strip():
+                prev_image_file = first_frame_video.strip()
                 prev_type = "video"
-                video_start = previous_timeline_segment.get("trimStart", 1)
-                video_duration = previous_timeline_segment.get("length", 1)
-                try:
-                    from .video import cut_video_window_with_ffmpeg
-                    prev_image_file = cut_video_window_with_ffmpeg(prev_image_file, video_start, video_duration)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(f"[MiniMaxRefDirector] cut prev video window error for {prev_image_file!r}: {exc}")
-                log.warning(
-                    "[MiniMaxRefDirector] prev video window cut unavailable for "
-                    f"{prev_image_file!r} [{video_start}, {video_start}+{video_duration})."
-                )
-            elif previous_timeline_segment.get("type", "text") == "image" and previous_timeline_segment.get("imageFile", ""):
-                prev_image_file = previous_timeline_segment.get("imageFile", "")
+                prev_source = "firstFrameVideo"
+            elif previous_timeline_segment is not None:
+                if previous_timeline_segment.get("type") == "video" and previous_timeline_segment.get("imageFile"):
+                    prev_image_file = previous_timeline_segment.get("imageFile", "")
+                    prev_type = "video"
+                    video_start = previous_timeline_segment.get("trimStart", 1)
+                    video_duration = previous_timeline_segment.get("length", 1)
+                    try:
+                        from .video import cut_video_window_with_ffmpeg
+                        prev_image_file = cut_video_window_with_ffmpeg(prev_image_file, video_start, video_duration)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(f"[MiniMaxRefDirector] cut prev video window error for {prev_image_file!r}: {exc}")
+                    log.warning(
+                        "[MiniMaxRefDirector] prev video window cut unavailable for "
+                        f"{prev_image_file!r} [{video_start}, {video_start}+{video_duration})."
+                    )
+                elif previous_timeline_segment.get("type", "text") == "image" and previous_timeline_segment.get("imageFile", ""):
+                    prev_image_file = previous_timeline_segment.get("imageFile", "")
 
         # 段级显式尾帧图（SPA 分镜参数「尾帧图」lastFrameFile）：优先于
         # autoEndFrame 推导，直接作为结束锚点 <Picture N>（容错：仅接受非空字符串）。
@@ -1204,9 +1261,10 @@ def build_h3_prompt(
         "prompt": prompt,
         "images": prompt_res["images"],
         "audios": prompt_res["audios"],
-        "videos": prompt_res["videos"],
+        "videos": prompt_videos,
         "prevImageFile": prev_image_file,
-        "prevType": prev_type
+        "prevType": prev_type,
+        "prevSource": prev_source,
     }
 def _replace_mapping(input: str, mapping: dict, speaker_ids: dict = None) -> str:
         for k, v in mapping.items():

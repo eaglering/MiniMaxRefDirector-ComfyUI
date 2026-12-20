@@ -10,8 +10,8 @@ import {
 } from "../../constants/subject.js";
 import { uploadImage, uploadAudio, uploadVideo, viewUrl } from "../../api/client.js";
 import PromptEditor from "../common/PromptEditor.vue";
-import SubjectPromptDialog from "./SubjectPromptDialog.vue";
-import PromptEnhanceDialog from "./PromptEnhanceDialog.vue";
+import { configureImport } from "../../utils/importController.js";
+import { LLM_MODES } from "../../utils/llm.js";
 import { el } from "element-plus/es/locale/index.mjs";
 import { Picture, VideoCameraFilled, Microphone } from "@element-plus/icons-vue";
 
@@ -25,7 +25,7 @@ const props = defineProps({
   // （分镜预览自定义主体场景；主体管理页保持可编辑，不传该 prop 即可）
   lockNoRelationship: { type: Boolean, default: false },
 });
-const emit = defineEmits(["change", "remove"]);
+const emit = defineEmits(["change", "remove", "child-removed"]);
 
 const uploading = ref(false);
 const uploadRef = ref(null); // el-upload 实例（失败项清除用）
@@ -149,6 +149,45 @@ function stopRefAudio() {
   if (refAudioEl.value) refAudioEl.value.pause();
 }
 
+// ---- 参考音频双 Tab（音频文件 / 参考音频提示词）----
+// 提示词字段 voicePrompt：音色/语速/情绪描述，运行时作为音色说明进入提示词
+// （与 audioRef——Audio 主体名引用——语义严格分离）。
+// 生成：统一走 configureImport 推入任务列表，带回按钮写回 voicePrompt。
+const audioTab = ref("audio");
+
+function applyVoicePrompt(text) {
+  props.subject.voicePrompt = text;
+  changed();
+}
+function openVoiceGen(mode) {
+  // 实时读取：优先参考音频提示词，回退主体描述
+  const getPrompt = () => props.subject.voicePrompt || props.subject.description || "";
+  if (!getPrompt().trim()) {
+    ElMessage.warning("请先输入参考音频提示词或主体描述");
+    return;
+  }
+  configureImport({
+    mode: String(mode || ""),
+    prompt: getPrompt(),
+    getPrompt,
+    useGlobalPrompt: true,
+    subject: props.subject,
+    title: "生成提示词 · 参考音频",
+    kind: "generate",
+    taskList: [{
+      key: "generate",
+      label: "生成提示词",
+      hint: "依据主体描述生成参考音频提示词（音频设计技能文档，单选）",
+      docCategory: "音频设计",
+      runner: "generate",
+      emptyHint: "请先输入参考音频提示词或主体描述",
+      multiple: false,
+    }],
+    onBringBack: applyVoicePrompt,
+    writebackTarget: { type: "subject.field", subjectId: props.subject.id, field: "voicePrompt" },
+  });
+}
+
 // ---- 引用子主体上传条 ----
 function pickChild(type) {
   const accept = type === "Picture" ? "image/*" : type === "Video" ? "video/*" : "audio/*";
@@ -188,6 +227,7 @@ function pickChild(type) {
         ownerUid: props.subject.uid,
       };
       props.subjects.push(child);
+      appendChildMention(child);
       // Subject 父卡上传音频子主体 → 回写 audioRef
       if (type === "Audio" && props.subject.type === "Subject") {
         props.subject.audioRef = child.name;
@@ -204,20 +244,33 @@ function pickChild(type) {
 
 function removeChild(child) {
   if (child === audioRefSubject.value) stopRefAudio();
-  const idx = props.subjects.indexOf(child);
-  if (idx >= 0) props.subjects.splice(idx, 1);
-  if (props.subject.audioRef === child.name) props.subject.audioRef = "";
-  changed();
+  // Audio 子主体（参考音频）：无条件清 audioRef（不再要求同名，防改名/脏数据残留）
+  if (child.type === "Audio" && props.subject.type === "Subject") {
+    props.subject.audioRef = "";
+  }
+  // 删除交给父级落地（emit child-removed）：
+  // - 主体管理页：删全局子主体，并级联清理各分镜 override 副本；
+  // - 分镜预览弹窗：props.subjects 是合并临时数组，内部 splice 落不到真实
+  //   数据（旧实现删除参考音频失效的根因），由父级从 seg.subjectsOverride 移除
+  emit("child-removed", child);
 }
 
-// 点击子主体缩略图 → 在描述光标处插入 <@名>（childMentionInto 语义）
-function insertChildMention(child) {
+// 在描述末尾追加 <@子主体名>（上传引用资源后自动调用，点击缩略图也复用）
+function appendChildMention(child) {
+  const name = String(child?.name || "").trim();
+  if (!name) return;
   // relationship 为空（纯引用卡）时先恢复默认关系，使描述行可见
   if (!(props.subject.relationship || "").trim()) {
     props.subject.relationship = refDefaultRelationship(props.subject.type);
   }
-  const tag = `<@${(child.name || "").trim()}>`;
-  props.subject.description = (props.subject.description || "") + tag;
+  const tag = `<@${name}>`;
+  const desc = String(props.subject.description || "");
+  if (!desc.includes(tag)) props.subject.description = desc + tag;
+}
+
+// 点击子主体缩略图 → 在描述光标处插入 <@名>（childMentionInto 语义）
+function insertChildMention(child) {
+  appendChildMention(child);
   changed();
 }
 
@@ -295,6 +348,7 @@ async function uploadChildFile(option) {
       ownerUid: props.subject.uid,
     };
     props.subjects.push(child);
+    appendChildMention(child);
     // Subject 父卡上传音频子主体 → 回写 audioRef
     if (type === "Audio" && props.subject.type === "Subject") {
       props.subject.audioRef = child.name;
@@ -342,20 +396,49 @@ function removeSelf() {
   emit("remove", props.subject);
 }
 
-// 「生成提示词」弹窗（Subject / Picture / Audio；Video 暂不支持）
-const promptDialogRef = ref(null);
-function openPromptDialog() {
-  promptDialogRef.value?.open();
+// 「生成提示词」（Subject / Picture / Audio；Video 暂不支持）：走 Himo 会话，
+// 技能文档模板（按主体类型分类）作为 system 指令，带回按钮写回主体描述
+const CATEGORY_OF_TYPE = {
+  Subject: "主体设计",
+  Picture: "图片设计",
+  Audio: "音频设计",
+};
+function subjLabel() {
+  return props.subject.name
+    || SUBJECT_TYPE_LABELS[props.subject.type]
+    || props.subject.type
+    || "";
+}
+function openPromptDialog(mode) {
+  const getPrompt = () => props.subject.description || "";
+  if (!getPrompt().trim()) {
+    ElMessage.warning("请先输入主体描述");
+    return;
+  }
+  configureImport({
+    mode: String(mode || ""),
+    prompt: getPrompt(),
+    getPrompt,
+    useGlobalPrompt: true,
+    subject: props.subject,
+    title: `生成提示词 · ${subjLabel()}`,
+    kind: "generate",
+    taskList: [{
+      key: "generate",
+      label: "生成提示词",
+      hint: `依据主体描述生成提示词（${CATEGORY_OF_TYPE[props.subject.type] || "通用"}技能文档，单选）`,
+      docCategory: CATEGORY_OF_TYPE[props.subject.type] || "",
+      runner: "generate",
+      emptyHint: "请先输入主体描述",
+      multiple: false,
+    }],
+    onBringBack: applyPromptToDescription,
+    writebackTarget: { type: "subject.field", subjectId: props.subject.id, field: "description" },
+  });
 }
 function applyPromptToDescription(text) {
   props.subject.description = text;
   changed();
-}
-
-// 「提示词增强」弹窗（独立新功能，与上方「生成提示词」互不影响；四类型均开放）
-const enhanceDialogRef = ref(null);
-function openEnhanceDialog() {
-  enhanceDialogRef.value?.open();
 }
 </script>
 
@@ -442,26 +525,55 @@ function openEnhanceDialog() {
       </div>
     </div>
 
-    <!-- Subject 参考音频行（上传后点击按钮播放/暂停） -->
+    <!-- Subject 参考音频：双 Tab（音频文件上传/播放；参考音频提示词编辑/增强/生成） -->
     <div v-if="subject.type === 'Subject'" class="mrd-subj-row">
       <label class="mrd-subj-label">参考音频</label>
-      <div class="mrd-subj-media">
-        <template v-if="audioRefSubject">
-          <el-button size="small" circle @click="toggleRefAudio" :title="refPlaying ? '暂停播放' : '播放参考音频'">
-            <el-icon><component :is="refPlaying ? 'VideoPause' : 'VideoPlay'" /></el-icon>
-          </el-button>
-          <span class="mrd-subj-file">{{ audioRefSubject.name }}<template v-if="audioRefSubject.audioFile"> · {{ audioRefSubject.audioFile.split("/").pop() }}</template></span>
-          <el-button size="small" text type="danger" @click="removeChild(audioRefSubject)">移除</el-button>
-          <audio
-            ref="refAudioEl"
-            :src="childMediaUrl(audioRefSubject)"
-            @ended="refPlaying = false"
-            @pause="refPlaying = false"
-            @play="refPlaying = true"
-            hidden
-          />
-        </template>
-        <el-button v-else size="small" :loading="uploading" @click="pickChild('Audio')">上传参考音频</el-button>
+      <div class="mrd-subj-tabs">
+        <el-tabs v-model="audioTab" class="mrd-audio-tabs mrd-audio-transparent">
+          <el-tab-pane label="上传音频" name="audio">
+            <div class="mrd-subj-media">
+              <template v-if="audioRefSubject">
+                <el-button size="small" circle @click="toggleRefAudio" :title="refPlaying ? '暂停播放' : '播放参考音频'">
+                  <el-icon><component :is="refPlaying ? 'VideoPause' : 'VideoPlay'" /></el-icon>
+                </el-button>
+                <span class="mrd-subj-file">{{ audioRefSubject.name }}<template v-if="audioRefSubject.audioFile"> · {{ audioRefSubject.audioFile.split("/").pop() }}</template></span>
+                <el-button size="small" text type="danger" @click="removeChild(audioRefSubject)">移除</el-button>
+                <audio
+                  ref="refAudioEl"
+                  :src="childMediaUrl(audioRefSubject)"
+                  @ended="refPlaying = false"
+                  @pause="refPlaying = false"
+                  @play="refPlaying = true"
+                  hidden
+                />
+              </template>
+              <el-button v-else size="small" :loading="uploading" @click="pickChild('Audio')">上传参考音频</el-button>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane label="音频提示词" name="prompt">
+            <PromptEditor
+              :model-value="subject.voicePrompt || ''"
+              :min-height="56"
+              placeholder="参考音频提示词（音色 / 语速 / 情绪基调；生成配音与 H3 提示词时作为音色说明；支持 <@主体> 标签）"
+              :candidates="children"
+              :allowed-types="mentionTypes"
+              :exclude-uid="subject.uid"
+              :allow-hash="false"
+              fill
+              @update:model-value="v => { subject.voicePrompt = v; changed(); }"
+            />
+            <div v-if="audioTab==='prompt'" class="mrd-audio-btns">
+              <el-dropdown split-button size="small" trigger="click" @click="openVoiceGen()" @command="openVoiceGen">
+                <span>生成提示词</span>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </el-tab-pane>
+        </el-tabs>
       </div>
     </div>
 
@@ -482,24 +594,16 @@ function openEnhanceDialog() {
           @update:model-value="v => { subject.description = v; changed(); }"
         />
         <div class="mrd-subj-desc-right">
-          <el-button-group>
-            <el-button
-              v-if="canRemove"
-              size="small"
-              type="success"
-              plain
-              title="选择增强技能优化描述（md 指令 + 脚本后处理）"
-              @click="openEnhanceDialog"
-            >提示词增强</el-button>
-            <el-button
-              v-if="subject.type !== 'Video' && canRemove"
-              size="small"
-              type="primary"
-              title="选择技能文档生成提示词"
-              :icon="'MagicStick'"
-              @click="openPromptDialog"
-            >生成提示词</el-button>
-          </el-button-group>
+          <span class="mrd-button-group">
+            <el-dropdown v-if="subject.type !== 'Video' && canRemove" size="small" split-button trigger="click" @click="openPromptDialog()" @command="openPromptDialog">
+              <span>生成提示词</span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </span>
         </div>
       </div>
     </div>
@@ -583,8 +687,6 @@ function openEnhanceDialog() {
         <video v-if="dialogFile.type=='Video' || dialogFile.type=='Audio'" w-full :src="dialogFile.url" alt="Preview" controls />
       </div>
     </el-dialog>
-    <SubjectPromptDialog ref="promptDialogRef" :subject="subject" @apply="applyPromptToDescription" />
-    <PromptEnhanceDialog ref="enhanceDialogRef" :subject="subject" @apply="applyPromptToDescription" />
   </div>
 </template>
 
@@ -608,9 +710,9 @@ function openEnhanceDialog() {
   background: #151923;
 }
 .mrd-subj-input.name-missing :deep(.el-input__wrapper) { border: solid 1px #ef4444; }
-.mrd-subj-row { display: flex; gap: 10px; align-items: flex-start; }
+.mrd-subj-row { display: flex; gap: 8px; align-items: flex-start; }
 .mrd-subj-row :deep(.mrd-cm-host) { flex: 1; min-width: 0; }
-.mrd-subj-col { flex: 1; display: flex; gap: 10px; }
+.mrd-subj-col { flex: 1; display: flex; gap: 8px; }
 .mrd-subj-label {
   flex: none;
   width: 58px;
@@ -623,7 +725,7 @@ function openEnhanceDialog() {
   flex: 1;
 }
 .mrd-subj-desc-right {
-  margin-top: 10px;
+  margin-top: 8px;
   text-align: right;
 }
 .mrd-subj-select {
@@ -637,6 +739,17 @@ function openEnhanceDialog() {
   outline: none;
 }
 .mrd-subj-media { flex: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 30px; }
+
+.mrd-subj-tabs { position: relative; display: flex; flex: 1; }
+/* 参考音频双 Tab（样式对齐分镜参数首/尾帧 Tab） */
+.mrd-audio-transparent.mrd-audio-tabs { flex: 1; min-width: 0; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__nav-wrap::after) { background-color: transparent; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__item) { color: #6b7488; height: 26px; font-size: 11px; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__item.is-active) { color: #8f7ff0; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__active-bar) { background-color: #6c5ce7; }
+.mrd-audio-transparent.mrd-audio-tabs :deep(.el-tabs__header .el-tabs__item:nth-child(2)) { padding-right: 0; }
+.mrd-audio-btns { display: flex; align-items: flex-end; justify-content: flex-end; margin-top: 8px; }
 .mrd-subj-file { font-size: 12px; color: #a9b1c3; word-break: break-all; }
 .mrd-subj-thumb { position: relative; width: 120px; }
 .mrd-subj-thumb img, .mrd-subj-thumb video { width: 120px; height: 84px; object-fit: cover; border-radius: 6px; border: 1px solid #2a3042; display: block; cursor: pointer; }

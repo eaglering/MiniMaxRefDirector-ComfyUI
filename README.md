@@ -1,7 +1,7 @@
 # MiniMaxRefDirector-ComfyUI
 
 
-**v4.0.1** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
+**v4.1.0** — 面向 MiniMax H3 Reference-to-Video 的「导演式」多段分镜工作流。
 
 ComfyUI 自定义节点包：在时间线上编排多段镜头，用 VLM 自动撰写分镜提示词，绑定参考图 / 参考视频 / 参考音频，逐段生成视频并跨段衔接（motion context），最终按顺序合并输出。
 
@@ -115,6 +115,29 @@ DeepSeek / 豆包 / 千问代理模式通过 CDP 附加用户真实浏览器（`
 
 模板为纯文本，可在不改代码的前提下调整提示词策略（**输出语言跟随用户输入**、标点跟随输出语言等规则已内建）。
 
+## 主体绑定语义（前后端契约）
+
+主体引用的**权威实现**是后端 `lib/prompt.py` 的 `build_h3_subject_bindings()`（运行时生成
+`subject_definitions` / `retention_analysis` / `images` / `audios` / `videos`，亦由
+`POST /minimax_ref/api/h3/build_subject_bindings` 暴露给旧导演台）。SPA 分镜预览
+（`spa/src/components/storyboard/ShotPreview.vue`）用 JS 复刻同一语义以保持实时响应，
+**两侧必须一致**；修改任一侧的绑定规则时，务必按下表逐条核对另一侧。
+
+| # | 规则 | 权威实现（Python） | SPA 预览（JS） |
+| --- | --- | --- | --- |
+| 1 | 扫描字段仅限 H3 四字段（`summary` / `detailed_description` / `overall_soundscape` / `non_diegetic_music`），**不含段提示词原文**（运行时只解析 `prompt_json`） | `prompt.py` `build_h3_subject_bindings`（`_extract_h3_name_mentions` 调用处） | `mentionedNames` computed 的 `roots` |
+| 2 | 标签语义：`<@名字>` 为引用；`<#名字:对白>` 为对白（该主体即"说话者"） | `_H3_NAME_RE` / `_H3_DIALOGUE_RE` | `NAME_TAGS_RE` / `dialogueSpeakers` |
+| 3 | 递归展开：被引用主体 `description` 内的提及递归绑定（已见集合防自引用死循环） | `_extract_h3_subject_mentions` | `mentionedNames` 的递归处理 |
+| 4 | `additionSubject` 手动添加的主体追加绑定 | 对应循环 | `mentionedNames` 规则 3 |
+| 5 | **audioRef 仅对对白说话者绑定**：纯 `<@名字>` 引用（无对白）的主体不绑音频——`audios` 不会收录其参考音频 | `prompt.py` dialogues 循环内的音频绑定分支 | 参考音频卡仅对 `dialogueSpeakers` 名下的 Audio 子主体展示 |
+| 6 | audioRef 绑定前置条件：指向的 Audio 主体 `audioFile` 非空，否则记入 `unmatched_mentions` | `prompt.py` `if not audio_file` 分支 | 参考音频卡要求 `audioFile` 非空 |
+| 7 | **音频轨抑制（suppress_audio）**：音轨启用且本段帧范围内存在音频片段时，audioRef 不绑 `audios`（音频经 `master_audio` / `clip_audio` 直传），仅保留 mapping 供前端展示 | `prompt.py` `suppress_audio = len(seg_audio) > 0`；`lib/audio.py` `fill_audio_gaps`（范围内无真实音频段时返回 `[]`，静音填充段不算） | `segHasAudioTrack()`（音轨启用 + 本段 `startFrames`/`durationFrames` 与 `ws.timeline.audioSegments` 的 `start`/`length` 有重叠） |
+| 8 | 段级主体合并：全局 `subject_data` 为底，`seg.subjectsOverride` 副本按 `name` 替换、新主体追加 | `director.py` 段级 override 合并 | `mergeSegmentSubjects`（override 副本优先） |
+
+> 一致性快速验证方法：对同一段分镜，对比 SPA 分镜预览展示的引用卡集合与 `preview as text`
+> 节点输出的 `guide_data.timeline_data[i].subjects` / `audios`——两者应完全一致。
+> 段 1 有对白（`<#薇菈:...>`）→ `audios` 收录其参考音频；段 0/2/3 无对白 → `audios` 为空。
+
 ## API 配置
 
 进入 ComfyUI **Settings** → 打开「API Manager / API 配置」面板：
@@ -144,6 +167,21 @@ MiniMaxRefDirector-ComfyUI/
 ```
 
 ## 更新日志
+
+### v4.1.0
+
+- **Himo 会话创建简化**：新增会话不再弹窗，点击「+」直接创建 `New Chat` 会话并切换；创建时不再要求填写标题、预选技能或指定 LLM，技能保持可选，不选技能不注入文档。
+- **Himo 会话自动命名与 LLM 锁定**：所有会话（手动新建、转 H3、分镜导入等）首次发送用户消息时，标题自动改为该消息前 16 个字；首次发送前仍可切换 LLM，首次发送后当前生效模式写入会话并锁定，聊天区与 store 层均禁止再切换。旧存档按是否已有用户消息兼容回填。
+- **任务技能支持单选**：`configureImport` 的 `taskList` 项新增可选 `multiple` 字段（默认 `true`）；`multiple: false` 时任务技能 UI 渲染为 radio，仅保留一个选择，默认选中第一个技能文档；多选任务行为不变。
+- **主体引用资源自动 @**：主体引用资源上传资源文件后，自动在主体描述末尾追加 `<@主体名称>`，名称为上传后生成的对应引用主体名称；重复引用不重复追加。
+- **首帧引导视频尾帧参与生成**：分镜上传首帧引导视频且引导强度大于 0 时，优先解码该视频尾帧作为本分镜首帧 motion context，优先于上一分镜生成视频 `prev_tail`，第一分镜同样生效；未上传时保持原有跨段衔接行为。
+
+### v4.0.2
+
+- **主体卡「参考音频」Tab 化**：Subject 卡参考音频行改为双页签——「参考音频」（上传/播放/移除，行为不变）与「参考音频提示词」（编辑 `voicePrompt`，支持 `<@主体>` 引用高亮；新增「提示词增强」（PromptEnhanceDialog）与「生成提示词」（通用 SubjectPromptDialog，音频设计分类，初始描述优先已有提示词、回退主体描述）），样式对齐分镜参数首/尾帧 Tab。
+- **分镜参数首/尾帧图 Tab 化**：分镜参数中首帧图/尾帧图改为「图 / 提示词」双页签——提示词页签内编辑 `firstFramePrompt` / `lastFramePrompt`（支持 `<@主体>` 引用高亮），并提供「提示词增强」与「生成提示词」按钮（复用 PromptEnhanceDialog 与通用 SubjectPromptDialog，`open({ description })` 按次覆盖初始描述）。
+- **SubjectPromptDialog 通用化**：「生成提示词」弹窗支持外部传入标题 / 技能分类 / 字段文案 / 初始描述，`open({ description })` 按次覆盖；主体卡片旧用法（只传 subject）零改动兼容。
+- **网页会话代理会话管理**：`complete()` 新建会话的删除由后台异步线程改回**同步执行**（返回时 chat_id 存亡状态确定）；新增 `keep_session` 参数全链路透传（`webchat_cdp.complete` → `/spa/webchat/complete` → `llm.js` → `deepseekImport.js`）——导入流程的长上下文会话（故事正文、大纲、分镜设计、H3 批量转换）传 `keepSession: true` 跳过"用完即删"，由「清理会话/结束会话」按钮统一清理；一次性生成/翻译维持同步删除不变。
 
 ### v4.0.1
 

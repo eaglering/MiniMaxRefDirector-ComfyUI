@@ -15,7 +15,11 @@ import folder_paths
 from aiohttp import web
 
 from .lib.image import load_image_tensor
-from .lib.llm import generate_prompt_with_api, generate_prompt_with_ollama
+from .lib.llm import (
+    generate_prompt_with_api,
+    generate_prompt_with_ollama,
+    generate_prompt_with_strata,
+)
 from .lib.prompt import generate_h3_prompt, image_analysis
 from server import PromptServer
 
@@ -229,22 +233,26 @@ async def llama_server_start_api(request: web.Request) -> web.Response:
     """启动 llama-server（先卸载 ComfyUI 显存模型，再拉起外部进程并轮询就绪）。"""
     try:
         data = await request.json()
-        from .lib.llama_server import DEFAULT_PORT, start
+        from .lib.llama_server import DEFAULT_PORT, normalize_llama_options, start
 
-        # 可执行文件路径 / 端口：请求未带时回落 API 管理器「llama-server」页配置
-        cfg_ls = {}
+        # 路径 / 端口来自 API 管理器；模型与运行参数来自 SPA 全局 LLM 设置
+        cfg_ls: dict = {}
+        cfg_spa: dict = {}
         try:
-            cfg_ls = dict(api_config_manager.load_config().get("llama_server") or {})
+            loaded = api_config_manager.load_config() or {}
+            cfg_ls = dict(loaded.get("llama_server") or {})
+            cfg_spa = dict(loaded.get("spa_llm") or {})
         except Exception:
             pass
+        raw_config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        merged = {**cfg_spa, **raw_config}
         path = str(data.get("path") or "").strip() or str(cfg_ls.get("path") or "").strip()
         port = int(data.get("port") or 0) or int(cfg_ls.get("port") or 0) or DEFAULT_PORT
+        gguf = str(data.get("gguf_path") or merged.get("gguf_path") or "").strip()
+        mmproj = str(data.get("mmproj_path") or merged.get("mmproj_path") or "").strip()
+        ctx, ngl, threads = normalize_llama_options(merged)
         st = await asyncio.to_thread(
-            start,
-            path,
-            str(data.get("gguf_path") or "").strip(),
-            str(data.get("mmproj_path") or "").strip(),
-            port,
+            start, path, gguf, mmproj, port, ctx, ngl, threads, merged.get("llama_extra_args", ""),
         )
         return web.json_response({"success": True, **st})
     except (ValueError, RuntimeError) as e:
@@ -297,6 +305,161 @@ async def llama_server_log_api(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
+# ---------------- strata 进程管理（设置面板手动启停；同 llama-server 架构） ----------------
+
+@_routes.post(f"{API_PREFIX}/llm/strata/start")
+async def strata_start_api(request: web.Request) -> web.Response:
+    """启动 strata 引擎（先卸载 ComfyUI 显存模型，再拉起进程并轮询 /v1/models 就绪）。"""
+    try:
+        data = await request.json()
+        from .lib.strata_server import DEFAULT_PORT, START_WAIT_S, build_launch_args, start
+
+        # 路径 / 端口来自 API 管理器；模型与运行参数来自 SPA 全局 LLM 设置
+        cfg_st: dict = {}
+        cfg_spa: dict = {}
+        try:
+            loaded = api_config_manager.load_config() or {}
+            cfg_st = dict(loaded.get("strata") or {})
+            cfg_spa = dict(loaded.get("spa_llm") or {})
+        except Exception:
+            pass
+        path = str(data.get("path") or "").strip() or str(cfg_st.get("path") or "").strip()
+        port = int(data.get("port") or 0) or int(cfg_st.get("port") or 0) or DEFAULT_PORT
+        raw_config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        merged = {**cfg_spa, **raw_config}
+        legacy_args = str(data.get("args") or "").strip()
+        # 新版 SPA 传 config：始终由结构化配置生成 launch 命令；
+        # 旧调用方仍可传裸 args 字符串（仅在没有 config 时生效）。
+        argv = build_launch_args(merged, port, launch_script=path) if (raw_config or not legacy_args) else legacy_args
+        st = await asyncio.to_thread(start, path, port, argv, wait_ready_s=START_WAIT_S)
+        return web.json_response({"success": True, **st})
+    except (ValueError, RuntimeError) as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/llm/strata/stop")
+async def strata_stop_api(request: web.Request) -> web.Response:
+    """停止 strata 引擎并回收进程（含当前端口上的外部 strata 进程树）。"""
+    try:
+        from .lib.strata_server import stop
+
+        st = await asyncio.to_thread(stop)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/strata/status")
+async def strata_status_api(request: web.Request) -> web.Response:
+    """strata 当前状态（running/loading/pid/endpoint/model/port）。
+
+    status() 内含同步 /v1/models 探测（最长数秒）与 _LOCK 竞争，必须放线程池，
+    否则前端轮询会阻塞事件循环。
+    """
+    try:
+        from .lib.strata_server import status
+
+        st = await asyncio.to_thread(status)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/strata/log")
+async def strata_log_api(request: web.Request) -> web.Response:
+    """strata 日志尾部（启动失败排查）。"""
+    try:
+        from .lib.strata_server import tail_log
+
+        n = int(request.query.get("lines", "60"))
+        return web.json_response({"success": True, "log": tail_log(n)})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+# ---------------- ollama 进程管理（配置路径后按需拉起 / 手动启停） ----------------
+
+@_routes.post(f"{API_PREFIX}/llm/ollama/start")
+async def ollama_start_api(request: web.Request) -> web.Response:
+    """启动 ollama serve（配置路径/端口，定时轮询 /api/tags 直到就绪，无硬超时）。"""
+    try:
+        data = await request.json()
+        from .lib.ollama_server import DEFAULT_PORT, start
+
+        cfg = {}
+        try:
+            cfg = dict((api_config_manager.load_config() or {}).get("ollama") or {})
+        except Exception:
+            pass
+        path = str(data.get("path") or "").strip() or str(cfg.get("path") or "").strip()
+        port = int(data.get("port") or 0) or int(cfg.get("port") or 0) or DEFAULT_PORT
+        st = await asyncio.to_thread(start, path, port)
+        return web.json_response({"success": True, **st})
+    except (ValueError, RuntimeError) as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/llm/ollama/stop")
+async def ollama_stop_api(request: web.Request) -> web.Response:
+    """停止 ollama 并回收进程树、注销 PID 登记。"""
+    try:
+        from .lib.ollama_server import stop
+
+        st = await asyncio.to_thread(stop)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/ollama/status")
+async def ollama_status_api(request: web.Request) -> web.Response:
+    """ollama 当前状态（running/loading/pid/endpoint/port）。"""
+    try:
+        from .lib.ollama_server import status
+
+        st = await asyncio.to_thread(status)
+        return web.json_response({"success": True, **st})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.get(f"{API_PREFIX}/llm/ollama/log")
+async def ollama_log_api(request: web.Request) -> web.Response:
+    """ollama 日志尾部（启动失败排查）。"""
+    try:
+        from .lib.ollama_server import tail_log
+
+        n = int(request.query.get("lines", "60"))
+        return web.json_response({"success": True, "log": tail_log(n)})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@_routes.post(f"{API_PREFIX}/llm/services/stop_all")
+async def stop_all_services_api(request: web.Request) -> web.Response:
+    """主动关闭全部已登记启动的本地 LLM 服务（llama-server / strata / ollama）。"""
+    try:
+        from .lib.llm import stop_all_started_services
+
+        result = await asyncio.to_thread(stop_all_started_services)
+        return web.json_response({"success": True, "result": result})
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
 # 模块末尾尝试将惰性收集的路由注册到 PromptServer（正常 ComfyUI 启动时
 # PromptServer.instance 此时已就绪）。若仍不可用，_pending 保留，等待
 # __init__.py 末尾再次调用 _LazyRoutes.flush()。
@@ -321,6 +484,15 @@ async def generate_image_analysis_api(request: web.Request) -> web.Response:
             # 不再要求请求带 gguf/mmproj；未启动时由 generate_prompt_with_llama
             # 返回带设置面板指引的错误
             work = lambda: image_analysis(gguf_path, mmproj_path, prompt, image_path, seed)
+        elif vlm_mode == "strata":
+            # strata 模式：模型由 strata 引擎管理（OpenAI 兼容 API），
+            # 未运行时由 generate_prompt_with_strata 按需拉起/探测外部实例
+            def work():
+                image = load_image_tensor(image_path) if image_path else None
+                text = generate_prompt_with_strata(
+                    image=image, prompt=prompt, seed=seed,
+                )
+                return {"detailed_description": text}
         elif vlm_mode == "ollama":
             model = data.get("ollama_model", "")
             base_url = data.get("ollama_base_url", "")
@@ -394,6 +566,7 @@ async def generate_prompt_json_api(request: web.Request) -> web.Response:
             "api_key": data.get("api_key", ""),
             "ollama_model": data.get("ollama_model", ""),
             "ollama_base_url": data.get("ollama_base_url", ""),
+            "strata_model": data.get("strata_model", ""),
         }
         if not prompt:
             return web.json_response({"success": False, "error": "prompt is required"}, status=400)
@@ -452,7 +625,27 @@ async def generate_text_api(request: web.Request) -> web.Response:
         vlm_mode = str(data.get("vlm_mode") or "llama-cpp")
         if vlm_mode == "llama-server":
             vlm_mode = "llama-cpp"  # 新模式名归一化
-        options = data.get("options") if isinstance(data.get("options"), dict) else {}
+        # 兼容两种调用方式：
+        # - /llm/generate_prompt_json 风格的扁平字段（SPA generateText 当前用法）
+        # - 显式 {"options": {...}} 嵌套字段
+        raw_options = data.get("options") if isinstance(data.get("options"), dict) else {}
+        option_keys = (
+            "gguf_path", "mmproj_path", "provider", "api_key",
+            "ollama_model", "ollama_base_url", "strata_model", "max_tokens",
+        )
+        options = {
+            k: str(data.get(k) or raw_options.get(k) or "").strip()
+            for k in option_keys
+        }
+        # 全局 spa_llm 兜底：即便前端节点存档未带模型路径，也使用「LLM 设置」里的配置
+        try:
+            cfg = api_config_manager.load_config() or {}
+            spa = cfg.get("spa_llm") if isinstance(cfg.get("spa_llm"), dict) else {}
+            for k in option_keys:
+                if not options.get(k):
+                    options[k] = str(spa.get(k) or "").strip()
+        except Exception:
+            pass
         if not prompt.strip():
             return web.json_response({"success": False, "error": "prompt is required"}, status=400)
         work = lambda: generate_text(

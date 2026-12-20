@@ -3,11 +3,17 @@
 // 自动尾帧 / 引导强度(0/5/22/39/56/73/90/107) / 降噪强度（H3 Context Taper Noise）/
 // 首帧图 + 首帧参考视频（两个独立拖拽上传组件，互不关联）/
 // 尾帧图 + 尾帧参考视频（同理）/ 首尾分镜参考（视频，拖拽上传）
-// 保存时由 workspace 序列化：firstFrameVideo/lastFrameVideo 优先物化为
-// imageFile / lastFrameFile（后端只消费这两个文件名字段）。
-import { computed } from "vue";
+// 保存时由 workspace 序列化：firstFrameVideo/lastFrameVideo 同时物化为
+// imageFile / lastFrameFile（兼容旧链路）；后端另读取 firstFrameVideo，取该视频
+// 尾帧作为本分镜首帧 motion context（优先于上一分镜 prev_tail）。
+import { computed, ref } from "vue";
+import { ElMessage } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
+import { REF_MENTION_TYPES, mergeSegmentSubjects } from "../../constants/subject.js";
 import MediaDropSlot from "./MediaDropSlot.vue";
+import PromptEditor from "../common/PromptEditor.vue";
+import { configureImport } from "../../utils/importController.js";
+import { LLM_MODES } from "../../utils/llm.js";
 
 const props = defineProps({
   segment: { type: Object, required: true },
@@ -91,6 +97,57 @@ function setLastFrameVideo(v) {
 function setVideoFile(v) {
   props.segment.videoFile = v;
   if (v) props.segment.type = "video";
+  dirty();
+}
+
+// ---- 首帧/尾帧图：图 / 提示词 Tab + 生成提示词（任务列表） ----
+// 提示词 Tab 内编辑 seg.firstFramePrompt / seg.lastFramePrompt（支持 <@主体> 引用）。
+// 生成：统一走 configureImport 推入任务列表（图片设计技能文档池在 timeline
+// 技能按钮中单选），生成结果自动写回对应帧提示词字段。
+const FRAME_FIELD = { first: "firstFramePrompt", last: "lastFramePrompt" };
+const FRAME_LABEL = { first: "首帧图", last: "尾帧图" };
+const firstFrameTab = ref("image");
+const lastFrameTab = ref("image");
+
+// 提示词编辑器的主体引用候选（与 PromptPanel 同语义）
+const mentionCandidates = computed(() =>
+  mergeSegmentSubjects(ws.subjects.subjects, props.segment.subjectsOverride)
+);
+const mentionTypes = computed(() => {
+  const all = new Set();
+  for (const arr of Object.values(REF_MENTION_TYPES)) arr.forEach((t) => all.add(t));
+  return [...all];
+});
+
+function openFrameGen(which, mode) {
+  // 实时读取：优先已有帧提示词，回退本镜用户提示词
+  const getPrompt = () => props.segment[FRAME_FIELD[which]] || props.segment.prompt || "";
+  if (!getPrompt().trim()) {
+    ElMessage.warning(`请先输入${FRAME_LABEL[which]}提示词`);
+    return;
+  }
+  configureImport({
+    mode: String(mode || ""),
+    prompt: getPrompt(),
+    getPrompt,
+    useGlobalPrompt: true,
+    title: `生成提示词 · ${FRAME_LABEL[which]}`,
+    kind: "generate",
+    taskList: [{
+      key: "generate",
+      label: "生成提示词",
+      hint: `依据本镜提示词生成${FRAME_LABEL[which]}提示词（图片设计技能文档）`,
+      docCategory: "图片设计",
+      runner: "generate",
+      emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+      multiple: false,
+    }],
+    onBringBack: (t) => applyFrameGen(which, t),
+    writebackTarget: { type: "segment.field", segmentId: props.segment.id, field: FRAME_FIELD[which] },
+  });
+}
+function applyFrameGen(which, text) {
+  props.segment[FRAME_FIELD[which]] = text;
   dirty();
 }
 </script>
@@ -243,20 +300,45 @@ function setVideoFile(v) {
       </template>
     </div>
 
-    <!-- 首帧图 / 首帧参考视频：两个独立拖拽上传组件，互不关联 -->
+    <!-- 首帧图 / 首帧提示词：Tab 切换；提示词 Tab 内编辑与增强/生成 -->
     <div class="mrd-param-col">
-      <div class="mrd-param-label">首帧图</div>
-      <MediaDropSlot
-        :model-value="segment.imageFile || ''"
-        type="image"
-        label="拖入首帧参考图，或点击上传"
-        @update:model-value="setImageFile"
-      />
+      <el-tabs v-model="firstFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
+        <el-tab-pane label="首帧图" name="image">
+          <MediaDropSlot
+            :model-value="segment.imageFile || ''"
+            type="image"
+            label="拖入首帧参考图，或点击上传"
+            @update:model-value="setImageFile"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="首帧提示词" name="prompt">
+          <PromptEditor
+            :model-value="segment.firstFramePrompt || ''"
+            :min-height="96"
+            placeholder="首帧图提示词（本镜开始瞬间的画面，图片生成用；支持 <@主体> 标签）"
+            :candidates="mentionCandidates"
+            :allowed-types="mentionTypes"
+            only-referencable
+            @update:model-value="v => { segment.firstFramePrompt = v; dirty(); }"
+          />
+          <div v-if="firstFrameTab==='prompt'" class="mrd-frame-btns">
+            <el-dropdown split-button size="small" trigger="click" @click="openFrameGen('first')" @command="mode => openFrameGen('first', mode)">
+              <span>生成提示词</span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="">跟随全局 LLM 设置</el-dropdown-item>
+                  <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </div>
     <div class="mrd-param-col">
       <div class="mrd-param-label">
         首帧引导视频
-        <el-tooltip placement="top" content="分镜运行时作为本分镜的引导视频（imageFile）">
+        <el-tooltip placement="top" content="引导强度>0 时，取该视频尾帧作为本分镜首帧 motion context，优先于上一分镜生成视频">
           <el-icon class="mrd-param-help"><component :is="'QuestionFilled'" /></el-icon>
         </el-tooltip>
       </div>
@@ -268,15 +350,40 @@ function setVideoFile(v) {
       />
     </div>
 
-    <!-- 尾帧图 / 尾帧参考视频：同理独立 -->
+    <!-- 尾帧图 / 尾帧提示词：同理双 Tab -->
     <div class="mrd-param-col">
-      <div class="mrd-param-label">尾帧图</div>
-      <MediaDropSlot
-        :model-value="segment.lastFrameFile || ''"
-        type="image"
-        label="拖入尾帧参考图，或点击上传"
-        @update:model-value="setLastFrameFile"
-      />
+      <el-tabs v-model="lastFrameTab" class="mrd-frame-tabs mrd-tabs-transparent">
+        <el-tab-pane label="尾帧图" name="image">
+          <MediaDropSlot
+            :model-value="segment.lastFrameFile || ''"
+            type="image"
+            label="拖入尾帧参考图，或点击上传"
+            @update:model-value="setLastFrameFile"
+          />
+        </el-tab-pane>
+        <el-tab-pane label="尾帧提示词" name="prompt">
+          <PromptEditor
+            :model-value="segment.lastFramePrompt || ''"
+            :min-height="96"
+            placeholder="尾帧图提示词（本镜结束瞬间的画面，图片生成用；支持 <@主体> 标签）"
+            :candidates="mentionCandidates"
+            :allowed-types="mentionTypes"
+            only-referencable
+            @update:model-value="v => { segment.lastFramePrompt = v; dirty(); }"
+          />
+          <div v-if="lastFrameTab==='prompt'" class="mrd-frame-btns">
+            <el-dropdown split-button size="small" @click="openFrameGen('last')" trigger="click" @command="mode => openFrameGen('last', mode)">
+              <span>生成提示词</span>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="">跟随全局 LLM 设置</el-dropdown-item>
+                  <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </div>
     <div class="mrd-param-col">
       <div class="mrd-param-label">
@@ -314,12 +421,26 @@ function setVideoFile(v) {
 <style scoped>
 .mrd-params { display: flex; flex-direction: column; gap: 14px; padding-right: 8px; }
 .mrd-param-row { display: flex; align-items: center; justify-content: space-between; }
-.mrd-param-col { display: flex; flex-direction: column; gap: 6px; }
+.mrd-param-col { display: flex; flex-direction: column; gap: 6px; position: relative; }
 .mrd-param-label {
   font-size: 12px; color: #a9b1c3;
   display: flex; align-items: center; gap: 5px;
 }
 .mrd-param-help { color: #4b5266; cursor: help; }
+.mrd-frame-tabs { flex: none; }
+.mrd-frame-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
+.mrd-frame-tabs :deep(.el-tabs__nav-wrap::after) { background-color: #222736; }
+.mrd-frame-tabs :deep(.el-tabs__item) { color: #6b7488; height: 28px; }
+.mrd-frame-tabs :deep(.el-tabs__item.is-active) { color: #8f7ff0; }
+.mrd-frame-tabs :deep(.el-tabs__active-bar) { background-color: #6c5ce7; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__header) { background-color: transparent; border-bottom: none; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__nav-wrap::after) { background-color: transparent; }
+.mrd-tabs-transparent.mrd-frame-tabs :deep(.el-tabs__header .el-tabs__item:nth-child(2)) { padding-right: 0; }
+.mrd-frame-btns {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
 .mrd-params :deep(.el-select) { width: 100%; }
 .mrd-denoise-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .mrd-denoise-cell { display: flex; flex-direction: column; gap: 3px; }

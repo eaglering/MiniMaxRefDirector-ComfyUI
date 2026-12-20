@@ -194,6 +194,8 @@ _PAGE_JS = r"""
     const clone = el.cloneNode(true);
     clone.querySelectorAll("span.linenumber, [class*='line-number'], [class*='linenumber']").forEach((n) => n.remove());
     clone.querySelectorAll("button, [class*='copy'], [class*='toolbar']").forEach((n) => n.remove());
+    // 深度思考块：正常为正文块同级节点；若站点改版挂到正文块内，这里直接剔除
+    clone.querySelectorAll(".ds-think-content, [class*='think'], [class*='reason']").forEach((n) => n.remove());
     clone.querySelectorAll("pre").forEach((pre) => {
       let box = pre.parentElement;
       for (let i = 0; i < 3 && box && box !== clone; i++) {
@@ -227,6 +229,46 @@ _PAGE_JS = r"""
 
   function assistantBlocks() {
     return [...document.querySelectorAll(blockSel())].map(blockText).filter((t) => t);
+  }
+
+  // ---- 会话全文读取（虚拟列表滚动收集）----
+  // 消息条目 = 虚拟列表可视区直接子节点；含助手正文块的条目为助手消息，
+  // 否则视为用户消息（DeepSeek 用户气泡不带 assistant-message 修饰类）
+  const CHAT_ITEM_SEL = ".ds-virtual-list-visible-items > div";
+  function chatContainer() {
+    const first = document.querySelector(CHAT_ITEM_SEL);
+    if (!first) return null;
+    for (let n = first; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 10) return n;
+    }
+    return null;
+  }
+  function chatScroll() {
+    const c = chatContainer();
+    if (!c) return { found: false };
+    return { found: true, top: c.scrollTop, height: c.scrollHeight, view: c.clientHeight };
+  }
+  function scrollChatTo(top) {
+    const c = chatContainer();
+    if (!c) return -1;
+    c.scrollTop = Math.max(0, Number(top) || 0);
+    return c.scrollTop;
+  }
+  function messageItems() {
+    const out = [];
+    for (const it of document.querySelectorAll(CHAT_ITEM_SEL)) {
+      if (!it.isConnected) continue;
+      const top = it.getBoundingClientRect().top;
+      const a = it.querySelector(".ds-assistant-message-main-content");
+      if (a) {
+        const t = blockText(a);
+        if (t) out.push({ role: "assistant", text: t, top });
+        continue;
+      }
+      const t = blockText(it);
+      if (t) out.push({ role: "user", text: t, top });
+    }
+    return out;
   }
 
   function inputReady() {
@@ -301,6 +343,7 @@ _PAGE_JS = r"""
       sendButtonFound: !!btn,
       sendButtonDisabled: sendBtnDisabled(btn),
       assistantBlocks: blocks.length,
+      uploadInputFound: !!(document.querySelector('input[type="file"][accept*="image"]') || document.querySelector('input[type="file"]')),
       chatId: currentChatId(),
     };
   }
@@ -319,6 +362,9 @@ _PAGE_JS = r"""
     roundCount,
     assistantBlocks,
     blockText,
+    messageItems,
+    chatScroll,
+    scrollChatTo,
   };
   return true;
 }
@@ -921,14 +967,29 @@ class DeepseekDriver(BaseSiteDriver):
                 )
             except Exception:
                 continue
+            cur = str(dom.get("lastBlockText") or "")
+            # 虚拟列表下 blockCount 恒为挂载上限，新回复判定主要靠与 baseline
+            # before_last 的文本比较（最后一个 assistant-message 内容即最新回复）
+            is_new = bool(cur) and (
+                int(dom.get("blockCount") or 0) > before_count
+                or cur != before_last
+            )
+            def _finish(text: str) -> dict:
+                return {"ok": True, "text": text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+            def _clean_text(fallback: str) -> str:
+                # SSE 主通道会把推理片段混进正文；DOM 正文块（已剔除 think 节点）
+                # 才是用户可见的最终回复，稳定后优先采用。
+                if (not dom.get("generating")) and is_new and cur and (not expect_json or _looks_json_complete(cur)):
+                    return cur
+                return fallback
             sse_text = str(sse.get("text") or "").strip()
             if sse.get("done") and sse_text:
                 if not expect_json or _looks_json_complete(sse_text):
-                    return {"ok": True, "text": sse_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+                    return _finish(_clean_text(sse_text))
                 if not not_json_at:
                     not_json_at = time.monotonic()
                 elif time.monotonic() - not_json_at > NOT_JSON_GRACE_S:
-                    return {"ok": True, "text": sse_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
+                    return _finish(_clean_text(sse_text))
             stable_need = 3.0 if not sse.get("active") else 8.0
 
             def _json_pending() -> bool:
@@ -941,13 +1002,6 @@ class DeepseekDriver(BaseSiteDriver):
             if dom.get("generating") and time.monotonic() - stable_since < 60.0:
                 stable_since = time.monotonic()
 
-            cur = str(dom.get("lastBlockText") or "")
-            # 虚拟列表下 blockCount 恒为挂载上限，新回复判定主要靠与 baseline
-            # before_last 的文本比较（最后一个 assistant-message 内容即最新回复）
-            is_new = bool(cur) and (
-                int(dom.get("blockCount") or 0) > before_count
-                or cur != before_last
-            )
             if is_new:
                 saw_any = True
                 if cur != last_text:
@@ -957,16 +1011,26 @@ class DeepseekDriver(BaseSiteDriver):
                     _json_pending() and deadline - time.monotonic() > 20.0
                 ):
                     return {"ok": True, "text": last_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
-            if not sse.get("active") and not saw_any and time.monotonic() > no_signal_at:
+            # R1 深度思考阶段正文块尚未挂载、SSE 也可能只走 think 路径，
+            # 此时 generating=True 属于正常生成，不能误判为风控静默。
+            # 生成态期间持续顺延「无信号」截止时间，结束后再给一个完整窗口。
+            if dom.get("generating"):
+                no_signal_at = time.monotonic() + NO_SIGNAL_S
+            if (
+                not sse.get("active")
+                and not saw_any
+                and not dom.get("generating")
+                and time.monotonic() > no_signal_at
+            ):
                 return {
-                    "ok": False, "text": "", "chat_id": "",
+                    "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
                     "error": (
                         f"发送后 {NO_SIGNAL_S:.0f}s 内未检测到 {self.name} 回复流（未登录 / 被风控 / 页面接口变更）。"
                         f"请在 {self.name} 页面手动发一条消息确认可正常回复"
                     ),
                 }
         return {
-            "ok": False, "text": "", "chat_id": "",
+            "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
             "error": f"等待 {self.name} 回复超时（生成过久或页面接口已变更）",
         }
 
@@ -995,3 +1059,26 @@ class DeepseekDriver(BaseSiteDriver):
         if last:
             return {"ok": True, "text": last, "error": "", "risk": False}
         return {"ok": False, "text": "", "error": "会话中没有找到助手回复", "risk": False}
+
+    async def session_snapshot(self, mgr: Any, page: Any) -> dict:
+        """当前挂载消息条目快照 + 会话滚动容器信息（会话全文收集用）。"""
+        await self.inject_helpers(page)
+        items: list = []
+        scroll: dict = {"found": False}
+        try:
+            items = await page.evaluate("() => window.__mrdCdp.messageItems()") or []
+        except Exception:
+            items = []
+        try:
+            scroll = await page.evaluate("() => window.__mrdCdp.chatScroll()") or {"found": False}
+        except Exception:
+            pass
+        return {"items": items, "scroll": scroll}
+
+    async def scroll_chat(self, mgr: Any, page: Any, top: int) -> int:
+        """消息区滚动容器滚到指定位置（向上滚动触发虚拟列表加载）。"""
+        await self.inject_helpers(page)
+        try:
+            return int(await page.evaluate("(t) => window.__mrdCdp.scrollChatTo(t)", int(top)) or 0)
+        except Exception:
+            return -1

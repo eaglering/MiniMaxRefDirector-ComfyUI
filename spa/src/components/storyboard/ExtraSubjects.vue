@@ -15,16 +15,17 @@ const ws = useWorkspace();
 // 可候选：本分镜生效主体（全局 + 段级自定义副本按名合并）
 const candidates = computed(() =>
 {
-  return mergeSegmentSubjects(ws.subjects.subjects, props.segment.subjectsOverride).filter(
-    (s) => (s.name || "").trim() !== "" && s.relationship.trim() !== ""
-  )
+  return mergeSegmentSubjects(ws.subjects.subjects, props.segment.subjectsOverride)
 }
 );
 
 const extraCandidates = computed(() => {
-  return candidates.value.filter((s) => !mentionedNames.value.has((s.name || "").trim())).map((s) => ({
-    ...s,
-    thumb: thumbOf(s, candidates.value || []),
+  return candidates.value.filter((s) => {
+    const name = (s.name || "").trim();
+    return name !== "" && s.relationship !== "" && !mentionedNames.value.has(name)
+  }).map((s) => ({
+      ...s,
+      thumb: thumbOf(s, candidates.value || []),
   }));
 });
 
@@ -106,7 +107,7 @@ function thumbOf(item, candidates) {
   background: #1c202b;
   border: 1px solid #2a3042;
   color: #a9b1c3;
-  border-radius: 999px;
+  border-radius: 5px;
   padding: 3px 12px 3px 5px;
   font-size: 11.5px;
   cursor: pointer;
@@ -120,7 +121,7 @@ function thumbOf(item, candidates) {
 }
 .mrd-extra-item.mentioned { opacity: 0.55; }
 .mrd-extra-item img, .mrd-extra-item video {
-  width: 22px; height: 22px; border-radius: 50%; object-fit: cover; border: 1px solid #313a52;
+  width: 22px; height: 22px; border-radius: 5px; object-fit: cover; border: 1px solid #313a52;
 }
 .mrd-extra-glyph {
   width: 22px; height: 22px; border-radius: 50%;

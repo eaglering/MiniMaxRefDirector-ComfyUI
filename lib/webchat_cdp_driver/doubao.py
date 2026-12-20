@@ -155,6 +155,45 @@ _PAGE_JS = r"""
     return [...document.querySelectorAll(blockSel())].map(blockText).filter((t) => t);
   }
 
+  // ---- 会话全文读取（虚拟列表滚动收集）----
+  // 消息条目 = send_message（用户）/ receive_message（助手）两类 testid 节点
+  const CHAT_ITEM_SEL = '[data-testid="send_message"], [data-testid="receive_message"]';
+  function chatContainer() {
+    const first = document.querySelector(CHAT_ITEM_SEL);
+    if (!first) return null;
+    for (let n = first; n && n !== document.body; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 10) return n;
+    }
+    return null;
+  }
+  function chatScroll() {
+    const c = chatContainer();
+    if (!c) return { found: false };
+    return { found: true, top: c.scrollTop, height: c.scrollHeight, view: c.clientHeight };
+  }
+  function scrollChatTo(top) {
+    const c = chatContainer();
+    if (!c) return -1;
+    c.scrollTop = Math.max(0, Number(top) || 0);
+    return c.scrollTop;
+  }
+  function messageItems() {
+    const out = [];
+    for (const n of document.querySelectorAll(CHAT_ITEM_SEL)) {
+      if (!n.isConnected) continue;
+      const t = n.querySelector('[data-testid="message_text_content"]');
+      if (!t) continue;
+      const text = blockText(t);
+      if (!text) continue;
+      out.push({
+        role: n.getAttribute("data-testid") === "send_message" ? "user" : "assistant",
+        text,
+        top: n.getBoundingClientRect().top,
+      });
+    }
+    return out;
+  }
+
   function inputReady() {
     const input = findInput();
     return {
@@ -222,6 +261,7 @@ _PAGE_JS = r"""
       sendButtonFound: !!btn,
       sendButtonLabel: btn ? (btn.getAttribute("aria-label") || btn.getAttribute("title") || "").slice(0, 40) : "",
       assistantBlocks: blocks.length,
+      uploadInputFound: !!(document.querySelector('input[type="file"][accept*="image"]') || document.querySelector('input[type="file"]')),
       chatId: currentChatId(),
     };
   }
@@ -238,6 +278,9 @@ _PAGE_JS = r"""
     countInBody,
     assistantBlocks,
     blockText,
+    messageItems,
+    chatScroll,
+    scrollChatTo,
   };
   return true;
 }
@@ -598,7 +641,7 @@ class DoubaoDriver(BaseSiteDriver):
         )
 
     async def close_session(self, mgr: Any, page: Any, chat_id: str = "") -> dict:
-        """删除会话：更多按钮 → Ctrl+D → 消失校验（确认弹窗兜底）。"""
+        """删除会话：更多按钮 → Ctrl+Alt+D → 消失校验（确认弹窗兜底）。"""
         if not chat_id:
             raise RuntimeError("缺少 chat_id")
         await self._goto_home_for_sidebar(mgr, page)
@@ -631,7 +674,7 @@ class DoubaoDriver(BaseSiteDriver):
             except Exception as e:
                 raise RuntimeError(f"未能点击豆包会话的「更多」按钮（页面结构可能改版）：{e}")
         await asyncio.sleep(0.8)
-        await page.keyboard.press("Control+d")  # 站点快捷键：删除该会话
+        await page.keyboard.press("Control+Alt+D")  # 站点快捷键：删除该会话
         await asyncio.sleep(0.8)
         return await self._verify_session_gone(page, anchor, "豆包")
 
@@ -808,12 +851,11 @@ class DoubaoDriver(BaseSiteDriver):
             # 站点静默吞消息（高频连发风控），不是检测问题。文案保留「发送未生效」
             # 以命中 _RISK_ERROR_WORDS，继续走前端 risk 弹窗（拉取 / 重试 / 跳过）。
             raise RuntimeError(
-                "发送未生效（疑似风控吞消息）：输入框已清空，但会话内未出现这条消息、"
-                "也未开始任何生成（等待 45s 无任何变化）。建议冷却 1-2 分钟后再重试该镜"
+                "发送等待超时，请自行确认结果"
             )
         raise RuntimeError(
-            "发送未生效：已回车并补点发送按钮（含重试），但输入框始终未清空、页面上也没出现这条消息。"
-            f"常见原因：页面结构改版导致发送按钮/输入框定位偏移。请在 {self.name} 页面手动粘贴发送一次确认页面可用"
+            "发送等待超时，请自行确认结果。"
+            f"常见原因：响应超时或者页面结构变更更。请在 {self.name} 页面手动粘贴发送一次确认页面可用"
         )
 
     # ---- 获取消息 ----
@@ -888,15 +930,17 @@ class DoubaoDriver(BaseSiteDriver):
                 ):
                     return {"ok": True, "text": last_text, "chat_id": str(dom.get("chatId") or ""), "error": ""}
             if not sse.get("active") and not saw_any and time.monotonic() > no_signal_at:
+                # 失败也要带回当前会话 id：站点可能已经产出，只是本端没捕捉到流；
+                # 前端「获取回复并重试」需要该 id 去读取最后回复，不能再回首页盲找。
                 return {
-                    "ok": False, "text": "", "chat_id": "",
+                    "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
                     "error": (
                         f"发送后 {NO_SIGNAL_S:.0f}s 内未检测到 {self.name} 回复流（未登录 / 被风控 / 页面接口变更）。"
                         f"请在 {self.name} 页面手动发一条消息确认可正常回复"
                     ),
                 }
         return {
-            "ok": False, "text": "", "chat_id": "",
+            "ok": False, "text": "", "chat_id": str(dom.get("chatId") or ""),
             "error": f"等待 {self.name} 回复超时（生成过久或页面接口已变更）",
         }
 
@@ -925,3 +969,26 @@ class DoubaoDriver(BaseSiteDriver):
         if last:
             return {"ok": True, "text": last, "error": "", "risk": False}
         return {"ok": False, "text": "", "error": "会话中没有找到助手回复", "risk": False}
+
+    async def session_snapshot(self, mgr: Any, page: Any) -> dict:
+        """当前挂载消息条目快照 + 会话滚动容器信息（会话全文收集用）。"""
+        await self.inject_helpers(page)
+        items: list = []
+        scroll: dict = {"found": False}
+        try:
+            items = await page.evaluate("() => window.__mrdCdp.messageItems()") or []
+        except Exception:
+            items = []
+        try:
+            scroll = await page.evaluate("() => window.__mrdCdp.chatScroll()") or {"found": False}
+        except Exception:
+            pass
+        return {"items": items, "scroll": scroll}
+
+    async def scroll_chat(self, mgr: Any, page: Any, top: int) -> int:
+        """消息区滚动容器滚到指定位置（向上滚动触发虚拟列表加载）。"""
+        await self.inject_helpers(page)
+        try:
+            return int(await page.evaluate("(t) => window.__mrdCdp.scrollChatTo(t)", int(top)) or 0)
+        except Exception:
+            return -1

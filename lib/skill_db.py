@@ -155,9 +155,13 @@ _RESOURCE_DOCS = {
     "firstframe-design": ("分镜设计", "首帧 / 尾帧图提示词设计"),
     "audio-design": ("分镜设计", "音频设计指南（配音 / 音效 / 音乐）"),
     "story-design": ("分镜设计", "故事大纲提取"),
+    "storyboard-plan": ("分镜设计", "分镜规划"),
     "storyboard-design": ("分镜设计", "分镜设计"),
-    "h3-prompt-builder": ("分镜设计", "H3 提示词主模板"),
-    "h3-writing-guide": ("分镜设计", "H3 四字段写作指南",
+    # 与分镜设计叠加使用：物理位置在 storyboard-design/expand/，不新建顶层文件夹
+    "storyboard-expand": ("分镜设计", "分镜扩写",
+                          "storyboard-design/expand/prompt.md"),
+    "h3-prompt-builder": ("分镜设计", "H3 提示词主模板（depreciate）"),
+    "h3-writing-guide": ("分镜设计", "H3 提示词生成指南",
                          "h3-prompt-builder/h3-writing-guide.md"),
     "h3-translate-to-en": ("分镜设计", "H3 中英翻译模板",
                            "h3-prompt-builder/prompt_translate_to_en.md"),
@@ -169,6 +173,9 @@ _DOC_CATEGORY_MIGRATIONS = {
     "character-sheet": "分镜设计",  # 主体设定（外貌/服装/道具一致性）
     "ambience-foley": "分镜设计",   # 底噪 / 环境音 / 拟音设计
 }
+
+# 已合并进其他文档的内置 key：同步时清理，避免旧文档残留在技能面板
+_OBSOLETE_DOC_KEYS = {"h3-web-prompt"}
 
 
 def _resource_doc_path(key: str) -> Path:
@@ -298,7 +305,7 @@ def _sync_builtin_docs() -> None:
             log.warning("[SPA] 读取 skill 文档失败：%s", md, exc_info=True)
             continue
         row = conn.execute(
-            "SELECT id, category, content, created_at, updated_at FROM skill_docs WHERE builtin_key=?",
+            "SELECT id, category, title, content, created_at, updated_at FROM skill_docs WHERE builtin_key=?",
             (name,),
         ).fetchone()
         if row is None:
@@ -309,16 +316,24 @@ def _sync_builtin_docs() -> None:
             )
             changed += 1
         else:
-            # 分类随代码演进而迁移（幂等）：内容是否用户编辑过都不影响分类归位
+            # 分类/标题随代码演进而迁移（幂等）：内容是否用户编辑过都不影响归位与改名
             if row["category"] != category:
                 conn.execute(
                     "UPDATE skill_docs SET category=? WHERE id=?", (category, row["id"])
                 )
                 changed += 1
-            if row["updated_at"] == row["created_at"] and (row["content"] or "") != content:
+            if row["title"] != title:
                 conn.execute(
-                    "UPDATE skill_docs SET content=?, updated_at=? WHERE id=?",
-                    (content, now, row["id"]),
+                    "UPDATE skill_docs SET title=? WHERE id=?", (title, row["id"])
+                )
+                changed += 1
+            if row["updated_at"] == row["created_at"] and (row["content"] or "") != content:
+                # 出厂内容升级不写 updated_at：必须保持 updated_at == created_at 的
+                # 「未被用户编辑」标记，否则升级一次后本行会被误判为用户已编辑，
+                # 后续文件内容再变化（如优化扩写文档）就再也无法同步到老库。
+                conn.execute(
+                    "UPDATE skill_docs SET content=? WHERE id=?",
+                    (content, row["id"]),
                 )
                 changed += 1
     # seed.json 内置文档的分类迁移（_DOC_CATEGORY_MIGRATIONS）
@@ -327,6 +342,10 @@ def _sync_builtin_docs() -> None:
             "UPDATE skill_docs SET category=? WHERE builtin_key=? AND category<>?",
             (category, key, category),
         )
+        changed += cur.rowcount if cur.rowcount > 0 else 0
+    # 已合并的旧文档：清理内置行，避免技能面板出现重复/过期文档
+    for key in _OBSOLETE_DOC_KEYS:
+        cur = conn.execute("DELETE FROM skill_docs WHERE builtin_key=?", (key,))
         changed += cur.rowcount if cur.rowcount > 0 else 0
     if changed:
         conn.commit()

@@ -24,7 +24,7 @@
 5. `relationship`：**参考方式**——从 fully_copy（完整复制）/ partially_copy
    （部分复制）/ reference（音色参考，旁白/台词推荐）/ weak_reference（弱参考）
    中选一个；不确定时用 reference。
-6. `audioRef`：**参考音频描述**——给配音演员/音频模型的演绎说明
+6. `voicePrompt`：**参考音频提示词**——给配音演员/音频模型的演绎说明
    （语气、情绪曲线、停顿方式）。
 7. 不要输出 type / mediaPrompt / uid / audioFile 等字段——类型由应用固定为
    Audio，音频文件由用户在主体管理页上传。
@@ -41,7 +41,7 @@
       "description": "细密雨声铺底，远处偶有低沉雷鸣……",
       "retention": "持续雨声不断、雷鸣只出现两次……",
       "relationship": "reference",
-      "audioRef": "低频偏多的雨夜氛围，情绪安静略带压抑……"
+      "voicePrompt": "低频偏多的雨夜氛围，情绪安静略带压抑……"
     }
   ]
 }

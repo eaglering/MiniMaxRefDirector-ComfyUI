@@ -19,23 +19,43 @@
 import { fetchSkillDoc, fetchSkillLibrary } from "../api/client.js";
 import {
   buildWebChatH3System,
-  deepseekCompleteInSession,
-  deepseekCompleteNewSession,
+  deepseekCompleteInSessionMeta,
+  deepseekCompleteNewSessionMeta,
   deepseekDeleteSession,
+  generateText,
   normalizeH3Json,
   parseH3Lenient,
   parseJsonBlock,
   webchatLastReply,
 } from "./llm.js";
+import {
+  STORY_CHUNK_SIZE,
+  CONTEXT_LIMITS,
+  applyPlanEdits,
+  sourceTextForRange,
+  attachBibleIds,
+  buildAudioPacket,
+  buildBeatPlanPacket,
+  buildFirstframePacket,
+  buildShotH3Packet,
+  buildStoryboardPacketFromPlan,
+  buildSubjectPacket,
+  contextCharCount,
+  normalizeStoryboardShots,
+  prepareStoryContext,
+  splitStoryChunks as splitStoryChunksImpl,
+  validateBeatPlan,
+} from "./storyContext.js";
 
 // 导入步骤（与 DeepseekImportDialog 的步骤卡片一一对应）
 export const IMPORT_STEPS = [
   { key: "outline", label: "故事大纲", hint: "在所选会话内提取故事大纲（仅缓存，作为后续步骤输入）" },
-  { key: "storyboard", label: "分镜设计", hint: "新建会话生成分镜列表与全片全局提示词（不含技能清单）" },
+  { key: "plan", label: "分镜规划", hint: "智能体分批分析故事，拆出事件镜并生成可微调的规划表（策略3）" },
+  { key: "storyboard", label: "分镜设计", hint: "按规划表逐批生成分镜列表与全片全局提示词" },
   { key: "subjects", label: "主体设计", hint: "生成角色 / 场景主体条目" },
   { key: "firstframe", label: "首帧图提示词", hint: "补齐缺失镜头的首/尾帧提示词（需先执行分镜设计）" },
   { key: "audio", label: "音频设计", hint: "生成音频条目" },
-  { key: "h3", label: "批量转H3提示词", hint: "把分镜逐镜转为 H3 提示词（不注入技能指南 / skill_notes）" },
+  { key: "h3", label: "批量转H3提示词", hint: "把分镜逐镜转为 H3 提示词（使用网页 H3 技能文档，不注入 skill_notes）" },
 ];
 
 // 取消令牌：dialog 的「取消」按钮置 token.cancelled = true（并调 deepseekCancel）
@@ -133,12 +153,25 @@ function parseJsonOrFail(text, { onLog, what = "DeepSeek" }) {
   }
 }
 
-// 单次会话内生成并解析 JSON（失败抛错，原文见浏览器控制台）
-async function genJsonInSession(state, chatId, prompt, what = "网页会话", onLog = null) {
-  const text = await deepseekCompleteInSession("", {
-    prompt, chatId, expectJson: true, site: state.site, cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
+// 单次会话内生成并解析 JSON；compactImport 使用独立上下文包
+async function genJsonInSession(state, chatId, prompt, what = "网页会话", onLog = null, stepKey = "") {
+  if (state.compactImport && state.storyImported) {
+    const resp = await askCompactJson(state, { prompt, what, onLog, stepKey });
+    return resp.json;
+  }
+  let text;
+  if (state.site) {
+    const r = await deepseekCompleteInSessionMeta("", {
+      prompt, chatId, expectJson: true, site: state.site,
+      system: withExtraSystem(state, "", prompt), cdpEndpoint: state.cdp,
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+    mirrorSentUser(state, r.sentText, prompt);
+    text = r.text;
+    mirrorAssistant(state, text);
+  } else {
+    text = await serverComplete(state, { prompt, withHistory: true });
+  }
   return parseJsonOrFail(text, { what, onLog });
 }
 
@@ -158,15 +191,51 @@ async function genJsonInSession(state, chatId, prompt, what = "网页会话", on
 export function createImportState(opts = {}) {
   return {
     cdp: String(opts.cdpEndpoint || "").trim(),
-    site: String(opts.site || "deepseek"),
+    // 桥接站点（deepseek/doubao/qwen）；空 = 非 proxy 模式（llama-server/api/ollama，
+    // 走服务端 LLM + 本地上下文拼接，无站点会话）
+    site: String(opts.site || ""),
+    llm: opts.llm || {},   // 非 proxy 模式的 LLM 配置快照（generateText 用）
     sessionId: String(opts.sessionId || ""),
     storyText: String(opts.storyText || "").trim(),
+    sceneStyleOverview: String(opts.sceneStyleOverview || "").trim(),
+    compactImport: opts.compactImport !== false,
+    chunkSize: Math.max(500, Number(Number(opts.chunkSize) || 0) || STORY_CHUNK_SIZE),
+    maxShotsPerBatch: Math.max(1, Number(Number(opts.maxShotsPerBatch) || 0) || 3),
+    maxTokens: Math.max(0, Number(Number(opts.maxTokens) || 0) || 32768),
+    storyChunks: [],
+    storyBible: null,
+    contextStats: null,
+    stepChatIds: {},
+    lastContextChars: 0,
     timelineDigest: opts.timelineDigest || "（当前时间线为空）",
     frameRate: opts.frameRate || 24,
     existingSubjects: opts.existingSubjects || [],
     createdSessions: [],   // 本次导入新建的会话 id（「清理会话」按钮统一删除）
     storyboardChatId: "",  // 分镜设计新建/复用的会话（后续步骤复用）
     storyImported: false,  // 正文模式：故事已导入（分镜等后续步骤复用导入会话）
+    // 分镜逐批执行：成功批次缓存（batch_index → shots）+ 失败批次，用于断点续跑/重试
+    storyboardDone: {},
+    storyboardFailures: [], // [{batch_index, label, error}]
+    // 分镜设计前置扩写：仅勾选「分镜扩写」时启用；文档与设计文档分开注入，避免重复扩写
+    expandSelected: false,
+    expandDoc: "",
+    expandedDone: {},      // batch_index:对话强度 → 扩写后的批次原文（断点续跑缓存）
+    dialogueIntensity: 70, // 分镜扩写对话强度 0-100（70 = 偏多，避免 web 模型输出零对白）
+    // 策略3：智能分镜规划状态
+    planChatId: "",        // 规划阶段当前会话
+    planReady: false,      // 规划表是否已确认（storyboard 前置条件）
+    beatPlan: [],          // [{index, source_ref, event, suggested_duration}]
+    planBatches: [],       // [{batch_index, beat_indices, source_text, context_chars}]
+    planCursor: 0,         // 已规划到的原文游标
+    planSessionChars: 0,   // 当前会话累计字符（双保险本地阈值）
+    planChunkIndex: 0,     // 下一段待规划的 chunk 序号（失败后用于断点恢复，不重复已产出片段）
+    planSourceText: "",    // 本次规划对应的正文+分片大小指纹（任一变化则从头规划）
+    planRespChatId: "",    // 上一次规划回复所在会话（补取回复后沿用）
+    planSessionsUsed: 0,   // 已换会话次数（断点续跑累计）
+    planMeta: null,        // {total_beats, total_batches, sessions_used, version}
+    localMessages: [],     // 非 proxy 模式：本地上下文（模拟会话历史）
+    mirror: null,          // 发送/回复镜像（importController 注入：写入 Himo 会话）
+    systemExtra: "",       // 当前步骤所选技能的 md 文档（任务列表技能按钮选择）
     outline: null,
     shots: [],
     globalPrompt: "",     // 分镜设计产出的全片级正向提示词（场景环境/风格设计等）
@@ -175,44 +244,457 @@ export function createImportState(opts = {}) {
   };
 }
 
-// 故事正文分片大小：豆包/千问输入框对超长文本有限制，按段落边界切成约 4000 字/片
-const STORY_CHUNK_SIZE = 4000;
+// ---------------- 传输层：proxy 走网页桥接；非 proxy 走服务端 LLM ----------------
+// compactImport 模式按步骤发送独立上下文包；旧模式保留本地会话历史拼装。
 
-function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
-  const paras = String(text || "").replace(/\r\n/g, "\n").split("\n");
-  const chunks = [];
-  let cur = "";
-  const pushCur = () => {
-    if (cur.trim()) chunks.push(cur.trim());
-    cur = "";
-  };
-  for (const p of paras) {
-    if (!p.trim()) continue;
-    if (p.length > size) {
-      // 超长单段：硬切，避免单条消息超限
-      pushCur();
-      for (let i = 0; i < p.length; i += size) {
-        chunks.push(p.slice(i, i + size).trim());
-      }
-      continue;
-    }
-    if (cur && (cur.length + 1 + p.length) > size) pushCur();
-    cur = cur ? `${cur}\n${p}` : p;
+// 步骤技能文档并入 system；按文档分块去重（整块去重会误杀多选中的其他技能）
+function withExtraSystem(state, system, promptText = "") {
+  const raw = String(state.systemExtra || "").trim();
+  if (!raw) return system;
+  const base = String(system || "").trim();
+  const prompt = String(promptText || "");
+  // 每篇技能文档以【技能文档：…】开头，逐块独立判重，保留未重复的技能
+  const blocks = raw.split(/(?=【技能文档：)/).map((s) => s.trim()).filter(Boolean);
+  const kept = blocks.filter((block) => {
+    const probe = block.slice(0, Math.min(block.length, 400));
+    if (prompt && probe && prompt.includes(probe)) return false;
+    if (base && (base.includes(block) || block.includes(base))) return false;
+    return true;
+  });
+  if (!kept.length) return base;
+  const extra = kept.join("\n\n");
+  return base ? `${base}\n\n${extra}` : extra;
+}
+
+// 镜像发送/回复到 Himo 导入会话（对话可追溯：用户消息 + 助手正文回复）
+function mirrorUser(state, text) {
+  try { state.mirror?.user?.(text); } catch { /* 镜像失败不阻塞导入 */ }
+}
+function mirrorAssistant(state, text) {
+  try { state.mirror?.assistant?.(text); } catch { /* 同上 */ }
+}
+// 只镜像后端回传的 sentText（真正提交给站点的正文）；无 sentText 时用调用方提供的原包兜底
+function mirrorSentUser(state, sentText, fallback = "") {
+  mirrorUser(state, String(sentText || fallback));
+}
+
+function serverLlmOptions(state) {
+  const llm = { ...(state.llm || {}) };
+  const maxTokens = Number(state.maxTokens || llm.maxTokens || 0);
+  if (maxTokens > 0) llm.maxTokens = maxTokens;
+  return llm;
+}
+
+async function serverComplete(state, { system = "", prompt = "", withHistory = false }) {
+  const history = withHistory
+    ? (state.localMessages || [])
+        .map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.text}`)
+        .join("\n\n")
+    : "";
+  const full = history ? `${history}\n\n用户：${prompt}` : prompt;
+  const actualSystem = withExtraSystem(state, system, full);
+  const text = await generateText(serverLlmOptions(state), { system: actualSystem, prompt: full });
+  mirrorSentUser(state, actualSystem ? `${actualSystem}\n\n${full}` : full, prompt);
+  mirrorAssistant(state, text);
+  if (withHistory) {
+    state.localMessages.push({ role: "user", text: prompt });
+    state.localMessages.push({ role: "assistant", text });
   }
-  pushCur();
-  return chunks;
+  return String(text || "");
+}
+
+// 新会话发送（proxy 返回 { text, chatId }；服务端 chatId 恒空）
+async function transportNew(state, { system = "", prompt = "", expectJson = false, keepSession = false }) {
+  if (state.site) {
+    const r = await deepseekCompleteNewSessionMeta("", {
+      site: state.site, system: withExtraSystem(state, system, prompt), prompt, expectJson,
+      cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS, keepSession,
+    });
+    mirrorSentUser(state, r.sentText, prompt);
+    mirrorAssistant(state, r.text);
+    return r;
+  }
+  return { text: await serverComplete(state, { system, prompt }), chatId: "" };
+}
+
+// 会话内追问（proxy 复用 state.sessionId；服务端带本地历史）
+async function transportIn(state, { system = "", prompt = "", expectJson = false }) {
+  if (state.site) {
+    const r = await deepseekCompleteInSessionMeta("", {
+      site: state.site, system: withExtraSystem(state, system, prompt), prompt, chatId: state.sessionId, expectJson,
+      cdpEndpoint: state.cdp, timeoutMs: LONG_TIMEOUT_MS,
+    });
+    mirrorSentUser(state, r.sentText, prompt);
+    mirrorAssistant(state, r.text);
+    return r.text;
+  }
+  return serverComplete(state, { system, prompt, withHistory: true });
+}
+
+async function askCompact(state, {
+  system = "", prompt = "", expectJson = false, chatId = "", onLog = null, what = "", stepKey = "",
+} = {}) {
+  const packet = String(prompt || "");
+  state.lastContextChars = contextCharCount(packet);
+  if (onLog && what) onLog("info", `${what}：上下文包 ${state.lastContextChars} 字`);
+  if (!state.site) {
+    return { text: await serverComplete(state, { system, prompt: packet }), chatId: "" };
+  }
+  const baseOpts = {
+    site: state.site,
+    system: withExtraSystem(state, system, packet),
+    prompt: packet,
+    expectJson,
+    cdpEndpoint: state.cdp,
+    timeoutMs: LONG_TIMEOUT_MS,
+  };
+  if (chatId) {
+    let r;
+    try {
+      r = await deepseekCompleteInSessionMeta("", { ...baseOpts, chatId });
+    } catch (e) {
+      if (e?.sentText) mirrorSentUser(state, e.sentText, packet);
+      throw e;
+    }
+    mirrorSentUser(state, r.sentText, packet);
+    mirrorAssistant(state, r.text);
+    return { text: String(r.text || ""), chatId };
+  }
+  let resp;
+  try {
+    resp = await deepseekCompleteNewSessionMeta("", { ...baseOpts, keepSession: true });
+  } catch (e) {
+    if (e?.sentText) mirrorSentUser(state, e.sentText, packet);
+    // 超时/风控失败时后端仍可能带回会话 id；记下来供「获取回复并重试」补救读取
+    const failedChatId = String(e?.chatId || "");
+    if (failedChatId) {
+      if (!state.createdSessions.includes(failedChatId)) state.createdSessions.push(failedChatId);
+      if (stepKey) state.stepChatIds[stepKey] = failedChatId;
+      e.chatId = failedChatId;
+    }
+    throw e;
+  }
+  mirrorSentUser(state, resp.sentText, packet);
+  mirrorAssistant(state, resp.text);
+  const nextChatId = String(resp.chatId || "");
+  if (nextChatId) {
+    if (!state.createdSessions.includes(nextChatId)) state.createdSessions.push(nextChatId);
+    if (stepKey) state.stepChatIds[stepKey] = nextChatId;
+  }
+  return { text: String(resp.text || ""), chatId: nextChatId };
+}
+
+async function askCompactJson(state, options) {
+  const resp = await askCompact(state, { ...options, expectJson: true });
+  return {
+    ...resp,
+    json: parseJsonOrFail(resp.text, { what: options.what || "LLM", onLog: options.onLog }),
+  };
+}
+
+export { STORY_CHUNK_SIZE };
+
+export function splitStoryChunks(text, size = STORY_CHUNK_SIZE) {
+  return splitStoryChunksImpl(text, size);
+}
+
+/** 规划阶段实际分片大小：跟随导入弹窗的「故事分片字数」，但不超过硬上限 */
+export function effectivePlanChunkSize(state) {
+  const configured = Math.max(500, Number(state?.chunkSize) || STORY_CHUNK_SIZE);
+  return Math.min(configured, CONTEXT_LIMITS.planChunkChars);
+}
+
+/** 规划断点续跑：还有多少片未产出（供「获取回复并重试」自动续跑判断） */
+export function planPendingChunks(state) {
+  if (!state?.storyText) return 0;
+  const total = splitStoryChunksImpl(String(state.storyText), effectivePlanChunkSize(state)).length;
+  const done = Number(state.planChunkIndex) || 0;
+  return Math.max(0, total - done);
+}
+
+/** 规划正文指纹：正文或分片大小任一变化，断点都从头开始 */
+function planSourceKey(state, text) {
+  return `${effectivePlanChunkSize(state)}\u0000${String(text || "")}`;
 }
 
 /**
- * 步骤 1 · 故事导入（正文模式）：自动新建会话，把整本书分片注入（每片让模型
- * 只回「已收到」，不污染上下文语义），发完后发一条简短收尾消息即完成——
- * 不提取大纲 JSON，故事全文保留在会话上下文中，后续步骤（分镜 / 主体 / 音频）
- * 直接在本会话内依据全文继续。全程在**新会话**内进行，不污染用户原会话。
+ * 本地强制分批：不信任模型返回的 batches（web-proxy 常把全部 beat 塞进一批）。
+ * 规则：沿用模型给的分组顺序，本地按「每批最多 N 镜 / 原文字符预算」再切细；
+ * 模型漏掉的 beat 自动补成单镜批，重复的只保留首次出现。
  */
-async function runStoryImport(state, storyText, { token = null, onLog = () => {} }) {
-  const chunks = splitStoryChunks(storyText);
+function enforcePlanBatches(sliced, plan, state) {
+  const beatById = new Map();
+  (Array.isArray(sliced) ? sliced : []).forEach((b, i) => {
+    beatById.set(Number(b?.index) || i + 1, { ...(b || {}), local_order: i });
+  });
+  const maxShots = Math.max(1, Number(state?.maxShotsPerBatch) || 3);
+  const maxChars = Math.max(1000, Number(CONTEXT_LIMITS.maxContextChars) || 8000);
+  const raw = Array.isArray(plan?.batches) ? plan.batches : [];
+  const groups = [];
+  const covered = new Set();
+  const spanOf = (ids) => {
+    const items = ids.map((id) => beatById.get(id)).filter(Boolean);
+    if (items.some((b) => b?.source_mode === "char")) {
+      const starts = items.map((b) => (b?.source_start == null ? NaN : Number(b.source_start))).filter((n) => Number.isInteger(n));
+      const ends = items.map((b) => (b?.source_end == null ? NaN : Number(b.source_end))).filter((n) => Number.isInteger(n));
+      if (starts.length && ends.length) return Math.max(...ends) - Math.min(...starts) + 1;
+    }
+    const refs = items.map((b) => Number(b?.source_ref)).filter((n) => Number.isInteger(n));
+    return refs.length ? Math.max(...refs) - Math.min(...refs) + 1 : 1;
+  };
+
+  for (const bt of raw) {
+    const ids = [];
+    for (const rawId of Array.isArray(bt?.beat_indices) ? bt.beat_indices : []) {
+      const id = Number(rawId);
+      if (!beatById.has(id) || covered.has(id)) continue;
+      ids.push(id);
+      covered.add(id);
+    }
+    if (!ids.length) continue;
+    let cur = [];
+    let chars = 0;
+    const flush = (keepSummary) => {
+      if (!cur.length) return;
+      groups.push({ ids: cur.slice(), summary: keepSummary ? String(bt?.summary || "") : "" });
+      cur = [];
+      chars = 0;
+    };
+    for (const id of ids) {
+      const len = spanOf([id]);
+      if (cur.length >= maxShots || (cur.length && chars + len > maxChars)) flush(false);
+      cur.push(id);
+      chars += len;
+    }
+    flush(true);
+  }
+
+  // 模型漏掉的 beat：按原文顺序补单镜批，保证每个 beat 恰好出现一次
+  const ordered = [...beatById.keys()].sort((a, b) => beatById.get(a).local_order - beatById.get(b).local_order);
+  for (const id of ordered) {
+    if (covered.has(id)) continue;
+    groups.push({ ids: [id], summary: "" });
+    covered.add(id);
+  }
+
+  return groups.map((g, i) => {
+    const ids = g.ids.filter((id) => beatById.has(id));
+    const summary = String(g.summary || "").slice(0, 120)
+      || ids.map((id) => String(beatById.get(id)?.event || "").trim()).filter(Boolean).slice(0, 2).join("；").slice(0, 120);
+    const items = ids.map((id) => beatById.get(id)).filter(Boolean);
+    const refs = items.map((b) => Number(b?.source_ref)).filter((n) => Number.isInteger(n));
+    const isChar = items.some((b) => b?.source_mode === "char");
+    const starts = items.map((b) => (b?.source_start == null ? NaN : Number(b.source_start))).filter((n) => Number.isInteger(n));
+    const ends = items.map((b) => (b?.source_end == null ? NaN : Number(b.source_end))).filter((n) => Number.isInteger(n));
+    const source_start = starts.length ? Math.min(...starts) : (refs.length ? Math.min(...refs) : 0);
+    const source_end = ends.length ? Math.max(...ends) : (refs.length ? Math.max(...refs) : 0);
+    return {
+      batch_index: i + 1,
+      beat_indices: ids,
+      summary,
+      source_mode: isChar ? "char" : "line",
+      source_start,
+      source_end,
+      source_text: "",
+      context_chars: 0,
+    };
+  });
+}
+
+// ---- 策略3：智能分镜规划执行器（规划是唯一入口，无按字数分片降级） ----
+
+/**
+ * 步骤 · 分镜规划（策略3）：分批把故事喂给智能体，产出可微调的规划表。
+ * 双保险换会话：本地字符阈值 + LLM need_new_session 信号。
+ */
+export async function runBeatPlanning(state, { token = null, onLog = () => {} } = {}) {
+  const text = String(state.storyText || "").trim();
+  if (!text) throw new Error("故事正文为空，无法规划");
+
+  let tpl = "";
+  try {
+    const r = await fetchSkillDoc({ key: "storyboard-plan" });
+    if (r?.success && r?.doc?.content) tpl = r.doc.content;
+  } catch { /* DB 未就绪，回退内联模板 */ }
+  if (!tpl) {
+    tpl = "# 分镜规划师\n把故事拆成事件镜并分批，只输出 JSON：\n{{input}}\n"
+        + "输出 {source_mode:'char',beat_plan:[{index,source_ref,source_start,source_end,event,suggested_duration}],"
+        + "batches:[{batch_index,beat_indices,summary,source_start,source_end,context_chars}],need_new_session,next_cursor}";
+  }
+
+  const planChunkSize = effectivePlanChunkSize(state);
+  const chunks = splitStoryChunksImpl(text, planChunkSize);
+  const sourceKey = planSourceKey(state, text);
+  onLog("info", `分镜规划：全文 ${text.length} 字按 ${planChunkSize} 字切成 ${chunks.length} 片（web-proxy / 本地 LLM 同规则）`);
+  // 断点恢复：上次因「未检测到回复流」失败但站点已有产出时，补取回复后从失败片段续跑，
+  // 不重复发送已产出片段；正文或分片大小变化则从零开始。
+  const canResume = Number(state.planChunkIndex) > 0
+    && state.planSourceText === sourceKey
+    && state.planChunkIndex < chunks.length;
+  if (!canResume) {
+    state.planChatId = "";
+    state.beatPlan = [];
+    state.planBatches = [];
+    state.planCursor = 0;
+    state.planSessionChars = 0;
+    state.planChunkIndex = 0;
+    state.planSessionsUsed = 0;
+    state.planRespChatId = "";
+  }
+  state.planSourceText = sourceKey;
+  let sessionsUsed = Number(state.planSessionsUsed) || 0;
+  let beatIndex = Array.isArray(state.beatPlan) ? state.beatPlan.length : 0;
+
+  for (let i = Number(state.planChunkIndex) || 0; i < chunks.length; i += 1) {
+    checkCancelled(token);
+    state.planChunkIndex = i; // 失败时记录当前片段，供「获取回复并重试」续跑
+    const chunk = { index: i + 1, text: chunks[i] };
+    // 双保险①：本地字符阈值，超预算强制开新会话
+    if (state.planSessionChars + chunk.text.length > CONTEXT_LIMITS.sessionCharBudget) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+    }
+    const packet = buildBeatPlanPacket(state, chunk, state.planCursor);
+    // 原文按 source_start/source_end 字符偏移精确截取，不再按行重复整段
+    const input = packet + "\n\n请输出 source_mode:\"char\"；每个 beat 与 batch 都给出 source_start/source_end（0 基字符位置，含两端，取自输入行括号内的字符范围）；source_ref 仍填行号仅供定位；source_text 留空，由系统按字符范围自动切分。";
+    const prompt = fillTemplate(tpl, { input, description: "", retention: "", type: "", duration: "" });
+
+    let plan = null;
+    let respText = "";
+    let respChatId = "";
+    for (let attempt = 0; attempt < 2 && !plan; attempt += 1) {
+      const resp = await askCompact(state, {
+        prompt, chatId: state.planChatId, expectJson: true,
+        onLog, what: `分镜规划 片段${i + 1}/${chunks.length}`, stepKey: "plan",
+      });
+      respText = String(resp.text || "");
+      respChatId = String(resp.chatId || "");
+      try {
+        plan = validateBeatPlan(parseJsonOrFail(respText, { what: "分镜规划", onLog }));
+      } catch (e) {
+        plan = null;
+        onLog("warn", `片段 ${i + 1}/${chunks.length} 第 ${attempt + 1} 次规划结果无法解析（${e?.message || e}）${attempt < 1 ? "，重试…" : ""}`);
+      }
+    }
+    if (!plan) {
+      throw new Error(`片段 ${i + 1}/${chunks.length} 连续 2 次规划返回均无法解析为有效规划表，请重试「分镜规划」（不降级为按字数分片）`);
+    }
+
+    // 规划只输出摘要与起止字符；代码按 source_start/end 从原文原样截取
+    const sliced = plan.beat_plan.map((b) => ({
+      ...b,
+      source_text: sourceTextForRange(chunk.text, b),
+    }));
+    // 本地强制分批：web-proxy 模型常把所有 beat 塞进一批，不能照单全收
+    const modelBatchCount = Array.isArray(plan.batches) ? plan.batches.length : 0;
+    const forcedBatches = enforcePlanBatches(sliced, plan, state);
+    if (forcedBatches.length > modelBatchCount) {
+      onLog("warn", `模型只给出 ${modelBatchCount} 批，本地按每批最多 ${state.maxShotsPerBatch} 镜拆成 ${forcedBatches.length} 批（web-proxy 同样分批执行）`);
+    }
+    // 重编号 beat / batch，避免跨片段重复；故事正文由代码按 source_start/end 截取
+    const beatMap = {};
+    for (const b of sliced) {
+      beatIndex += 1;
+      beatMap[b.index] = beatIndex;
+      state.beatPlan.push({ ...b, index: beatIndex });
+    }
+    for (const bt of forcedBatches) {
+      const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
+      const source_text = sourceTextForRange(chunk.text, bt);
+      const summary = String(bt.summary || "").slice(0, 120)
+        || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
+          .filter(Boolean).join("；").slice(0, 120);
+      state.planBatches.push({
+        batch_index: state.planBatches.length + 1,
+        beat_indices,
+        summary,
+        source_mode: bt.source_mode || "line",
+        source_start: bt.source_start,
+        source_end: bt.source_end,
+        source_text,
+        context_chars: source_text.length,
+      });
+    }
+    state.planCursor = plan.next_cursor || state.planCursor + chunk.text.length;
+    state.planSessionChars += chunk.text.length + respText.length;
+
+    // 双保险②：LLM 信号；否则沿用当前会话
+    if (plan.need_new_session || !respChatId) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+      sessionsUsed += 1;
+    } else {
+      state.planChatId = respChatId;
+    }
+    state.planChunkIndex = i + 1;
+    state.planSessionsUsed = sessionsUsed;
+    state.planRespChatId = respChatId;
+    onLog("success", `片段${i + 1}/${chunks.length} 规划完成：新增 ${plan.beat_plan.length} 镜`);
+  }
+
+  state.planChunkIndex = chunks.length;
+  state.planSessionsUsed = sessionsUsed;
+  state.planMeta = {
+    total_beats: state.beatPlan.length,
+    total_batches: state.planBatches.length,
+    sessions_used: sessionsUsed + (state.planChatId ? 1 : 0),
+    version: 1,
+  };
+  state.planReady = false; // 需用户确认微调后才置 true
+  onLog("success", `分镜规划完成：共 ${state.planMeta.total_beats} 镜 / ${state.planMeta.total_batches} 批 / ${state.planMeta.sessions_used} 会话，请在规划表确认后执行分镜设计`);
+  return state.planMeta;
+}
+
+/** 供 UI 调用：应用用户微调并确认规划 */
+export function confirmBeatPlan(state, edited) {
+  if (edited) applyPlanEdits(state, edited);
+  // 每次确认规划表都重置分镜续跑缓存：确认是重新执行分镜的入口，
+  // 避免按 batch_index 复用修复前生成的重复镜头
+  state.storyboardDone = {};
+  state.expandedDone = {};
+  state.storyboardFailures = [];
+  state.globalPrompt = "";
+  if (!state.planBatches?.length) throw new Error("规划表为空，请先执行分镜规划");
+  state.planReady = true;
+  return state.planMeta;
+}
+
+/**
+ * 步骤 1 · 故事导入：compactImport 建立本地故事索引；旧模式注入模型会话。
+ */
+export async function runStoryImport(state, storyText, { token = null, onLog = () => {} }) {
+  if (state.compactImport) {
+    const prepared = prepareStoryContext(storyText, splitStoryChunks(storyText, state.chunkSize));
+    if (!prepared.storyChunks.length) throw new Error("故事正文为空，无法导入");
+    checkCancelled(token);
+    state.storyText = prepared.storyText;
+    state.storyChunks = prepared.storyChunks;
+    state.storyBible = prepared.storyBible;
+    state.contextStats = prepared.contextStats;
+    const s = prepared.contextStats;
+    onLog(
+      "info",
+      `本地建立故事索引：全文 ${s.chars} 字，按 ${state.chunkSize} 字切片 ${s.chunks} 片，` +
+      `情节点 ${s.beats} 条，候选主体 ${s.characters} 个，台词 ${s.dialogues} 条；` +
+      `下一步执行「分镜规划」，由智能体决定分镜数与分批；输出上限 ${state.maxTokens || "默认"} tokens`
+    );
+    finishStoryImport(state, prepared.storyText, "", onLog, "本地故事索引");
+    return null;
+  }
+  const chunks = splitStoryChunks(storyText, state.chunkSize);
   if (!chunks.length) throw new Error("故事正文为空，无法导入");
   const total = chunks.length;
+  if (!state.site) {
+    onLog("info", `服务端模式：整篇故事（${storyText.length} 字）一次性导入…`);
+    await serverComplete(state, {
+      prompt:
+        `我给你一篇完整故事的全文。请通读并记住全部内容，不要分析、不要总结；` +
+        `后续我会基于全文给出分镜 / 主体 / 音频等任务指令。\n\n【故事全文】\n${storyText}`,
+      withHistory: true,
+    });
+    finishStoryImport(state, storyText, "", onLog);
+    return null;
+  }
   const estMin = Math.round((total * 12 + 30) / 60);
   onLog("info", `故事导入：自动新建会话，全文 ${storyText.length} 字将分 ${total} 条消息注入（预计 ${estMin} 分钟左右）…`);
 
@@ -222,13 +704,16 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     `每收到一条只回复「已收到」三个字，不要分析、不要总结、不要展开；` +
     `等我明确说全文发送完毕并给出任务指令后，再开始正式任务。\n\n` +
     `【第 1/${total} 部分】\n${chunks[0]}`;
-  const firstResp = await deepseekCompleteNewSession("", {
+  const firstResp = await deepseekCompleteNewSessionMeta("", {
     prompt: firstPrompt,
     expectJson: false,
     site: state.site,
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
+    keepSession: true,
   });
+  mirrorSentUser(state, firstResp.sentText, firstPrompt);
+  mirrorAssistant(state, firstResp.text);
   if (!firstResp.chatId) {
     throw new Error("已发送第 1 条正文，但未能取得新会话 id（无法继续导入，请重试）");
   }
@@ -243,14 +728,18 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
     const gap = 3 + Math.floor(Math.random() * 6); // 3-9s 拟人间隔
     onLog("info", `等待 ${gap}s 后发送第 ${i + 1} 条正文…`);
     await humanGap(3, 9);
-    const reply = await deepseekCompleteInSession("", {
-      prompt: `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`,
+    const chunkPrompt = `【第 ${i + 1}/${total} 部分】\n${chunks[i]}\n（收到后只回复「已收到」，继续等待）`;
+    const r = await deepseekCompleteInSessionMeta("", {
+      prompt: chunkPrompt,
       chatId,
       expectJson: false,
       site: state.site,
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
     });
+    mirrorSentUser(state, r.sentText, chunkPrompt);
+    const reply = r.text;
+    mirrorAssistant(state, reply);
     const brief = String(reply || "").replace(/\s+/g, "");
     if (brief.length > 30) {
       onLog("warn", `第 ${i + 1} 条正文后模型回复了较长内容（未只回「已收到」），已继续导入`);
@@ -261,30 +750,41 @@ async function runStoryImport(state, storyText, { token = null, onLog = () => {}
   checkCancelled(token);
   // 收尾消息：告知全文发送完毕，等待后续任务指令（不产出任何 JSON）
   await humanGap(3, 6);
-  await deepseekCompleteInSession("", {
-    prompt: `以上 ${total} 条消息就是完整故事全文，现已全部发送完毕。` +
-      `请只回复「已收到」，不要分析、不要总结；后续任务指令马上发出。`,
+  const finalPrompt = `以上 ${total} 条消息就是完整故事全文，现已全部发送完毕。` +
+    `请只回复「已收到」，不要分析、不要总结；后续任务指令马上发出。`;
+  const finalR = await deepseekCompleteInSessionMeta("", {
+    prompt: finalPrompt,
     chatId,
     expectJson: false,
     site: state.site,
     cdpEndpoint: state.cdp,
     timeoutMs: LONG_TIMEOUT_MS,
   });
+  mirrorSentUser(state, finalR.sentText, finalPrompt);
+  mirrorAssistant(state, finalR.text);
 
   // 导入成功：标记模式；本会话即后续分镜 / 主体 / 音频步骤的上下文载体。
   // 重复执行导入会重建会话：重置分镜会话指针与已产出结果，提示后续步骤需重跑
+  finishStoryImport(state, storyText, chatId, onLog);
+  return null;
+}
+
+// 故事导入完成：标记正文模式并重置已产出结果
+function finishStoryImport(state, storyText, chatId, onLog, whereLabel = "") {
+  const reimport = !!(state.storyboardChatId || state.shots.length || state.characters.length || state.audios.length);
   state.storyImported = true;
   state.outline = null;
-  if (state.storyboardChatId) {
-    onLog("warn", "故事已重新导入到新会话：原分镜会话已失效，分镜 / 主体 / 音频等后续步骤需重新执行");
+  state.stepChatIds = {};
+  if (reimport) {
+    onLog("warn", "故事已重新导入：原分镜 / 主体 / 音频结果已失效，后续步骤需重新执行");
     state.storyboardChatId = "";
     state.shots = [];
     state.globalPrompt = "";
     state.characters = [];
     state.audios = [];
   }
-  onLog("success", `故事导入完成：全文 ${storyText.length} 字已注入会话 ${chatId.slice(0, 8)}…（后续步骤将在此会话内继续）`);
-  return null;
+  const where = whereLabel || (chatId ? `会话 ${chatId.slice(0, 8)}…` : "上下文");
+  onLog("success", `故事导入完成：全文 ${storyText.length} 字已写入${where}（后续步骤将按索引继续）`);
 }
 
 /**
@@ -312,29 +812,25 @@ export async function runOutlineStep(state, { token = null, onLog = () => {} } =
   });
   if (!state.sessionId) {
     // 手动模式未填会话：自动新建大纲会话（后续步骤在同会话/分镜会话内追问）
-    const resp = await deepseekCompleteNewSession("", {
+    const resp = await transportNew(state, {
       prompt: outlinePrompt,
       expectJson: true,
-      site: state.site,
-      cdpEndpoint: state.cdp,
-      timeoutMs: LONG_TIMEOUT_MS,
+      keepSession: true,
     });
-    if (!resp.chatId) {
+    if (state.site && !resp.chatId) {
       throw new Error("大纲已生成，但未能从页面取得新会话 id（无法继续后续步骤，请重试）");
     }
-    state.sessionId = resp.chatId;
-    state.createdSessions.push(resp.chatId);
-    onLog("info", `已自动新建大纲会话 ${resp.chatId.slice(0, 8)}…`);
+    if (resp.chatId) {
+      state.sessionId = resp.chatId;
+      state.createdSessions.push(resp.chatId);
+      onLog("info", `已自动新建大纲会话 ${resp.chatId.slice(0, 8)}…`);
+    }
     const outline = parseJsonOrFail(resp.text, { what: "故事大纲", onLog });
     return finishOutline(state, outline, onLog);
   }
-  const outlineText = await deepseekCompleteInSession("", {
+  const outlineText = await transportIn(state, {
     prompt: outlinePrompt,
-    chatId: state.sessionId,
     expectJson: true,
-    site: state.site,
-    cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
   });
   const outline = parseJsonOrFail(outlineText, { what: "故事大纲", onLog });
   return finishOutline(state, outline, onLog);
@@ -350,34 +846,218 @@ function finishOutline(state, outline, onLog) {
   return outline;
 }
 
-/**
- * 步骤 2：分镜设计 —— 新建会话（发送后从页面 URL 取得会话 id）。
- * 不注入任何技能清单（skill_keys 已废弃）。结果缓存到 state.shots。
- */
-export async function runStoryboardStep(state, { token = null, onLog = () => {} } = {}) {
-  // 正文模式（故事已导入）：复用导入会话，直接依据会话上下文中的故事全文分镜
-  if (state.storyImported) {
-    if (!state.sessionId) throw new Error("请先执行「故事导入」步骤");
+/** 外部对话强度 0-100：0=只原文；1-100=目标声音覆盖率，不是“每批至少一句” */
+function dialogueIntensityInstruction(level) {
+  const v = Math.min(100, Math.max(0, Math.round(Number(level) || 0)));
+  const band = v === 0 ? "仅原文对话" : v <= 20 ? "极简" : v <= 40 ? "克制" : v <= 60 ? "均衡" : v <= 80 ? "偏多" : "密集";
+  const density = v === 0 ? 0 : v <= 20 ? 10 : v <= 40 ? 25 : v <= 60 ? 50 : v <= 80 ? 70 : 90;
+  const detail = v === 0
+    ? "只遵循原文对话内容：不新增任何对白、心声、独白或旁白，也不新增 `<#...>` 声音标记；只扩写动作、过程与环境反馈。"
+    : `目标密度约 ${density}%。先内部识别本批可发声点（角色动作、对抗、危机、反应、转折、余波；纯环境/道具展示不算），原文声音点 100% 保留并计入覆盖，剩余可发声点按目标密度补写。一个对戏回合算一个可发声点，不按句数膨胀；目标数按可发声点数四舍五入，可发声点为 1 时视为 1 个应发声点。${
+      v >= 81
+        ? "几乎所有可发声点被覆盖；有画内角色/对抗时至少 1 条角色点睛短句或心声；对戏点写 2–3 句短回合交锋；沉默只作有功能的短暂停顿。"
+        : v >= 61
+          ? "大部分可发声点覆盖；只要本批有画内角色/对抗，就必须至少 1 条角色点睛短句或角色心声，不得整批只有旁白或纯动作；对戏点可写 2–3 句短回合，纯环境/赶路不硬凑。"
+          : v >= 41
+            ? "约一半可发声点覆盖；关键节点点睛，转场克制。"
+            : "只补最关键的可发声点，不硬凑。"
+    }新增声音中角色对白/角色心声至少占 70%，<#旁白:...> 不超过 20%；原文就是旁白叙事或本段无角色/对抗时可例外。无角色、无对抗、纯环境段落允许零新增声音；强度 ≥61 且段内有画内角色/对抗时，旁白不得作为唯一新增声音。`;
+  return `【对话强度：${v}/100（${band}）】\n${detail}\n外部传值优先于技能文档中的任何默认建议；原文已有台词/字幕/音效/环境音逐字保留，新增声音标记不得改变剧情走向、不得新增角色/场景/道具。`;
+}
+
+/** 前置扩写：skill.md + 本批故事原文一次性发送，纯文本输入输出，无 JSON / 编号标题 */
+async function expandBatchSource(state, batch, expandTpl, { onLog, token, what }) {
+  const source = String(batch?.source_text || "").trim();
+  if (!source) throw new Error(`${what}：规划未截取到本批故事正文`);
+  const llmState = { ...state, systemExtra: "" }; // 技能文档直接写入 prompt，Himo 气泡可见
+  const prompt = [
+    "【技能文档：分镜扩写】",
+    String(expandTpl || "").trim(),
+    "",
+    "【本批故事原文】",
+    source,
+    "",
+    `【本批摘要（仅供承接定位，不得替代故事正文）】\n${String(batch?.summary || "").slice(0, 120)}`,
+    dialogueIntensityInstruction(state.dialogueIntensity),
+    ...(String(state.sceneStyleOverview || "").trim() ? [
+      "【场景与风格概述（仅作视觉基调约束，禁止写入扩写正文/台词/旁白）】",
+      String(state.sceneStyleOverview).trim(),
+    ] : []),
+    "",
+    "请严格按上述技能文档把【本批故事原文】扩写成普通故事正文。只输出扩写后的故事正文，不输出 JSON、不输出编号标题、不输出解释。原文已有台词/字幕/音效/环境音逐字保留。声音密度按可发声点近似执行，不输出统计；不得为凑百分比新增角色、场景或剧情。强度 ≥61 且本批有画内角色/对抗时，至少写 1 条角色点睛短句或角色心声，不得整批只有旁白或纯动作。",
+  ].filter(Boolean).join("\n");
+
+  let text = "";
+  let lastErr = "";
+  for (let attempt = 0; attempt < 3 && !text; attempt += 1) {
     checkCancelled(token);
-    onLog("info", "在故事会话内依据全文进行分镜设计（storyboard-design，通常 40-120s）…");
-    const sbTpl = await loadSkill("storyboard-design");
-    const sbPrompt = fillTemplate(sbTpl, {
-      input:
-        "（分镜指令）本会话上方已完整发送故事全文。请通读全文，依据故事全文做分镜设计，" +
-        "不要遗漏主线与关键情节；全文中的台词、字幕、音效/环境音、运镜等制作要素" +
-        "必须逐场原样保留，台词保留原句全文与说话人，一句都不许丢；无台词的场次显式写「无台词」。",
+    try {
+      const resp = await askCompact(llmState, { prompt, what, onLog, stepKey: "expand" });
+      text = String(resp.text || "").trim();
+      if (!text) lastErr = "扩写返回空文本";
+    } catch (e) {
+      lastErr = e?.message || String(e);
+    }
+    if (!text && attempt < 2) {
+      onLog("warn", `${what} 第 ${attempt + 1} 次失败（${lastErr}），重试…`);
+      await humanGap(2, 5);
+    }
+  }
+  if (!text) {
+    onLog("warn", `${what} 失败（${lastErr}），降级使用规划截取的故事原文`);
+    return source;
+  }
+  return text;
+}
+
+async function runStoryboardCompact(state, { token, onLog, onBatchSync = null, retryIndices = [] }) {
+  if (!state.storyText) throw new Error("请先执行「分镜规划」步骤");
+  // 策略3：分镜规划是唯一入口，必须先执行并确认规划表，不降级为按字数分片
+  if (!state.planReady || !Array.isArray(state.planBatches) || !state.planBatches.length) {
+    throw new Error("请先执行「分镜规划」并在规划表中确认，再执行分镜设计（本方案不再按固定字数分片）");
+  }
+  checkCancelled(token);
+  const sbTpl = await loadSkill("storyboard-design");
+  const packets = state.planBatches.map((bt) => buildStoryboardPacketFromPlan(state, bt));
+  // 断点续跑：每批成功结果按 batch_index 缓存，重跑/重试时复用，避免重复请求与重复写入
+  if (!state.storyboardDone || typeof state.storyboardDone !== "object" || Array.isArray(state.storyboardDone)) {
+    state.storyboardDone = {};
+  }
+  if (!state.expandedDone || typeof state.expandedDone !== "object" || Array.isArray(state.expandedDone)) {
+    state.expandedDone = {};
+  }
+  const done = state.storyboardDone;
+  const expanded = state.expandedDone;
+  const force = new Set((Array.isArray(retryIndices) ? retryIndices : []).map(Number));
+  // 勾选「分镜扩写」时先逐批扩写原文，再做分镜设计；未勾选保持原流程
+  const useExpand = !!state.expandSelected;
+  let expandTpl = "";
+  if (useExpand) {
+    expandTpl = String(state.expandDoc || "").trim();
+    if (!expandTpl) {
+      try { expandTpl = await loadSkill("storyboard-expand"); }
+      catch (e) { onLog("warn", `未找到「分镜扩写」技能文档（${e?.message || e}），本步按原流程设计`); }
+    }
+    if (expandTpl) onLog("info", "已启用前置扩写：用「分镜扩写」逐批扩写原文后再做分镜设计");
+  }
+  const collected = [];
+  const failures = [];
+  let globalPrompt = String(state.globalPrompt || "");
+  onLog("info", `分镜设计：按规划表 ${packets.length} 批生成（每批镜头数由规划决定）${force.size ? `，重试 ${force.size} 批` : ""}…`);
+
+  for (let i = 0; i < packets.length; i += 1) {
+    checkCancelled(token);
+    const packet = packets[i];
+    const key = String(packet.chunkIndex);
+    const intensity = Math.min(100, Math.max(0, Math.round(Number(state.dialogueIntensity ?? 70))));
+    // 扩写缓存按「批次:对话强度」隔离：拖到 100 时必须按新覆盖率重新扩写
+    const expandKey = `${key}:${intensity}`;
+    // 已成功的批次直接复用，不重复请求、不重复写入导演台
+    if (!force.has(packet.chunkIndex) && Array.isArray(done[key])) {
+      collected.push(...done[key]);
+      continue;
+    }
+    if (i > 0) await humanGap(2, 5);
+    if (useExpand && expandTpl && !expanded[expandKey]) {
+      expanded[expandKey] = await expandBatchSource(state, state.planBatches[i], expandTpl, {
+        onLog, token, what: `${packet.label} 前置扩写`,
+      });
+    }
+    if (expanded[expandKey]) {
+      packet.prompt = buildStoryboardPacketFromPlan(state, state.planBatches[i], expanded[expandKey], {
+        expandEnabled: true,
+        dialogueIntensity: state.dialogueIntensity,
+      }).prompt;
+    }
+    const prompt = fillTemplate(sbTpl, {
+      input: packet.prompt,
       timeline_digest: state.timelineDigest,
       frame_rate: state.frameRate,
     });
-    const sbText = await deepseekCompleteInSession("", {
-      prompt: sbPrompt,
-      chatId: state.sessionId,
-      expectJson: true,
-      site: state.site,
-      cdpEndpoint: state.cdp,
-      timeoutMs: LONG_TIMEOUT_MS,
+    // 批级重试：单批 JSON 解析失败 / 缺 segments 时最多重试 3 次，不中断整批任务
+    let shots = null;
+    let resp = null;
+    let lastErr = "";
+    for (let attempt = 0; attempt < 3 && !shots; attempt += 1) {
+      try {
+        resp = await askCompactJson(state, {
+          prompt,
+          what: `分镜设计 ${packet.label}`,
+          onLog,
+          stepKey: "storyboard",
+        });
+        shots = Array.isArray(resp.json?.segments) && resp.json.segments.length
+          ? resp.json.segments
+          : (Array.isArray(resp.json) ? resp.json : null);
+        if (!shots) lastErr = "返回 JSON 缺少 segments 数组";
+      } catch (e) {
+        lastErr = e?.message || String(e);
+      }
+      if (!shots && attempt < 2) {
+        onLog("warn", `${packet.label} 第 ${attempt + 1} 次失败（${lastErr}），重试…`);
+        await humanGap(2, 5);
+      }
+    }
+    if (!shots) {
+      // fail-soft：记录失败批次并继续后续批次，不让一批拖垮整次任务
+      failures.push({ batch_index: packet.chunkIndex, label: packet.label, error: lastErr });
+      delete done[key];
+      state.storyboardFailures = failures.slice();
+      onLog("error", `${packet.label} 分镜失败（已重试 3 次）：${lastErr}`);
+      continue;
+    }
+    const normalized = normalizeStoryboardShots(shots, packet.chunkIndex);
+    done[key] = normalized;
+    collected.push(...normalized);
+    state.shots = collected.slice();
+    if (resp.chatId) state.storyboardChatId = resp.chatId;
+    const gp = String(resp.json?.global_prompt || "").trim();
+    // 全局提示词是全片级约束：只取第一批有效值，后续批次不再累积
+    if (!globalPrompt && gp) globalPrompt = gp;
+    state.globalPrompt = globalPrompt;
+    state.storyboardFailures = failures.slice();
+    // 逐批即时写入导演台：只追加本批新镜头
+    if (onBatchSync && normalized.length) onBatchSync(normalized, state.globalPrompt);
+    onLog("success", `${packet.label} 分镜完成：${shots.length} 个镜头（累计 ${collected.length}）`);
+  }
+  state.shots = collected;
+  state.globalPrompt = globalPrompt;
+  state.storyboardFailures = failures.slice();
+  if (!collected.length) throw new Error("分镜提取失败：没有生成任何镜头");
+  if (failures.length) {
+    onLog("warn", `分镜部分完成：${collected.length} 个镜头，${failures.length} 批失败（可点「重试失败批次」继续）`);
+  } else {
+    if (state.globalPrompt) onLog("success", `全局提示词已生成（${state.globalPrompt.length} 字，写入导演台时自动带入）`);
+    onLog("success", `分镜设计完成：${collected.length} 个镜头（后续步骤按引用继续）`);
+  }
+  return collected;
+}
+
+/**
+ * 步骤 2：分镜设计：compactImport 按故事片段分批生成；旧模式在会话内依据全文生成。
+ */
+export async function runStoryboardStep(state, { token = null, onLog = () => {}, onBatchSync = null, retryIndices = [] } = {}) {
+  if (state.storyImported) {
+    if (state.compactImport) return runStoryboardCompact(state, { token, onLog, onBatchSync, retryIndices });
+    if (state.site && !state.sessionId) throw new Error("请先执行「故事导入」步骤");
+    checkCancelled(token);
+    onLog("info", state.site
+      ? "在故事会话内依据全文进行分镜设计（storyboard-design，通常 40-120s）…"
+      : "服务端模式：依据已导入的故事全文进行分镜设计（storyboard-design，通常 40-120s）…");
+    const sbTpl = await loadSkill("storyboard-design");
+    const storyContext = state.site
+      ? ""
+      : `【故事全文】\n${state.storyText || ""}\n\n`;
+    const sbPrompt = fillTemplate(sbTpl, {
+      input:
+        storyContext +
+        "（分镜指令）请依据故事全文做分镜设计，不要遗漏主线与关键情节；" +
+        "台词、字幕、音效/环境音、运镜等制作要素必须逐场原样保留，台词保留原句全文与说话人。",
+      timeline_digest: state.timelineDigest,
+      frame_rate: state.frameRate,
     });
-    state.storyboardChatId = state.sessionId;
+    const sbText = await transportIn(state, { prompt: sbPrompt, expectJson: true });
+    state.storyboardChatId = state.site ? state.sessionId : "";
     const sb = parseJsonOrFail(sbText, { what: "分镜设计", onLog });
     const shots = Array.isArray(sb.segments) && sb.segments.length
       ? sb.segments
@@ -388,10 +1068,9 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
     if (state.globalPrompt) {
       onLog("success", `全局提示词已生成（${state.globalPrompt.length} 字，写入导演台时自动带入）`);
     }
-    onLog("success", `分镜设计完成：${shots.length} 个镜头（后续步骤在故事会话内继续）`);
+    onLog("success", `分镜设计完成：${shots.length} 个镜头`);
     return shots;
   }
-  // 会话模式（故事大纲 JSON 已提取）：新建会话，用大纲摘要做分镜（行为不变）
   if (!state.outline) throw new Error("请先执行「故事大纲」步骤");
   checkCancelled(token);
   onLog("info", "新建会话并进行分镜设计（storyboard-design，通常 40-120s）…");
@@ -401,21 +1080,15 @@ export async function runStoryboardStep(state, { token = null, onLog = () => {} 
     timeline_digest: state.timelineDigest,
     frame_rate: state.frameRate,
   });
-  const sbResp = await deepseekCompleteNewSession("", {
-    prompt: sbPrompt,
-    expectJson: true,
-    site: state.site,
-    cdpEndpoint: state.cdp,
-    timeoutMs: LONG_TIMEOUT_MS,
-  });
+  const sbResp = await transportNew(state, { prompt: sbPrompt, expectJson: true, keepSession: true });
   const chatId = sbResp.chatId;
-  if (!chatId) {
+  if (state.site && !chatId) {
     throw new Error("分镜设计已完成，但未能从页面取得新会话 id（无法继续后续步骤，请重试）");
   }
-  onLog("success", `新会话 ${chatId.slice(0, 8)}… 已建立`);
+  if (chatId) onLog("success", `新会话 ${chatId.slice(0, 8)}… 已建立`);
   if (!state.storyboardChatId) {
     state.storyboardChatId = chatId;
-    state.createdSessions.push(chatId);
+    if (chatId && !state.createdSessions.includes(chatId)) state.createdSessions.push(chatId);
   }
   const sb = parseJsonOrFail(sbResp.text, { what: "分镜设计", onLog });
   const shots = Array.isArray(sb.segments) && sb.segments.length
@@ -445,18 +1118,20 @@ export async function runSubjectsStep(state, { token = null, onLog = () => {} } 
     ? state.existingSubjects.map((s) => `- ${s.name || "(未命名)"}：${(s.description || "").slice(0, 80)}`).join("\n")
     : "（暂无已有主体）";
   const charTpl = await loadSkill("character-design");
-  const charInput = state.storyImported
-    ? "（主体指令）本会话上方已完整发送故事全文，且已给出分镜设计结果。" +
-      "请依据故事全文与分镜，设计故事中需要出场的主体（角色 / 场景 / 物件），" +
-      "并按任务要求输出 JSON。主体描述要贴合故事原文设定，不要虚构原文没有的特征。"
-    : `${storyDigest(state.outline)}\n\n大纲列出的出场主体：\n${castDigest(state.outline)}`;
+  const charInput = state.compactImport && state.storyImported
+    ? buildSubjectPacket(state)
+    : state.storyImported
+      ? "（主体指令）请依据故事与分镜，设计故事中需要出场的主体（角色 / 场景 / 物件），" +
+        "并按任务要求输出 JSON。主体描述要贴合故事原文设定，不要虚构原文没有的特征。"
+      : `${storyDigest(state.outline)}\n\n大纲列出的出场主体：\n${castDigest(state.outline)}`;
   const charPrompt = fillTemplate(charTpl, {
     input: charInput,
     characters: existingDigest,
     timeline_digest: shotListDigest(state.shots),
   });
-  const charRes = await genJsonInSession(state, chatId, charPrompt, "主体设计", onLog);
+  const charRes = await genJsonInSession(state, chatId, charPrompt, "主体设计", onLog, "subjects");
   state.characters = Array.isArray(charRes.subjects) ? charRes.subjects : [];
+  attachBibleIds(state);
   onLog("success", `主体设计完成：${state.characters.length} 个主体`);
   return state.characters;
 }
@@ -479,11 +1154,13 @@ export async function runFirstframeStep(state, { token = null, onLog = () => {} 
   const chatId = state.storyboardChatId || state.sessionId;
   const ffTpl = await loadSkill("firstframe-design");
   const ffPrompt = fillTemplate(ffTpl, {
-    input: missing
-      .map(({ i, s }) => `镜头 ${i + 1}：${(s.prompt || "").slice(0, 160)}`)
-      .join("\n"),
+    input: state.compactImport && state.storyImported
+      ? buildFirstframePacket(state, missing)
+      : missing
+        .map(({ i, s }) => `镜头 ${i + 1}：${(s.prompt || "").slice(0, 160)}`)
+        .join("\n"),
   });
-  const ff = await genJsonInSession(state, chatId, ffPrompt, "首帧图提示词", onLog);
+  const ff = await genJsonInSession(state, chatId, ffPrompt, "首帧图提示词", onLog, "firstframe");
   const fills = Array.isArray(ff.segments) ? ff.segments : [];
   const updated = [];
   for (const f of fills) {
@@ -514,64 +1191,203 @@ export async function runAudioStep(state, { token = null, onLog = () => {} } = {
   onLog("info", "音频设计（audio-design）…");
   const chatId = state.storyboardChatId || state.sessionId;
   const audioTpl = await loadSkill("audio-design");
-  const audioInput = state.storyImported
-    ? "（音频指令）本会话上方已完整发送故事全文，且已给出分镜设计结果。" +
-      "请依据故事全文与分镜设计音频条目（台词 / 配音 / 音效 / 环境音等），并按任务要求输出 JSON。" +
-      "台词与音效要以故事原文为准，不要虚构原文没有的内容。"
-    : storyDigest(state.outline);
+  const audioInput = state.compactImport && state.storyImported
+    ? buildAudioPacket(state)
+    : state.storyImported
+      ? "（音频指令）请依据故事与分镜设计音频条目（台词 / 配音 / 音效 / 环境音等），并按任务要求输出 JSON。" +
+        "台词与音效要以故事原文为准，不要虚构原文没有的内容。"
+      : storyDigest(state.outline);
   const audioPrompt = fillTemplate(audioTpl, {
     input: audioInput,
     timeline_digest: shotListDigest(state.shots),
   });
-  const audioRes = await genJsonInSession(state, chatId, audioPrompt, "音频设计", onLog);
+  const audioRes = await genJsonInSession(state, chatId, audioPrompt, "音频设计", onLog, "audio");
   state.audios = Array.isArray(audioRes.subjects) ? audioRes.subjects : [];
+  attachBibleIds(state);
   onLog("success", `音频设计完成：${state.audios.length} 条`);
   return state.audios;
 }
 
 /**
- * 步骤 6：批量分镜转 H3 提示词（不注入 skills guide / skill_notes）。
- * 会话轮换策略：新开会话 → 随机咨询 1-3 个分镜 → 关闭该会话 → 再开新会话，
+ * 补救：站点已有输入/输出，但本次调用因风控 / 锁占用 / 前端超时失败时，
+ * 不重复发送，直接把「最后一次助手回复」按步骤解析并写回 state。
+ * 由 HimoTaskList 的「获取最后一次输出」按钮调用。
+ */
+export function applyLastReply(state, stepKey, text, onLog = () => {}) {
+  const raw = String(text || "").trim();
+  if (!raw) throw new Error("最后一次回复为空");
+  const key = String(stepKey || "");
+
+  if (key === "plan") {
+    // 站点已有规划输出但本次未检测到回复流：只把最后回复按当前失败片段落盘，不重新发送
+    const plan = validateBeatPlan(parseJsonOrFail(raw, { what: "分镜规划", onLog }));
+    if (!plan) throw new Error("分镜规划补救失败：最后回复不是有效规划表");
+    const text = String(state.storyText || "");
+    const chunks = splitStoryChunksImpl(text, effectivePlanChunkSize(state));
+    const at = Math.min(Math.max(0, Number(state.planChunkIndex) || 0), Math.max(0, chunks.length - 1));
+    if (!chunks[at]) throw new Error("分镜规划补救失败：未找到对应的故事片段");
+    state.planSourceText = planSourceKey(state, text);
+    const chunk = { index: at + 1, text: chunks[at] };
+
+    const sliced = plan.beat_plan.map((b) => ({
+      ...b,
+      source_text: sourceTextForRange(chunk.text, b),
+    }));
+    // 补救读取也要本地强制分批，保持与正常规划一致
+    const forcedBatches = enforcePlanBatches(sliced, plan, state);
+    if (forcedBatches.length > (Array.isArray(plan.batches) ? plan.batches.length : 0)) {
+      onLog("warn", `最后回复只给出 ${Array.isArray(plan.batches) ? plan.batches.length : 0} 批，本地已拆成 ${forcedBatches.length} 批`);
+    }
+    const beatMap = {};
+    for (const b of sliced) {
+      const idx = (Array.isArray(state.beatPlan) ? state.beatPlan.length : 0) + 1;
+      beatMap[b.index] = idx;
+      state.beatPlan.push({ ...b, index: idx });
+    }
+    for (const bt of forcedBatches) {
+      const beat_indices = bt.beat_indices.map((idx) => beatMap[idx]).filter(Boolean);
+      if (!beat_indices.length) continue;
+      const source_text = sourceTextForRange(chunk.text, bt);
+      const summary = String(bt.summary || "").slice(0, 120)
+        || beat_indices.map((n) => state.beatPlan.find((x) => x.index === n)?.event)
+          .filter(Boolean).join("；").slice(0, 120);
+      state.planBatches.push({
+        batch_index: state.planBatches.length + 1,
+        beat_indices,
+        summary,
+        source_mode: bt.source_mode || "line",
+        source_start: bt.source_start,
+        source_end: bt.source_end,
+        source_text,
+        context_chars: source_text.length,
+      });
+    }
+    state.planCursor = plan.next_cursor || state.planCursor + chunk.text.length;
+    state.planSessionChars += chunk.text.length + raw.length;
+    if (plan.need_new_session) {
+      state.planChatId = "";
+      state.planSessionChars = 0;
+      state.planSessionsUsed = (Number(state.planSessionsUsed) || 0) + 1;
+    } else {
+      state.planChatId = state.planRespChatId || state.planChatId || "";
+    }
+    state.planChunkIndex = at + 1;
+    if (state.planChunkIndex >= chunks.length) {
+      state.planMeta = {
+        total_beats: state.beatPlan.length,
+        total_batches: state.planBatches.length,
+        sessions_used: (Number(state.planSessionsUsed) || 0) + (state.planChatId ? 1 : 0),
+        version: 1,
+      };
+      state.planReady = false;
+      onLog("success", `已从最后回复恢复分镜规划：${state.planMeta.total_beats} 镜 / ${state.planMeta.total_batches} 批（未重复发送）`);
+    } else {
+      onLog("warn", `已从最后回复恢复第 ${at + 1}/${chunks.length} 片规划，自动继续剩余片段（不重复发送）`);
+    }
+    return state.planMeta;
+  }
+
+  if (key === "outline") {
+    const outline = parseJsonOrFail(raw, { what: "故事大纲", onLog });
+    return finishOutline(state, outline, onLog);
+  }
+
+  if (key === "storyboard") {
+    const sb = parseJsonOrFail(raw, { what: "分镜设计", onLog });
+    const shots = Array.isArray(sb.segments) && sb.segments.length
+      ? sb.segments
+      : (Array.isArray(sb) ? sb : null);
+    if (!shots) throw new Error("分镜补救失败：最后回复缺少 segments 数组");
+    state.shots = shots;
+    state.globalPrompt = String(sb.global_prompt || "").trim();
+    if (!state.storyboardChatId) state.storyboardChatId = String(state.sessionId || "");
+    if (state.storyboardChatId && !state.createdSessions.includes(state.storyboardChatId)) {
+      state.createdSessions.push(state.storyboardChatId);
+    }
+    onLog("success", `已从最后回复恢复分镜设计：${shots.length} 个镜头（未重复发送）`);
+    return shots;
+  }
+
+  if (key === "subjects") {
+    const res = parseJsonOrFail(raw, { what: "主体设计", onLog });
+    state.characters = Array.isArray(res.subjects) ? res.subjects : [];
+    onLog("success", `已从最后回复恢复主体设计：${state.characters.length} 个主体（未重复发送）`);
+    return state.characters;
+  }
+
+  if (key === "firstframe") {
+    const res = parseJsonOrFail(raw, { what: "首帧图提示词", onLog });
+    const fills = Array.isArray(res.segments) ? res.segments : [];
+    const updated = [];
+    for (const f of fills) {
+      const idx = (f.index || 0) - 1;
+      if (!state.shots[idx]) continue;
+      if (f.first_frame_prompt) state.shots[idx].first_frame_prompt = f.first_frame_prompt;
+      if (f.last_frame_prompt) state.shots[idx].last_frame_prompt = f.last_frame_prompt;
+      updated.push({ index: idx + 1, first: !!f.first_frame_prompt, last: !!f.last_frame_prompt });
+    }
+    onLog("success", `已从最后回复恢复首/尾帧提示词：${updated.length} 个镜头（未重复发送）`);
+    return updated;
+  }
+
+  if (key === "audio") {
+    const res = parseJsonOrFail(raw, { what: "音频设计", onLog });
+    state.audios = Array.isArray(res.subjects) ? res.subjects : [];
+    onLog("success", `已从最后回复恢复音频设计：${state.audios.length} 条（未重复发送）`);
+    return state.audios;
+  }
+
+  throw new Error(`「${key}」暂不支持从最后回复自动恢复，请手动确认后重试`);
+}
+
+/**
+ * 步骤 6：批量分镜转 H3 提示词（使用 h3-writing-guide 技能文档；不注入 skill_notes）。
+ * 会话轮换策略：新开会话 → 随机咨询 1-2 个分镜 → 关闭该会话 → 再开新会话，
  * 循环直到全部转换（降低单会话高频连发触发站点风控的概率）。
- * 解析失败 / 缺字段 / 疑似串轮时**不自动追问**，弹出对话框展示原始提示词与
- * 最后回复，由用户决定「采纳 / 重试 / 跳过」；重试必须用户逐次确认。
+ * 调用失败时先直接读取站点最后回复（页面有产出但不代表调用成功）；仍拿不到
+ * 或解析失败 / 缺字段 / 疑似串轮时，在任务列表内联显示「跳过 / 拉取最后回复 /
+ * 重试」三个按钮，重试必须用户逐次确认。
  * 结果写回 state.shots[i].h3。
  */
 export async function runH3Step(
   state,
-  { token = null, onLog = () => {}, askH3Fail = null } = {}
+  { token = null, onLog = () => {}, askH3Fail = null, onBatchSync = null } = {}
 ) {
   if (!Array.isArray(state.shots) || !state.shots.length) {
     throw new Error("请先执行「分镜设计」步骤");
   }
   const total = state.shots.length;
-  // 写作指南整批只拉取一次（60s 缓存），注入每镜的 system
+  // 网页 H3 技能文档整批只拉取一次（60s 缓存），注入每镜的 system
   const system = await buildWebChatH3System();
-  onLog("info", `批量转换 ${total} 个镜头为 H3 提示词（新开会话 → 随机 1-3 镜 → 关闭会话 → 轮换）…`);
+  onLog("info", state.compactImport
+    ? `批量转换 ${total} 个镜头为 H3 提示词（每镜独立上下文包：当前镜头 + 引用主体/音频/原文）…`
+    : `批量转换 ${total} 个镜头为 H3 提示词（始终新开会话，不复用分镜/故事会话 → 随机 1-2 镜 → 关闭会话 → 轮换）…`);
   // 会话轮换状态：chatId 为空表示下次发送要开新会话
   let chatId = "";
   let usedInSession = 0;
-  let sessionQuota = 1 + Math.floor(Math.random() * 3); // 本会话计划 1-3 镜
+  let sessionQuota = 1 + Math.floor(Math.random() * 2); // 本会话计划 1-2 镜
   // 关闭当前会话；删除失败则保留 id 到 createdSessions，供「清理会话」重试
+  // （服务端模式无站点会话，恒为 no-op）
   const closeSession = async () => {
-    if (!chatId) return;
+    if (!state.site || !chatId) return;
     const cid = chatId;
     chatId = "";
     usedInSession = 0;
-    sessionQuota = 1 + Math.floor(Math.random() * 3);
+    sessionQuota = 1 + Math.floor(Math.random() * 2);
     try {
       await deepseekDeleteSession("", cid, state.site, state.cdp);
+      state.createdSessions = state.createdSessions.filter((x) => x !== cid);
       onLog("info", `已关闭会话 ${cid.slice(0, 8)}…`);
     } catch (e) {
       if (!state.createdSessions.includes(cid)) state.createdSessions.push(cid);
       onLog("warn", `关闭会话 ${cid.slice(0, 8)}… 失败（稍后可用「清理会话」重试）：${e.message || e}`);
     }
   };
-  // 发送一镜：有会话在同会话追问；无会话则新开会话（首镜即新会话首条消息）
+  // 发送一镜：proxy 按配额轮换会话；服务端按无历史小包调用
   const askShot = async (prompt) => {
     checkCancelled(token);
-    if (chatId) {
-      const text = await deepseekCompleteInSession("", {
+    if (state.site && chatId) {
+      const r = await deepseekCompleteInSessionMeta("", {
         site: state.site,
         system,
         prompt,
@@ -580,23 +1396,33 @@ export async function runH3Step(
         cdpEndpoint: state.cdp,
         timeoutMs: LONG_TIMEOUT_MS,
       });
+      mirrorSentUser(state, r.sentText, prompt);
+      mirrorAssistant(state, r.text);
       usedInSession += 1;
-      return text;
+      return r.text;
     }
-    const resp = await deepseekCompleteNewSession("", {
+    if (!state.site) {
+      state.lastContextChars = contextCharCount(prompt);
+      return serverComplete(state, { system, prompt });
+    }
+    const resp = await deepseekCompleteNewSessionMeta("", {
       site: state.site,
       system,
       prompt,
       expectJson: true,
       cdpEndpoint: state.cdp,
       timeoutMs: LONG_TIMEOUT_MS,
+      keepSession: true,
     });
+    mirrorSentUser(state, resp.sentText, prompt);
+    mirrorAssistant(state, resp.text);
     if (!resp.chatId) {
       throw new Error("已发送但未能取得新会话 id（无法继续会话轮换）");
     }
     chatId = resp.chatId;
+    if (!state.createdSessions.includes(chatId)) state.createdSessions.push(chatId);
     usedInSession = 1;
-    onLog("info", `已开新会话 ${resp.chatId.slice(0, 8)}…（本会话计划 ${sessionQuota} 镜）`);
+    onLog("info", `已开新会话 ${chatId.slice(0, 8)}…（本会话计划 ${sessionQuota} 镜）`);
     return resp.text;
   };
   // 纠正追问提示（仅在用户点「重试」后发送）
@@ -620,7 +1446,7 @@ export async function runH3Step(
   const failed = [];
   for (let i = 0; i < total; i++) {
     checkCancelled(token);
-    // 会话轮换：上一镜已用满本会话配额（随机 1-3 镜）→ 关闭当前会话，本镜开新会话。
+    // 会话轮换：上一镜已用满本会话配额（随机 1-2 镜）→ 关闭当前会话，本镜开新会话。
     // 放在循环开头，覆盖成功 / 跳过 / 失败等所有 continue 路径
     if (chatId && usedInSession >= sessionQuota) {
       const gap = 3 + Math.floor(Math.random() * 4);
@@ -637,65 +1463,82 @@ export async function runH3Step(
     }
     const shot = state.shots[i];
     const sec = Number(shot.duration_seconds) > 0 ? Number(shot.duration_seconds) : 5;
-    const prompt = `Duration: ${sec}s.\nShot description:\n${shot.prompt || ""}`;
+    const prompt = state.compactImport
+      ? buildShotH3Packet(state, i)
+      : `Duration: ${sec}s.\nShot description:\n${shot.prompt || ""}`;
+    if (state.compactImport) state.lastContextChars = contextCharCount(prompt);
     let reply = "";
     try {
       reply = await askShot(prompt);
     } catch (e) {
-      // 发送层面失败弹窗由用户决定（不自动重发）：
-      // - 疑似风控：可「拉取会话最后回复」——发送可能已上屏但回复流未捕获，
-      //   从 DOM 读最后一条助手回复（不发送任何消息），拉到的旧回复由串轮检测拦截
-      // - 重试 = 重发该镜提示词（内容未上屏或未获回复时，不构成重复内容）
       const isRisk = !!e?.risk || RISK_HINTS.some((w) => String(e?.message || "").includes(w));
       let reason = isRisk
         ? `疑似站点风控（发送未生效 / 未检测到回复）：${e?.message || e}`
         : `发送失败：${e?.message || e}`;
       console.log(`[MRD 导入] 镜头 ${i + 1} ${reason}`);
-      if (!askH3Fail) {
-        failed.push(`#${i + 1} ${reason}`);
-        onLog("warn", `镜头 ${i + 1} ${reason}`);
-        continue;
-      }
-      let decided = false;
-      while (!decided) {
-        const decision = await askH3Fail({
-          shotIndex: i + 1,
-          total,
-          reason,
-          prompt,
-          reply: "",
-          canPull: isRisk,
-        });
-        if (decision === "pull") {
-          onLog("info", "拉取会话最后回复（不发送任何消息）…");
-          const r = await webchatLastReply({
-            site: state.site,
-            chatId,
-            cdpEndpoint: state.cdp,
-          });
+      // 调用失败 ≠ 站点没有产出：先直接读取最后回复，不重发、不弹风控提示。
+      // 只有在确实拉不到时才进入内联「跳过 / 拉取最后回复 / 重试」决策。
+      if (state.site && chatId) {
+        onLog("info", `镜头 ${i + 1} 调用未取到回复，先读取站点最后回复（不重新发送）…`);
+        try {
+          const r = await webchatLastReply({ site: state.site, chatId, cdpEndpoint: state.cdp });
           if (r.ok && String(r.text || "").trim()) {
             reply = r.text;
-            decided = true; // 拿到回复 → 进入解析决策循环（串轮检测拦截陈旧内容）
+            onLog("info", `镜头 ${i + 1} 已读取站点最后回复（${reply.length} 字），直接解析`);
           } else {
-            reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
-            onLog("warn", `镜头 ${i + 1} ${reason}`);
+            onLog("warn", `镜头 ${i + 1} 读取最后回复失败：${r.error || "会话无回复"}`);
           }
-        } else if (decision === "retry") {
-          try {
-            reply = await askShot(prompt);
-            decided = true;
-          } catch (e2) {
-            reason = `重试仍失败：${e2?.message || e2}`;
-            onLog("warn", `镜头 ${i + 1} ${reason}`);
-          }
-        } else {
-          // skip / 关闭对话框
-          failed.push(`#${i + 1} 已跳过（${reason}）`);
-          onLog("warn", `镜头 ${i + 1} 已跳过`);
-          decided = true;
+        } catch (e2) {
+          onLog("warn", `镜头 ${i + 1} 读取最后回复异常：${e2?.message || e2}`);
         }
       }
-      if (!reply) continue;
+      if (!reply) {
+        if (!askH3Fail) {
+          failed.push(`#${i + 1} ${reason}`);
+          onLog("warn", `镜头 ${i + 1} ${reason}`);
+          continue;
+        }
+        let decided = false;
+        while (!decided) {
+          const decision = await askH3Fail({
+            shotIndex: i + 1,
+            total,
+            reason,
+            prompt,
+            reply: "",
+            canPull: isRisk,
+          });
+          if (decision === "pull") {
+            onLog("info", "拉取会话最后回复（不发送任何消息）…");
+            const r = await webchatLastReply({
+              site: state.site,
+              chatId,
+              cdpEndpoint: state.cdp,
+            });
+            if (r.ok && String(r.text || "").trim()) {
+              reply = r.text;
+              decided = true; // 拿到回复 → 进入解析决策循环（串轮检测拦截陈旧内容）
+            } else {
+              reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
+              onLog("warn", `镜头 ${i + 1} ${reason}`);
+            }
+          } else if (decision === "retry") {
+            try {
+              reply = await askShot(prompt);
+              decided = true;
+            } catch (e2) {
+              reason = `重试仍失败：${e2?.message || e2}`;
+              onLog("warn", `镜头 ${i + 1} ${reason}`);
+            }
+          } else {
+            // skip
+            failed.push(`#${i + 1} 已跳过（${reason}）`);
+            onLog("warn", `镜头 ${i + 1} 已跳过`);
+            decided = true;
+          }
+        }
+        if (!reply) continue;
+      }
     }
     // 解析 + 用户决策循环：任何重发都必须经用户确认（防风控封号）
     const prev = i > 0 ? state.shots[i - 1]?.h3 : null;
@@ -728,14 +1571,15 @@ export async function runH3Step(
         prompt,
         reply,
       });
-      if (decision === "adopt") {
-        if (!obj) {
-          onLog("warn", `镜头 ${i + 1}：回复中未找到 JSON 结构，无法采纳（已按失败处理）`);
-          failed.push(`#${i + 1} 采纳失败：回复中无 JSON 结构`);
-          obj = null;
+      if (decision === "pull") {
+        onLog("info", `镜头 ${i + 1} 拉取会话最后回复（不发送任何消息）…`);
+        const r = await webchatLastReply({ site: state.site, chatId, cdpEndpoint: state.cdp });
+        if (r.ok && String(r.text || "").trim()) {
+          reply = r.text;
+          continue; // 重新走宽松解析 + 串轮检测
         }
-        // 缺字段时按现状采纳（缺失字段置空），由用户在导演台手动补
-        break;
+        reason = r.ok ? "拉取完成，但会话中没有回复内容" : `拉取失败：${r.error}`;
+        onLog("warn", `镜头 ${i + 1} ${reason}`);
       }
       if (decision === "retry") {
         try {
@@ -752,6 +1596,7 @@ export async function runH3Step(
     }
     if (!obj) continue;
     shot.h3 = toH3(obj);
+    if (onBatchSync) onBatchSync({ index: i + 1, shotId: shot.id, h3: shot.h3 });
     onLog("info", `镜头 ${i + 1}/${total} 已转换`);
   }
   // 批量结束：关闭最后一个会话（无残留会话时为 no-op）
@@ -798,7 +1643,7 @@ export function buildSyncPayload(state, stepKey) {
       return {
         type: "h3",
         items: state.shots
-          .map((s, i) => ({ index: i + 1, h3: s.h3 }))
+          .map((s, i) => ({ index: i + 1, shotId: s.id, h3: s.h3 }))
           .filter((it) => it.h3 && typeof it.h3 === "object"),
       };
     default:
@@ -812,15 +1657,17 @@ export function buildSyncPayload(state, stepKey) {
  */
 export async function cleanupImportSessions(state, onLog = () => {}) {
   let removed = 0;
+  const deleted = new Set();
   for (const cid of state.createdSessions) {
     try {
       await deepseekDeleteSession("", cid, state.site, state.cdp);
+      deleted.add(cid);
       removed += 1;
     } catch (e) {
       onLog("warn", `删除会话 ${String(cid).slice(0, 8)}… 失败：${e.message || e}`);
     }
   }
-  state.createdSessions = state.createdSessions.slice(removed);
+  state.createdSessions = state.createdSessions.filter((cid) => !deleted.has(cid));
   if (removed) onLog("success", `已清理本次新建的 ${removed} 个会话`);
   return removed;
 }
@@ -845,5 +1692,35 @@ export async function closeStepSessions(state, onLog = () => {}) {
     }
   }
   if (removed) onLog("success", `已关闭大纲之后新建的 ${removed} 个会话（大纲会话保留）`);
+  return { removed, total: targets.length };
+}
+
+/**
+ * 关闭 Himo 导入会话时调用：把本次导入关联的站点会话全部关闭，
+ * 包括来源会话（state.sessionId，可能是 web-proxy 选定的会话或导入时新建的会话）
+ * 与后续步骤新建的会话。skipIds 用于避免与 Himo 会话自身已关闭的来源重复删除。
+ */
+export async function closeAllImportSessions(state, onLog = () => {}, skipIds = []) {
+  if (!state?.site) return { removed: 0, total: 0 };
+  const skip = new Set((skipIds || []).map(String).filter(Boolean));
+  const targets = [];
+  const add = (cid) => {
+    const id = String(cid || "");
+    if (id && !skip.has(id) && !targets.includes(id)) targets.push(id);
+  };
+  add(state.sessionId);
+  for (const cid of state.createdSessions || []) add(cid);
+  let removed = 0;
+  for (const cid of targets) {
+    try {
+      await deepseekDeleteSession("", cid, state.site, state.cdp);
+      removed += 1;
+      state.createdSessions = (state.createdSessions || []).filter((x) => x !== cid);
+      if (state.sessionId === cid) state.sessionId = "";
+    } catch (e) {
+      onLog("warn", `关闭站点会话 ${String(cid).slice(0, 8)}… 失败：${e.message || e}`);
+    }
+  }
+  if (removed) onLog("success", `已关闭本次导入关联的 ${removed} 个站点会话（含来源会话）`);
   return { removed, total: targets.length };
 }

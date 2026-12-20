@@ -64,7 +64,7 @@ _CM_DB_CACHE: list[dict] | None = None
 
 _GIT_TIMEOUT = 120  # clone/pull 上限秒
 _HTTP_TIMEOUT = 30
-_UA = "MiniMaxRefDirector-ExtMgmt/3.1.9"
+_UA = "MiniMaxRefDirector-ExtMgmt/4.1.0"
 # 网页兜底搜索用浏览器 UA(部分站点拒绝通用爬虫 UA)
 _UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                "AppleWebKit/537.36 (KHTML, like Gecko) "

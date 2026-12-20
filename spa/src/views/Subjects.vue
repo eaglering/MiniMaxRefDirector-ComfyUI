@@ -7,11 +7,18 @@ import {
   SUBJECT_TYPES, SUBJECT_TYPE_LABELS, makeSubject, isChildSubject,
 } from "../constants/subject.js";
 import SubjectCard from "../components/subjects/SubjectCard.vue";
+import ExcelImportDialog from "../components/storyboard/ExcelImportDialog.vue";
 
 const ws = useWorkspace();
 const activeTab = ref("Subject");
 const listRef = ref(null);
 const dragActive = ref(false);
+const showExcelImport = ref(false);
+
+function onExcelImported() {
+  ws.markDirty();
+  ws.saveNow?.();
+}
 
 const subjects = computed(() => ws.subjects.subjects);
 
@@ -37,13 +44,29 @@ async function onRemove(subj) {
   } catch {
     return;
   }
-  // 级联删除子主体
+  // 收集待删主体与子主体（uid + Audio 名），级联删除后同步清理分镜 override
+  const removed = subjects.value.filter(
+    (s) => s === subj || (s.ownerUid && s.ownerUid === subj.uid)
+  );
   for (let i = subjects.value.length - 1; i >= 0; i--) {
     const s = subjects.value[i];
     if (s === subj || (s.ownerUid && s.ownerUid === subj.uid)) {
       subjects.value.splice(i, 1);
     }
   }
+  ws.cleanupOverrideForRemoved(
+    removed.map((s) => s.uid),
+    removed.filter((s) => s.type === "Audio").map((s) => String(s.name || "").trim())
+  );
+  ws.markDirty();
+}
+
+// 子主体移除（参考音频「移除」/ 引用资源删除）：删全局子主体，并级联清理
+// 各分镜 override 中的同名副本与指向它的 audioRef
+function onChildRemoved(child) {
+  const idx = subjects.value.indexOf(child);
+  if (idx >= 0) subjects.value.splice(idx, 1);
+  ws.cleanupOverrideForRemoved([child.uid], [String(child.name || "").trim()]);
   ws.markDirty();
 }
 
@@ -60,6 +83,11 @@ async function onRemoveAll() {
   } catch {
     return;
   }
+  // 全部删除：同步清空各分镜 override 副本（所有顶层 uid + 全部 Audio 名）
+  ws.cleanupOverrideForRemoved(
+    subjects.value.filter((s) => !isChildSubject(s)).map((s) => s.uid),
+    subjects.value.filter((s) => s.type === "Audio").map((s) => String(s.name || "").trim())
+  );
   subjects.value.splice(0, subjects.value.length);
   ws.markDirty();
 }
@@ -141,6 +169,10 @@ function onDragLeave() {
       <div class="mrd-subjects-actions">
         <span class="mrd-drop-hint">支持拖放图片 / 音频 / 视频到页面直接新建</span>
         <el-button
+          size="small" plain :icon="'Upload'"
+          @click="showExcelImport = true"
+        >主体导入</el-button>
+        <el-button
           size="small" type="danger" plain :icon="'Delete'"
           :disabled="!subjects.some((s) => !isChildSubject(s))"
           @click="onRemoveAll"
@@ -159,10 +191,17 @@ function onDragLeave() {
           :can-remove="true"
           @change="ws.markDirty()"
           @remove="onRemove"
+          @child-removed="onChildRemoved"
         />
       </TransitionGroup>
       <el-empty v-if="!visibleOfTab.length" description="暂无主体，点击右上角新增或拖放文件" />
     </div>
+
+    <ExcelImportDialog
+      v-model="showExcelImport"
+      mode="subjects"
+      @imported="onExcelImported"
+    />
   </div>
 </template>
 

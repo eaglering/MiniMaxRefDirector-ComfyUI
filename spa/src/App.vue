@@ -3,9 +3,12 @@ import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "./stores/workspace.js";
+import { useHimo } from "./stores/himo.js";
 import { execWorkflow } from "./api/client.js";
+import HimoDrawer from "./components/himo/HimoDrawer.vue";
 
 const ws = useWorkspace();
+const himo = useHimo();
 const route = useRoute();
 const router = useRouter();
 
@@ -35,6 +38,7 @@ const menus = [
   { path: "/subjects", label: "主体管理", icon: "Avatar" },
   { path: "/storyboard", label: "分镜", icon: "Film" },
   { path: "/records", label: "生成记录", icon: "VideoCamera" },
+  { path: "/market", label: "技能市场", icon: "Goods" },
 ];
 
 const statusText = computed(() => {
@@ -109,6 +113,9 @@ function onMenu(path) {
         </button>
       </nav>
       <div class="mrd-topbar-right">
+        <el-button title="对话精灵 Himo" link @click="himo.drawerVisible = true">
+          <el-icon :size="20" color="#ffb74d"><ChatDotRound /></el-icon> <span>himo.</span>
+        </el-button>
         <span :class="statusClass">
           <i class="mrd-status-dot" />{{ statusText }}
         </span>
@@ -118,11 +125,11 @@ function onMenu(path) {
           @click="onExec('run')"
         >运行</el-button>
         <el-button
-          size="small" type="warning" plain :icon="'VideoPause'" :disabled="execBusy"
+          size="small" plain :icon="'VideoPause'" :disabled="execBusy"
           title="取消当前执行（中断队列，与 ComfyUI 页面取消按钮一致）"
           @click="onExec('cancel')"
         >取消</el-button>
-        <el-button size="small" text :icon="'Refresh'" @click="ws.saveNow()">立即保存</el-button>
+        <el-button size="small" :icon="'Refresh'" @click="ws.saveNow()">立即保存</el-button>
       </div>
     </header>
 
@@ -141,6 +148,9 @@ function onMenu(path) {
         <span>正在加载导演台数据…</span>
       </div>
     </main>
+
+    <!-- Himo 对话精灵抽屉 -->
+    <HimoDrawer />
   </div>
 </template>
 
@@ -192,6 +202,10 @@ function onMenu(path) {
 }
 
 .mrd-topbar-right { display: flex; align-items: center; gap: 12px; }
+.mrd-himo-entry:hover {
+  box-shadow: 0 0 12px rgba(108, 92, 231, 0.6);
+  transform: translateY(-1px);
+}
 .mrd-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #6b7488; }
 .mrd-status-dot { width: 7px; height: 7px; border-radius: 50%; background: #4b5266; display: inline-block; }
 .mrd-status--saving { color: #f5b544; }
