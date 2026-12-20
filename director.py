@@ -486,6 +486,7 @@ class MiniMaxRefDirector(io.ComfyNode):
                 "videos": prompt_res["videos"],
                 "prevImageFile": prompt_res["prevImageFile"],
                 "prevType": prompt_res["prevType"],
+                "prevSource": prompt_res.get("prevSource", ""),
                 "durationFrames": dur,
                 "startFrames": seg_start_frames,
                 "type": seg.get("type", "text"),

@@ -227,6 +227,7 @@ function pickChild(type) {
         ownerUid: props.subject.uid,
       };
       props.subjects.push(child);
+      appendChildMention(child);
       // Subject 父卡上传音频子主体 → 回写 audioRef
       if (type === "Audio" && props.subject.type === "Subject") {
         props.subject.audioRef = child.name;
@@ -254,14 +255,22 @@ function removeChild(child) {
   emit("child-removed", child);
 }
 
-// 点击子主体缩略图 → 在描述光标处插入 <@名>（childMentionInto 语义）
-function insertChildMention(child) {
+// 在描述末尾追加 <@子主体名>（上传引用资源后自动调用，点击缩略图也复用）
+function appendChildMention(child) {
+  const name = String(child?.name || "").trim();
+  if (!name) return;
   // relationship 为空（纯引用卡）时先恢复默认关系，使描述行可见
   if (!(props.subject.relationship || "").trim()) {
     props.subject.relationship = refDefaultRelationship(props.subject.type);
   }
-  const tag = `<@${(child.name || "").trim()}>`;
-  props.subject.description = (props.subject.description || "") + tag;
+  const tag = `<@${name}>`;
+  const desc = String(props.subject.description || "");
+  if (!desc.includes(tag)) props.subject.description = desc + tag;
+}
+
+// 点击子主体缩略图 → 在描述光标处插入 <@名>（childMentionInto 语义）
+function insertChildMention(child) {
+  appendChildMention(child);
   changed();
 }
 
@@ -339,6 +348,7 @@ async function uploadChildFile(option) {
       ownerUid: props.subject.uid,
     };
     props.subjects.push(child);
+    appendChildMention(child);
     // Subject 父卡上传音频子主体 → 回写 audioRef
     if (type === "Audio" && props.subject.type === "Subject") {
       props.subject.audioRef = child.name;

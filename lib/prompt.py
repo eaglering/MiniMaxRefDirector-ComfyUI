@@ -1140,6 +1140,7 @@ def build_h3_prompt(
     last_frame_pic = ""
     prev_image_file = ""
     prev_type = "image"
+    prev_source = ""
 
     if timeline_segment.get("type", "text") == "video":
         video_path = timeline_segment.get("imageFile", "")
@@ -1159,23 +1160,31 @@ def build_h3_prompt(
     else:
         if timeline_segment.get("type", "text") == "image":
             prev_image_file = timeline_segment.get("imageFile")
-        elif int(timeline_segment.get("guideStrength", 22)) > 0 and previous_timeline_segment is not None:
-            if previous_timeline_segment.get("type") == "video" and previous_timeline_segment.get("imageFile"):
-                prev_image_file = previous_timeline_segment.get("imageFile", "")
+        elif int(timeline_segment.get("guideStrength", 22)) > 0:
+            # 当前分镜显式上传的「首帧引导视频」优先：由 Guide 解码其尾帧作为
+            # 本分镜首帧 motion context，不再依赖上一分镜生成结果（含第一镜）。
+            first_frame_video = timeline_segment.get("firstFrameVideo")
+            if isinstance(first_frame_video, str) and first_frame_video.strip():
+                prev_image_file = first_frame_video.strip()
                 prev_type = "video"
-                video_start = previous_timeline_segment.get("trimStart", 1)
-                video_duration = previous_timeline_segment.get("length", 1)
-                try:
-                    from .video import cut_video_window_with_ffmpeg
-                    prev_image_file = cut_video_window_with_ffmpeg(prev_image_file, video_start, video_duration)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(f"[MiniMaxRefDirector] cut prev video window error for {prev_image_file!r}: {exc}")
-                log.warning(
-                    "[MiniMaxRefDirector] prev video window cut unavailable for "
-                    f"{prev_image_file!r} [{video_start}, {video_start}+{video_duration})."
-                )
-            elif previous_timeline_segment.get("type", "text") == "image" and previous_timeline_segment.get("imageFile", ""):
-                prev_image_file = previous_timeline_segment.get("imageFile", "")
+                prev_source = "firstFrameVideo"
+            elif previous_timeline_segment is not None:
+                if previous_timeline_segment.get("type") == "video" and previous_timeline_segment.get("imageFile"):
+                    prev_image_file = previous_timeline_segment.get("imageFile", "")
+                    prev_type = "video"
+                    video_start = previous_timeline_segment.get("trimStart", 1)
+                    video_duration = previous_timeline_segment.get("length", 1)
+                    try:
+                        from .video import cut_video_window_with_ffmpeg
+                        prev_image_file = cut_video_window_with_ffmpeg(prev_image_file, video_start, video_duration)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(f"[MiniMaxRefDirector] cut prev video window error for {prev_image_file!r}: {exc}")
+                    log.warning(
+                        "[MiniMaxRefDirector] prev video window cut unavailable for "
+                        f"{prev_image_file!r} [{video_start}, {video_start}+{video_duration})."
+                    )
+                elif previous_timeline_segment.get("type", "text") == "image" and previous_timeline_segment.get("imageFile", ""):
+                    prev_image_file = previous_timeline_segment.get("imageFile", "")
 
         # 段级显式尾帧图（SPA 分镜参数「尾帧图」lastFrameFile）：优先于
         # autoEndFrame 推导，直接作为结束锚点 <Picture N>（容错：仅接受非空字符串）。
@@ -1254,7 +1263,8 @@ def build_h3_prompt(
         "audios": prompt_res["audios"],
         "videos": prompt_videos,
         "prevImageFile": prev_image_file,
-        "prevType": prev_type
+        "prevType": prev_type,
+        "prevSource": prev_source,
     }
 def _replace_mapping(input: str, mapping: dict, speaker_ids: dict = None) -> str:
         for k, v in mapping.items():

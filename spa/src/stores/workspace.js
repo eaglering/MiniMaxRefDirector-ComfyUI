@@ -101,7 +101,7 @@ function serializeTimeline(t) {
   // 物化相邻分镜视频引用：
   //   firstFrameSource==="prevVideo" → imageFile = 上一分镜 videoFile
   //   lastFrameSource==="nextVideo"  → lastFrameFile = 下一分镜 videoFile
-  // （后端只消费 imageFile / lastFrameFile，物化保证旧工作流兼容）
+  // （firstFrameVideo 另由后端直接读取尾帧；物化 imageFile 保留旧工作流兼容）
   out.segments = out.segments.map((s, i) => {
     if (s.firstFrameSource === "prevVideo") {
       const prev = out.segments[i - 1];

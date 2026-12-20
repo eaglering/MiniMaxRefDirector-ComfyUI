@@ -3,8 +3,9 @@
 // 自动尾帧 / 引导强度(0/5/22/39/56/73/90/107) / 降噪强度（H3 Context Taper Noise）/
 // 首帧图 + 首帧参考视频（两个独立拖拽上传组件，互不关联）/
 // 尾帧图 + 尾帧参考视频（同理）/ 首尾分镜参考（视频，拖拽上传）
-// 保存时由 workspace 序列化：firstFrameVideo/lastFrameVideo 优先物化为
-// imageFile / lastFrameFile（后端只消费这两个文件名字段）。
+// 保存时由 workspace 序列化：firstFrameVideo/lastFrameVideo 同时物化为
+// imageFile / lastFrameFile（兼容旧链路）；后端另读取 firstFrameVideo，取该视频
+// 尾帧作为本分镜首帧 motion context（优先于上一分镜 prev_tail）。
 import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
 import { useWorkspace } from "../../stores/workspace.js";
@@ -337,7 +338,7 @@ function applyFrameGen(which, text) {
     <div class="mrd-param-col">
       <div class="mrd-param-label">
         首帧引导视频
-        <el-tooltip placement="top" content="分镜运行时作为本分镜的引导视频（imageFile）">
+        <el-tooltip placement="top" content="引导强度>0 时，取该视频尾帧作为本分镜首帧 motion context，优先于上一分镜生成视频">
           <el-icon class="mrd-param-help"><component :is="'QuestionFilled'" /></el-icon>
         </el-tooltip>
       </div>

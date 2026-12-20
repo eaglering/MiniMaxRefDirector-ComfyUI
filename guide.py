@@ -13,8 +13,9 @@ model/clip/vae 由外部自行接入）。
 跨段衔接使用 H3 motion context（ComfyUI-H3-Motion-Context）：
 - 图片段（type=image 且带 imageFile）：把图片做成 8 帧视频，作为 motion context
   pinned 帧（节点按 VAE 网格吸附到 5 帧）。
-- 文本段（type=text 且 guideStrength > 0，即启用 motion context）：把上一段视频 prev_tail 的尾部帧作为
-  motion context pinned 帧。
+- 文本段（type=text 且 guideStrength > 0，即启用 motion context）：优先把当前分镜
+  显式上传的 firstFrameVideo 尾部帧作为 motion context pinned 帧；否则把上一段视频
+  prev_tail 的尾部帧作为 pinned 帧。
 - 其他段不处理 prev_tail 视频。
 
 通知机制（send_sync("minimax_ref_video_progress", ...)）：
@@ -125,6 +126,7 @@ class MiniMaxRefGuide(io.ComfyNode):
                     tooltip="上一段生成完成的视频路径（上一段 MiniMax Ref Combine 的 Filename 输出）。"
                             "文本段 guideStrength>0（启用 motion context）时作为 motion context "
                             "像素路径实现跨段衔接（该段开启降噪时对解码帧尾部先降噪）；"
+                            "当前分镜显式上传首帧引导视频时优先使用该视频；"
                             "收到时通知前端该段完成。",
                 ),
                 io.Int.Input("seed", optional=True, default=0, min=0, step=1,
@@ -297,10 +299,17 @@ class MiniMaxRefGuide(io.ComfyNode):
         trim_frames: int = 0
         prev_is_video = False
 
-        # 文本段启用 motion context 时，以 prev_tail（上一段视频文件）作为
-        # 上一段视频来源（像素路径）；prevType/prevImageFile 兜底旧素材。
+        # 文本段启用 motion context 时，优先使用当前分镜显式上传的「首帧引导视频」
+        # （prevSource=firstFrameVideo），否则回退 prev_tail（上一段生成视频）/
+        # prevType+prevImageFile 旧素材。
         if entry.get("type") == "text":
-            if tail:
+            if (entry.get("prevSource") == "firstFrameVideo"
+                    and entry.get("prevImageFile")):
+                tail = entry.get("prevImageFile")
+                prev_is_video = True
+                log.info(f"[MiniMaxRefGuide] guide_index={idx} using explicit "
+                         f"firstFrameVideo tail source: {tail}")
+            elif tail:
                 prev_is_video = True
             elif entry.get("prevType") == "video":
                 tail = entry.get("prevImageFile", "")
