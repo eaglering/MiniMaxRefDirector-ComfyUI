@@ -203,7 +203,7 @@ const h3 = computed(() => ensureH3());
 // 2) 任务列表最后一步「转H3提示词」点击后发送转换指令，解析出的四段 JSON
 //    直接写入右侧 H3 输出框（不显示带回结果按钮）。
 // 技能注入块仍由后端 /spa/skill_notes 统一渲染。
-async function generateH3(lang) {
+async function generateH3(lang, mode = "") {
   const seg = props.segment;
   if (!(seg.prompt || "").trim()) {
     ElMessage.warning("请先输入用户提示词");
@@ -234,6 +234,7 @@ async function generateH3(lang) {
       parts.join("\n\n") +
       "\n\n请把上面的镜头描述转换为 H3 提示词 JSON（只输出 JSON 对象本身）。";
     configureImport({
+      mode: String(mode || ""),
       prompt: seg.prompt,
       useGlobalPrompt: false,
       title: `转H3提示词 · ${(seg.summary || "镜头").slice(0, 10)}`,
@@ -333,13 +334,14 @@ async function generateH3(lang) {
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
-                <el-button
-                    size="small"
-                    type="primary"
-                    title="在 Himo 对话精灵会话中生成 H3 提示词"
-                    :icon="'MagicStick'"
-                    @click="generateH3('zh')"
-                  >转H3提示词</el-button>
+                <el-dropdown split-button size="small" type="primary" trigger="click" @click="generateH3('zh')" @command="m => generateH3('zh', m)">
+                  <span>转H3提示词</span>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-for="m in LLM_MODES" :key="m.value" :command="m.value" divided>{{ m.label }}</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </span>
             </div>
             <!-- 输入框下边框：左低右高，中间曲线连接（fill 与编辑器背景同色，视觉上是下边框本身） -->

@@ -1,8 +1,8 @@
 <script setup>
 // Himo 任务列表（timeline，字体 11px）：输入框上方，任务定义全部由调用方经
 // configureImport({ taskList }) 推入（key / label / hint / docs 或 docCategory）。
-// - 每个 task 行内技能按钮：技能文档多选（配置阶段从技能文档库解析），执行时
-//   所选文档 md 模板按勾选顺序拼成 system 注入该步骤；任务之间互不影响
+// - 每个 task 行内技能按钮：按 task.multiple 多选/单选（默认多选；配置阶段从技能文档库解析），
+//   执行时所选文档 md 模板按勾选顺序拼成 system 注入该步骤；任务之间互不影响
 // - 导入步骤（分镜导入）与生成提示词步骤共用同一 timeline 渲染
 // - 收起/展开（Task List x/y）；完成划线；全部完成显示 all tasks completed
 // - 发送内容与回复已镜像进会话（回复取自站点正文块，不含思考）
@@ -48,7 +48,11 @@ const canRecoverLast = computed(() =>
   !!lastAttempt.value?.recoverable && !runningStep.value && !autoRunning.value
 );
 
-// ---- 每个 task 的技能按钮：技能文档多选（来自配置） ----
+// ---- 每个 task 的技能按钮：按 task.multiple 决定多选/单选（默认多选） ----
+function isMultiple(key) {
+  const task = (importConfig.taskList || []).find((t) => t?.key === key);
+  return task ? task.multiple !== false : true;
+}
 function docsOf(key) {
   return taskDocs[key] || [];
 }
@@ -155,11 +159,11 @@ function intensityLabel(v) {
           <span class="mrd-himo-task-sub" :class="{ striked: st.status === 'done' }">{{ st.hint }}</span>
         </span>
         <template v-if="st.canRun && st.status !== 'done'">
-          <!-- 技能按钮：本 task 可选技能文档（多选，再次点击取消该项）；分镜规划由内置文档驱动，不展示技能按钮 -->
+          <!-- 技能按钮：multiple=false 时单选，其余多选；分镜规划由内置文档驱动，不展示技能按钮 -->
           <el-dropdown v-if="st.key !== 'plan' && ['idle', 'error'].includes(st.status)" trigger="click" popper-class="mrd-himo-pop mrd-himo-pop-skill">
             <el-button
               class="mrd-himo-task-run"
-              title="选择本任务技能文档（可多选，按顺序注入）"
+              :title="isMultiple(st.key) ? '选择本任务技能文档（可多选，按顺序注入）' : '选择本任务技能文档（单选）'"
               link
             >
               <span>{{ skillLabel(st.key) }}<el-icon><CaretBottom /></el-icon></span>
@@ -170,7 +174,8 @@ function intensityLabel(v) {
                   <div v-if="!docsOf(st.key).length" class="mrd-himo-skill-empty">该任务暂无可选技能文档</div>
                   <label v-for="d in docsOf(st.key)" :key="d.id" class="mrd-himo-doc-row">
                     <input
-                      type="checkbox"
+                      :type="isMultiple(st.key) ? 'checkbox' : 'radio'"
+                      :name="`task-doc-${st.key}`"
                       :checked="isSelected(st.key, d.id)"
                       @change="selectTaskDoc(st.key, d.id)"
                     />

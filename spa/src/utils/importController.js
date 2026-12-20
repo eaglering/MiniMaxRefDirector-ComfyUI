@@ -37,7 +37,8 @@ import { prepareStoryContext } from "./storyContext.js";
 const stepState = reactive({}); // key → { status, synced, summary }
 // 每个 task 独立的技能文档选择（来自 configureImport 推入的 docs / docCategory）
 const taskDocs = reactive({}); // key → [{ id, title, key, category }]
-const taskSelectedDocs = reactive({}); // key → [docId, ...]（多选，空数组 = 未选）
+// key → [docId, ...]（空数组 = 未选；task.multiple === false 时仅保留一个）
+const taskSelectedDocs = reactive({});
 const taskSettings = reactive({}); // key → { dialogueIntensity }（每任务技能参数）
 const promptImporting = ref(false); // 提示词导入进行中（防止与后续任务并发）
 const logs = ref([]);
@@ -485,10 +486,18 @@ export function resumeInterrupted() {
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", flushPersist);
 }
-// 每个 task 的技能文档多选：点击切换，再次点击同一文档则取消该项
+// 每个 task 的技能文档选择：multiple !== false 时多选切换；false 时单选（radio 语义）
 export function selectTaskDoc(key, id) {
   const sid = String(id || "");
   if (!sid) return;
+  const task = (config.taskList || []).find((t) => t?.key === key);
+  if (task?.multiple === false) {
+    const current = Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key].map(String) : [];
+    if (current.length === 1 && current[0] === sid) return;
+    taskSelectedDocs[key] = [sid];
+    schedulePersist();
+    return;
+  }
   const arr = Array.isArray(taskSelectedDocs[key]) ? taskSelectedDocs[key] : [];
   const idx = arr.map(String).indexOf(sid);
   if (idx >= 0) arr.splice(idx, 1);
@@ -768,6 +777,7 @@ async function autoImportPrompt() {
 /**
  * 统一任务配置（导入弹窗「下一步」/ 生成提示词按钮共用；重置既有步骤状态）。
  * taskList: [{ key, label, hint, docs?（技能文档标题/对象列表）, docCategory?（分类名）,
+ *              multiple?（默认 true = 技能多选；false = 技能单选）,
  *              runner?（"generate" = 生成提示词任务；"shotH3" = 单镜转 H3） }]
  * kind="generate" 时由本函数创建 Himo 会话、注册回调并打开抽屉；onShotH3
  * 用于把单镜 H3 结果直接写回输出框（不经过带回按钮）。
@@ -810,7 +820,10 @@ export function configureImport({
   config.maxShotsPerBatch = Math.max(1, Number(maxShotsPerBatch) || 6);
   config.maxTokens = Math.max(0, Number(maxTokens) || 0);
   resetRun();
-  const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({ ...t }));
+  const tasks = (Array.isArray(taskList) ? taskList : []).map((t) => ({
+    ...t,
+    multiple: t?.multiple !== false, // 默认技能多选；显式 false 才是单选
+  }));
   if (config.prompt && config.kind === "generate") {
     // 生成提示词流程：第一步仍是「提示词导入」（自动完成态），保持原逻辑不变，
     // 不受分镜规划改造影响。
@@ -843,7 +856,10 @@ export function configureImport({
     void resolveTaskDocs(task).then((docs) => {
       if (!config.taskList.some((t) => t.key === task.key)) return;
       taskDocs[task.key] = docs || [];
-      taskSelectedDocs[task.key] = (docs || []).map((d) => d.id);
+      // 单选任务只默认选中第一个技能；多选任务保持默认全选
+      taskSelectedDocs[task.key] = task.multiple === false
+        ? (docs?.[0] ? [docs[0].id] : [])
+        : (docs || []).map((d) => d.id);
     });
   }
   // 统一在此创建 / 绑定 Himo 任务会话并打开抽屉（导入 / 生成提示词同一入口）：
@@ -1159,16 +1175,21 @@ async function runGenerateTask(task) {
     }
     // 描述已在「提示词导入」步骤注入会话：此处只发生成指令，避免重复发送
     await himo.askOnce(session, "请依据上面已导入的描述和所选技能文档生成最终提示词，只输出提示词正文。", { system, expectJson: false });
-    const ok = himo.bringBack(session.id);
-    st.status = ok ? "done" : "error";
-    const ids = Array.isArray(taskSelectedDocs[task.key]) ? taskSelectedDocs[task.key] : [];
-    const names = ids
-      .map((id) => (taskDocs[task.key] || []).find((d) => String(d.id) === String(id)))
-      .filter(Boolean)
-      .map((d) => d.title || d.name || d.id);
-    st.summary = ok
-      ? `已写回来源字段${names.length ? `（技能：${names.join(" + ")}）` : ""}`
-      : "生成完成但未能写回（无可用回复）";
+    if (task.bringBack) {
+      const ok = himo.bringBack(session.id);
+      st.status = ok ? "done" : "error";
+      const ids = Array.isArray(taskSelectedDocs[task.key]) ? taskSelectedDocs[task.key] : [];
+      const names = ids
+        .map((id) => (taskDocs[task.key] || []).find((d) => String(d.id) === String(id)))
+        .filter(Boolean)
+        .map((d) => d.title || d.name || d.id);
+      st.summary = ok
+        ? `已写回来源字段${names.length ? `（技能：${names.join(" + ")}）` : ""}`
+        : "生成完成但未能写回（无可用回复）";
+    } else {
+      st.status = "done";
+      st.summary = "生成完成";
+    }
   } catch (e) {
     st.status = "error";
     runError.value = e?.message || String(e);

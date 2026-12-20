@@ -69,7 +69,7 @@ const skillRequiredMissing = computed(() =>
 const currentMode = computed(() => (props.session ? himo.effectiveMode(props.session) : ws.llm.mode));
 
 async function pickMode(mode) {
-  if (!props.session) return;
+  if (!props.session || props.session.modeLocked) return;
   const item = LLM_MODES.find((m) => m.value === mode);
   if (!item || mode === currentMode.value) return;
   const ids = Object.keys(props.session.chatIds || {}).length;
@@ -201,7 +201,7 @@ function onKeydown(e) {
           >
             <button
               class="mrd-himo-bar-btn"
-              :title="session?.modeLocked ? '该会话已固定 LLM，不可切换' : 'LLM 设置（仅当前会话生效）'"
+              :title="session?.modeLocked ? '首次发送后已固定 LLM，不可切换' : 'LLM 设置（仅当前会话生效，首次发送后锁定）'"
               :disabled="!session || !!session.modeLocked"
             >
               <el-icon :size="10"><Cpu /></el-icon>

@@ -86,6 +86,8 @@ Output ONLY a JSON object with exactly these keys:
   - "overall_soundscape": string
   - "non_diegetic_music": string
 
+- Inside each JSON string value, NEVER use unescaped straight double quotes `"` for quoted text (signs, slogans, titles, emphasized phrases). Use Chinese corner quotes `「…」` or Chinese curly quotes `“...”` instead. Correct: `标识牌上写着「感染者隔离区」`; wrong: `标识牌上写着"感染者隔离区"`.
+
 ## Placeholder Rules
 In "summary": wrap every character name as <@角色名称>, e.g. <@Zhang San>. The summary is a plain summary and does not contain dialogue.
 In "detailed_description", "overall_soundscape" and "non_diegetic_music":

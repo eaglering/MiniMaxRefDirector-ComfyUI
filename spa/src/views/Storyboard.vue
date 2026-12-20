@@ -6,7 +6,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkspace } from "../stores/workspace.js";
 import { normalizeGuideStrength } from "../utils/storyContext.js";
-import { PROXY_SITES, SITE_LABELS } from "../utils/llm.js";
+import { convertH3 } from "../utils/excelImport.js";
+import { PROXY_SITES, SITE_LABELS, LLM_MODES } from "../utils/llm.js";
 import { useSplitterMemory } from "../utils/splitter.js";
 import { genId, framesToSeconds, secondsToFrames } from "../utils/media.js";
 import { makeSubject } from "../constants/subject.js";
@@ -211,6 +212,99 @@ async function removeMany(ids) {
   ElMessage.success(`已删除 ${set.size} 个分镜`);
 }
 
+// ---- 多选批量转 H3 提示词 ----
+const h3Batch = ref({
+  visible: false, busy: false, started: false, done: 0, total: 0, label: "", mode: "",
+  succeeded: 0, failed: 0, logs: [],
+});
+const h3PendingIds = ref([]);
+const h3Cancelled = ref(false);
+const h3Percent = computed(() =>
+  h3Batch.value.total ? Math.round((h3Batch.value.done / h3Batch.value.total) * 100) : 0
+);
+
+function nextH3Frame() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+function closeH3Dialog(done) {
+  if (h3Batch.value.busy) {
+    h3Cancelled.value = true;
+    return;
+  }
+  h3PendingIds.value = [];
+  done();
+}
+
+// 多选操作菜单只负责打开确认弹窗，不立即执行转换
+function convertManyH3(ids) {
+  if (h3Batch.value.busy) {
+    ElMessage.warning("正在进行批量转 H3，请等待完成");
+    return;
+  }
+  const set = new Set(ids || []);
+  const targets = segments.value.filter((s) => set.has(s.id));
+  if (!targets.length) {
+    ElMessage.warning("请先勾选需要转换的分镜");
+    return;
+  }
+  h3Cancelled.value = false;
+  h3PendingIds.value = targets.map((s) => s.id);
+  h3Batch.value = {
+    visible: true, busy: false, started: false, done: 0, total: targets.length,
+    label: "请选择 LLM 设置后点击确认", mode: "", succeeded: 0, failed: 0, logs: [],
+  };
+}
+
+async function startConvertManyH3() {
+  if (h3Batch.value.busy || h3Batch.value.started || !h3PendingIds.value.length) return;
+  const set = new Set(h3PendingIds.value);
+  const targets = segments.value.filter((s) => set.has(s.id));
+  const mode = String(h3Batch.value.mode || ws.llm.mode || "deepseek-proxy");
+  const llm = { ...JSON.parse(JSON.stringify(ws.llm)), mode };
+  h3Cancelled.value = false;
+  h3Batch.value.busy = true;
+  h3Batch.value.started = true;
+  h3Batch.value.done = 0;
+  h3Batch.value.succeeded = 0;
+  h3Batch.value.failed = 0;
+  h3Batch.value.logs = [];
+  h3Batch.value.label = "准备转换";
+  let chatId = "";
+  for (let i = 0; i < targets.length; i++) {
+    if (h3Cancelled.value) break;
+    const seg = targets[i];
+    h3Batch.value.label = `分镜 ${i + 1}/${targets.length}：${String(seg.prompt || "").slice(0, 24) || "空提示词"}`;
+    try {
+      const data = await convertH3(seg, llm, {
+        chatId,
+        onChatId: (id) => { chatId = id; },
+      });
+      seg.h3PromptJson = data;
+      h3Batch.value.succeeded += 1;
+    } catch (err) {
+      h3Batch.value.failed += 1;
+      h3Batch.value.logs.push(`分镜 ${i + 1} 转换失败：${err?.message || err}`);
+    }
+    h3Batch.value.done += 1;
+    ws.markDirty();
+    await nextH3Frame();
+  }
+  h3Batch.value.busy = false;
+  h3PendingIds.value = [];
+  if (h3Batch.value.done) ws.saveNow();
+  if (h3Cancelled.value) {
+    h3Batch.value.label = `已取消：完成 ${h3Batch.value.done}/${h3Batch.value.total}`;
+    ElMessage.info("已取消批量转 H3");
+  } else {
+    h3Batch.value.label = `完成：成功 ${h3Batch.value.succeeded}，失败 ${h3Batch.value.failed}`;
+    if (h3Batch.value.failed) {
+      ElMessage.warning(`批量转 H3 完成：成功 ${h3Batch.value.succeeded}，失败 ${h3Batch.value.failed}`);
+    } else {
+      ElMessage.success(`已为 ${h3Batch.value.succeeded} 个分镜生成 H3 提示词`);
+    }
+  }
+}
+
 const totalSeconds = computed(() =>
   framesToSeconds(
     segments.value.reduce((a, s) => a + (s.length || 0), 0),
@@ -403,6 +497,7 @@ function onExcelImported({ firstNewId } = {}) {
             @apply-span="applySpanRange"
             @apply-segment="applySegmentRange"
             @remove-many="removeMany"
+            @convert-h3="convertManyH3"
             @deepseek-import="showDeepseekImport = true"
             @excel-import="showExcelImport = true"
           />
@@ -469,6 +564,45 @@ function onExcelImported({ firstNewId } = {}) {
     mode="storyboard"
     @imported="onExcelImported"
   />
+
+  <!-- 多选批量转 H3 进度 -->
+  <el-dialog
+    v-model="h3Batch.visible"
+    title="批量转 H3 提示词"
+    width="520px"
+    :close-on-click-modal="false"
+    :before-close="closeH3Dialog"
+    append-to-body
+  >
+    <div class="mrd-h3-batch">
+      <div class="mrd-h3-batch-set">
+        <span class="mrd-h3-batch-label">LLM 设置</span>
+        <el-select v-model="h3Batch.mode" size="small" :disabled="h3Batch.started" style="width: 190px;">
+          <el-option label="跟随全局 LLM 设置" value="" />
+          <el-option v-for="m in LLM_MODES" :key="m.value" :label="m.label" :value="m.value" />
+        </el-select>
+        <span class="mrd-h3-batch-count">共 {{ h3Batch.total }} 镜</span>
+      </div>
+      <template v-if="h3Batch.started">
+        <div class="mrd-h3-batch-head">
+          <span>第 {{ h3Batch.done }}/{{ h3Batch.total }} 镜 · {{ h3Percent }}%</span>
+          <span>成功 {{ h3Batch.succeeded }} · 失败 {{ h3Batch.failed }}</span>
+        </div>
+        <el-progress :percentage="h3Percent" :stroke-width="8" :show-text="false" />
+        <div class="mrd-h3-batch-cur">{{ h3Batch.label }}</div>
+        <div v-if="h3Batch.logs.length" class="mrd-h3-batch-logs">
+          <div v-for="(line, i) in h3Batch.logs" :key="i" class="mrd-h3-batch-log">{{ line }}</div>
+        </div>
+      </template>
+      <div v-else class="mrd-h3-batch-tip">选择 LLM 设置后点击「确认」开始逐镜转换。</div>
+    </div>
+    <template #footer>
+      <el-button v-if="!h3Batch.started" @click="h3Batch.visible = false">取消</el-button>
+      <el-button v-if="!h3Batch.started" type="primary" @click="startConvertManyH3">确认</el-button>
+      <el-button v-if="h3Batch.started && h3Batch.busy" @click="h3Cancelled = true">取消</el-button>
+      <el-button v-if="h3Batch.started && !h3Batch.busy" type="primary" @click="h3Batch.visible = false">关闭</el-button>
+    </template>
+  </el-dialog>
 
 </template>
 
@@ -577,6 +711,17 @@ function onExcelImported({ firstNewId } = {}) {
   min-height: 0;
   overflow: auto;
 }
+.mrd-h3-batch { display: flex; flex-direction: column; gap: 10px; }
+.mrd-h3-batch-set { display: flex; align-items: center; gap: 8px; }
+.mrd-h3-batch-label { font-size: 12px; color: #a9b1c3; white-space: nowrap; }
+.mrd-h3-batch-count { margin-left: auto; font-size: 11px; color: #6b7488; }
+.mrd-h3-batch-tip { padding: 10px 12px; background: #151821; border: 1px solid #2a3042; border-radius: 6px; font-size: 11.5px; color: #8b93a6; }
+.mrd-h3-batch-head { display: flex; justify-content: space-between; font-size: 12px; color: #c4b5fd; }
+.mrd-h3-batch-cur { font-size: 11.5px; color: #8b93a6; word-break: break-all; }
+.mrd-h3-batch-logs { max-height: 120px; overflow: auto; background: #10131b; border: 1px solid #222736; border-radius: 6px; padding: 6px 8px; }
+.mrd-h3-batch-log { font-size: 11px; color: #f59e0b; line-height: 1.6; word-break: break-all; }
+.mrd-h3-batch :deep(.el-progress-bar__outer) { background-color: #262c3d; }
+.mrd-h3-batch :deep(.el-progress-bar__inner) { background: linear-gradient(90deg, #6c5ce7, #4d6bfe); }
 
 @media (max-width: 1100px) {
   .mrd-open-right { display: inline-flex; margin-left: auto; }

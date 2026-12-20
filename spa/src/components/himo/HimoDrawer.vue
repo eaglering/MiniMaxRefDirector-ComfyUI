@@ -1,6 +1,6 @@
 <script setup>
 // Himo 对话精灵抽屉：宽度可拖拽（360-800px），组合 tab 条 / 消息区 / 输入区 /
-// 历史面板 / 新增会话配置弹窗；带回按钮在 HimoComposer 顶栏（与全局提示词同级）
+// 历史面板；新增会话直接创建 New Chat；带回按钮在 HimoComposer 顶栏
 import { computed, ref, watch } from "vue";
 import { useHimo } from "../../stores/himo.js";
 import { useWorkspace } from "../../stores/workspace.js";
@@ -9,7 +9,6 @@ import HimoSessionTabs from "./HimoSessionTabs.vue";
 import HimoMessageList from "./HimoMessageList.vue";
 import HimoTaskList from "./HimoTaskList.vue";
 import HimoComposer from "./HimoComposer.vue";
-import HimoNewSessionDialog from "./HimoNewSessionDialog.vue";
 import HimoHistoryPanel from "./HimoHistoryPanel.vue";
 
 const himo = useHimo();
@@ -24,12 +23,11 @@ const visible = computed({
 
 const session = computed(() => himo.activeSession);
 
-const showNew = ref(false);
 const showHistory = ref(false);
 
 function onNew() {
   showHistory.value = false;
-  showNew.value = true;
+  himo.createSession({ title: "New Chat" });
 }
 
 watch(
@@ -71,7 +69,6 @@ watch(
       <HimoComposer :session="session" />
     </div>
   </el-drawer>
-  <HimoNewSessionDialog v-model="showNew" />
 </template>
 
 <style scoped>

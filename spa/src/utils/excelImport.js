@@ -1,8 +1,8 @@
 // Excel 分镜/主体导入：模板生成、SheetJS 解析、媒体按路径登记、H3 逐镜转换、共享写入。
 // 模板与解析共用同一份列定义（表头别名），保证「下载模板 → 填写 → 导入」闭环一致。
 
-import { postJSON, importMediaByPath } from "../api/client.js";
-import { normalizeH3Json } from "./llm.js";
+import { importMediaByPath } from "../api/client.js";
+import { generateH3Prompt, normalizeH3Json } from "./llm.js";
 import { genId, secondsToFrames } from "./media.js";
 import {
   makeSubject, nextChildName, REF_CHILD_CAP, REF_TYPE_RELATIONSHIPS,
@@ -240,32 +240,22 @@ export function upsertSubjectEntry(subjects, entry) {
   return { added: true, children, errors };
 }
 
-// 单镜 H3 转换：直接走 generate_prompt_json（不经网页桥接），返回 4 键对象或抛错。
-export async function convertH3(seg, llm) {
-  const mode = String(llm?.mode || "llama-server");
-  let vlmMode = "llama-server";
-  if (mode === "api") vlmMode = "api";
-  else if (mode === "ollama") vlmMode = "ollama";
-  else if (mode === "strata") vlmMode = "strata";
-  else if (["deepseek-proxy", "doubao-proxy", "qwen-proxy"].includes(mode) && llm?.provider) vlmMode = "api";
-  const body = {
+// 单镜 H3 转换：统一走 generateH3Prompt（服务端 + 网页桥接全模式），返回 4 键对象或抛错。
+// opts.chatId / opts.onChatId 供批量桥接复用同一会话。
+export async function convertH3(seg, llm, opts = {}) {
+  const resp = await generateH3Prompt(llm || {}, {
     prompt: String(seg.prompt || seg.h3PromptJson?.summary || ""),
     duration_seconds: (seg.length || 120) / 24,
     lang: "auto",
-    vlm_mode: vlmMode,
-    gguf_path: llm?.gguf_path || "",
-    mmproj_path: llm?.mmproj_path || "",
-    provider: llm?.provider || "",
-    api_key: llm?.api_key || "",
-    ollama_model: llm?.ollama_model || "",
-    ollama_base_url: llm?.ollama_base_url || "",
-    strata_model: llm?.strata_model || "",
-  };
-  const resp = await postJSON("/llm/generate_prompt_json", body);
+    chat_id: String(opts.chatId || ""),
+  });
   if (!resp?.success || !resp.json_data) throw new Error(resp?.error || "未返回 H3 结果");
   const data = normalizeH3Json(resp.json_data);
   const out = {};
   for (const k of H3_KEYS) out[k] = String(data?.[k] ?? "");
+  if (typeof opts.onChatId === "function") {
+    opts.onChatId(String(resp.chat_id || resp.chatId || ""));
+  }
   return out;
 }
 

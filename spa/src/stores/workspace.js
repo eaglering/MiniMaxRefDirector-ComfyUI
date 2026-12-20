@@ -324,7 +324,18 @@ export const useWorkspace = defineStore("workspace", () => {
     if (!llm.cdp_endpoint) llm.cdp_endpoint = "http://127.0.0.1:9222";
     if (!llm.browser) llm.browser = "chrome";
     if (state.himo && Array.isArray(state.himo.sessions)) {
-      himo.sessions = state.himo.sessions;
+      himo.sessions = state.himo.sessions.map((s) => {
+        if (!s || typeof s !== "object") return s;
+        if (!String(s.title || "").trim()) s.title = "New Chat";
+        if (!Array.isArray(s.skills)) s.skills = [];
+        if (typeof s.mustUseSkills !== "boolean") s.mustUseSkills = false;
+        if (typeof s.mode !== "string") s.mode = "";
+        // 旧存档按是否已有用户消息回填：已发过的会话不再自动改名，且 LLM 视为已锁定
+        const hasUserMessage = (s.messages || []).some((m) => m?.role === "user");
+        if (typeof s.autoTitled !== "boolean") s.autoTitled = hasUserMessage;
+        if (typeof s.modeLocked !== "boolean") s.modeLocked = hasUserMessage;
+        return s;
+      });
       himo.activeId = String(state.himo.activeId || "");
       if (himo.activeId && !himo.sessions.some((s) => s.id === himo.activeId)) {
         himo.activeId = himo.sessions[0]?.id || "";

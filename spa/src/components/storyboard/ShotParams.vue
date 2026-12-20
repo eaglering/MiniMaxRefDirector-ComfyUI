@@ -139,6 +139,7 @@ function openFrameGen(which, mode) {
       docCategory: "图片设计",
       runner: "generate",
       emptyHint: `请先输入${FRAME_LABEL[which]}提示词`,
+      multiple: false,
     }],
     onBringBack: (t) => applyFrameGen(which, t),
     writebackTarget: { type: "segment.field", segmentId: props.segment.id, field: FRAME_FIELD[which] },

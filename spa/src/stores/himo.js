@@ -66,18 +66,20 @@ function markSendBlocked(session, err) {
 function newSessionData(config = {}) {
   return {
     id: genId(),
-    title: String(config.title || "新会话"),
+    title: String(config.title || "New Chat"),
     kind: String(config.kind || ""), // "" | import | h3 | enhance
     isImport: !!config.isImport,
     createdAt: Date.now(),
-    // 可用技能 id 列表（fetchSkillEnhances 的 id）；空数组 = 全部可用
+    // 可用技能 id 列表（fetchSkillEnhances 的 id）；空数组 = 不预注入，技能仍全部可选
     skills: Array.isArray(config.skills) ? config.skills.slice() : [],
     mustUseSkills: !!config.mustUseSkills,
     useGlobalPrompt: !!config.useGlobalPrompt,
-    // 会话级 LLM 模式覆盖（"" = 跟随全局 ws.llm.mode；Auto 图标切换只改这里）
+    // 会话级 LLM 模式覆盖（"" = 跟随全局 ws.llm.mode；首次发送前可切换）
     mode: String(config.mode || ""),
-    // LLM 锁定（导入会话 / 新建会话显式指定 LLM）：锁定后聊天中不可切换
+    // LLM 锁定：显式指定或首次发送后锁定，聊天中不可再切换
     modeLocked: !!config.modeLocked,
+    // 首次发送是否已自动命名/锁定（旧存档按是否存在用户消息回填）
+    autoTitled: false,
     messages: [],
     chatIds: {}, // { siteKey: chatId } 站点会话 id 按站点归属记录
     // 来源会话（导入弹窗从 web-proxy 选定/拉取的站点会话；关闭 Himo 时同步关闭）
@@ -164,6 +166,22 @@ export const useHimo = defineStore("himo", () => {
     return "";
   }
 
+  // 首次发送：标题取首条消息前 16 字；LLM 固定为当前生效模式且之后不可切换。
+  // 所有会话（手动新建 / 转H3 / 分镜导入等）统一走这里，按是否已有用户消息判断「首次」。
+  function finalizeFirstSend(session, prompt) {
+    const hasUserMessage = (session.messages || []).some((m) => m.role === "user");
+    if (!hasUserMessage && !session.autoTitled) {
+      const title = String(prompt || "").replace(/\s+/g, " ").trim();
+      if (title) session.title = Array.from(title).slice(0, 16).join("");
+      session.autoTitled = true;
+    }
+    if (!session.modeLocked) {
+      session.mode = effectiveMode(session);
+      session.modeLocked = true;
+    }
+    markDirty();
+  }
+
   // 会话内一问一答（供初始任务 / 用户发送 / 任务执行共用）：
   // 发送的提示词以用户消息入列（对话可追溯），站点回复（正文，不含思考）入列；
   // 选中技能 md 注入 system。addUser=false 时不入列发送内容（特殊场景）。
@@ -172,7 +190,10 @@ export const useHimo = defineStore("himo", () => {
   } = {}) {
     session.busy = true;
     markDirty();
-    if (addUser) addMessage(session, "user", prompt);
+    if (addUser) {
+      finalizeFirstSend(session, prompt);
+      addMessage(session, "user", prompt);
+    }
     try {
       const skill = await resolveSkillMd(session);
       const skillMd = skill.md;
@@ -318,7 +339,7 @@ export const useHimo = defineStore("himo", () => {
   // initialTask 重开任务 → 回调全部保留（onAssistant/onClose/带回不迁移销毁）
   async function switchLlm(sessionId, newMode) {
     const session = sessionOf(sessionId);
-    if (!session || session.busy) return;
+    if (!session || session.busy || session.modeLocked) return;
     const prevMode = effectiveMode(session);
     const mode = String(newMode || "").trim();
     if (!mode || mode === prevMode) return;
